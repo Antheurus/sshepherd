@@ -1,5 +1,12 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.18 — See how often raw ssh is used, and a guard for it (guard not installed yet)
+
+- New `just ssh-usage [--since YYYY-MM-DD]` counts, across your local Claude Code session transcripts, how many shell calls went through raw `ssh`/`scp`/`rsync` and how many through sshepherd, and how many of the raw ones a guard would have refused (reading secret files, switching host-key checking off, passing a password on the command line). It prints counts only, never commands or output, and `--out` refuses a path inside the repository.
+- The guard itself is a Claude Code hook that refuses raw `ssh` calls which would expose a secret or skip host-key checks, and for the rest points to the sshepherd command that covers the job. It is configured by `~/.config/sshepherd/guard.toml`. Passwords held in an environment variable (`sshpass -p "$VAR"`) are allowed with a hint; a literal password, or one assigned in the same command, is refused. It catches accidents, not deliberate evasion.
+- The hook is not installed yet: it goes in at the 0.4.0 release, together with its Claude Code settings entry and a short note that tells the agent which sshepherd command to use. Nothing in your Claude Code setup changes before that.
+- Before the guard goes in, run `sshepherd hosts trust <alias>` once for every server you reach today with `StrictHostKeyChecking=no`; otherwise those calls will be refused.
+
 ## v0.4.0-rc.14 — Preview every change, one change per server at a time, sync folders, pull repositories
 
 - Every command that changes something now takes `--dry-run`: it shows the exact command it would run on the server (file contents and request bodies appear only as their size and sha256) and how to undo it, runs nothing, and needs no `--yes`. `deploy run`, `hosts trust` and `db exec` keep the dry run they already had.
@@ -8,6 +15,10 @@
 - New `sshepherd files sync <alias> ./site /opt/myapp/site --yes` copies a local folder to an allowlisted folder on the server. It only adds and updates files, never deletes, skips files that are already identical, checks every file by sha256 on the server, and returns counts and the added and overwritten paths, never file contents. Symlinks that lead out of the folder are refused. The default limit is 500 MiB (`--max-size` to change it).
 - New `sshepherd git pull <alias> /opt/myapp --yes` brings a repository on the server up to date by fast-forward only. It never rebases or merges; when the branch has diverged or local changes are in the way, it changes nothing and tells you to look with `git log` and `git diff-stat`. Remote URLs come back without credentials.
 - Behaviour change: `db exec` files are allowed 2 KiB less command length than before (128,000 bytes), to make room for the lock.
+- A damaged or hostile lock record on a server (huge numbers, leading zeros, a start time in the future) no longer blocks that server: it is treated as missing or stale and cleared on schedule, and a waiting change gives up with `LOCK_HELD` at its deadline instead of waiting on bad data. On a busybox host, a change that timed out keeps the lock until the stale margin passes.
+- `files sync` now keeps the mode and owner of a file it overwrites (a new file gets the source mode, without setuid/setgid/sticky), and it refuses to run when the destination folder is writable by other users, listing them as `unsafe_directories`. It never writes into a `.git` folder. A large sync is sent in several calls.
+- `git pull` refuses a repository whose config would run a program (such as a hostile `core.fsmonitor`, `core.sshCommand`, filter or hook setting, also hidden in an included file) and names the key in the error. Git reads on a server never fetch missing objects on their own.
+- A session killed on the server is now reported as "connection was lost or the remote session was killed (not a timeout)" instead of a timeout.
 
 ## v0.4.0-rc.13 — Governed database writes and verified backups
 
@@ -36,6 +47,11 @@
 - A definition can set its own `timeout` in seconds; `exec list` shows it as `timeout_sec`, and `--timeout` on a call still applies.
 - Every exec audit row names the definition that ran (`exec_def`).
 - A `path` value is now checked and used in one step on the server, so swapping a path for a link in between no longer reads an outside file, and `path` values work inside alpine containers. Regular-expression patterns with unbalanced brackets or parentheses are refused when the file is loaded.
+- Exec definitions are checked more strictly. Options after the first operand (`sed {f} -e p`, `cat {f} -n`) are refused when they come from a value, because GNU tools reorder them; `date` and `hostname` with a value now need `allow_shell = true`; a `ps` value may only be an option value; `journalctl --cursor-file` counts as a write; and `sed` options like `-nl 5` or `--line 5` can no longer smuggle a script.
+- A definition with `mutating = false` may not contain a known writer (`rm`, `sed -i`, `docker restart`, `curl -o`/`-D`/`-c`/`--trace`, `gzip`, `sort --compress-program`, `git describe --dirty`, `ip -batch`, `sysctl -p` and the like): it is refused when the file is loaded. Mark such a definition `mutating = true` and run it with `--yes`.
+- `git` in a definition is allowed with fences: a literal read-only subcommand (log, show, diff, status, blame, branch/tag list), a fixed option table, values only as operands, and settings that switch off pagers, hooks, filters, external diff and fsmonitor. A value as the subcommand or `-C` is refused. Git reads never fetch through a repository's own protocol settings. `git` behind `nice`, `timeout`, `nohup` or `stdbuf` needs `allow_shell = true`; `sudo git` keeps the fences.
+- `sudo` in a definition is allowed as a literal `sudo` or `sudo -u <name>` in front of a data-only program, with values typed as `path` (under a folder), `int` or `enum`. A `path` value is first resolved with `sudo realpath -e` as the target user and must still be under its folder; a symlink out is refused. A change made to the path between that check and the use is a documented limit, relevant only when someone other than the target user can write under the folder.
+- ACTION REQUIRED on hosts that use sudo path definitions: sudoers must allow `<program>` and `realpath` for the user. It must not allow `sh`. Definitions that run `sudo ... git` still need `sudo sh` and so a wider sudoers; prefer a literal git definition without sudo.
 
 ## v0.4.0-rc.19 — Add a server in one command
 
