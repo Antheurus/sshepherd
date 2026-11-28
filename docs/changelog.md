@@ -1,5 +1,14 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.14 — Preview every change, one change per server at a time, sync folders, pull repositories
+
+- Every command that changes something now takes `--dry-run`: it shows the exact command it would run on the server (file contents and request bodies appear only as their size and sha256) and how to undo it, runs nothing, and needs no `--yes`. `deploy run`, `hosts trust` and `db exec` keep the dry run they already had.
+- Every `--dry-run` is now written to the audit log with `outcome: "dry-run"`, and every row of a change carries a `run_id`.
+- Only one change runs on a server alias at a time, from any machine or session. A second one gets `LOCK_HELD` with the run_id of the change in progress and runs nothing; run it again once that one is done. A lock left behind by a crash is cleared by the next change once it is older than its timeout plus 60 seconds, and that is recorded in the audit log (`lock_reclaimed`). Commands that only read never wait for it.
+- New `sshepherd files sync <alias> ./site /opt/myapp/site --yes` copies a local folder to an allowlisted folder on the server. It only adds and updates files, never deletes, skips files that are already identical, checks every file by sha256 on the server, and returns counts and the added and overwritten paths, never file contents. Symlinks that lead out of the folder are refused. The default limit is 500 MiB (`--max-size` to change it).
+- New `sshepherd git pull <alias> /opt/myapp --yes` brings a repository on the server up to date by fast-forward only. It never rebases or merges; when the branch has diverged or local changes are in the way, it changes nothing and tells you to look with `git log` and `git diff-stat`. Remote URLs come back without credentials.
+- Behaviour change: `db exec` files are allowed 2 KiB less command length than before (128,000 bytes), to make room for the lock.
+
 ## v0.4.0-rc.13 — Governed database writes and verified backups
 
 - New `sshepherd db exec <target> --file ./change.sql --dry-run` runs a change file in one transaction, reports how many rows each statement touched, then rolls everything back. Run it again with `--yes` instead of `--dry-run` to commit.

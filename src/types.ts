@@ -66,6 +66,7 @@ export type SshErrorCode =
   | 'OUTPUT_TOO_LARGE'
   | 'PROFILE_DENIED'
   | 'DDL_REFUSED'
+  | 'LOCK_HELD'
   | 'INTERNAL_ERROR';
 
 /**
@@ -92,8 +93,9 @@ export interface ErrorInfo {
   budget_sec?: number;
   /** Timeout errors only: wall time spent in that phase before it was cut off. */
   elapsed_ms?: number;
-  /** `AUDIT_WRITE_FAILED` only: how the op itself ended — `ok`/`error` mean it ran, `refused` that it did not. */
-  op_outcome?: 'ok' | 'error' | 'refused';
+  /** `AUDIT_WRITE_FAILED` only: how the op itself ended — `ok`/`error` mean it ran, `refused` that it
+   *  did not, `dry-run` that it only reported its plan. */
+  op_outcome?: 'ok' | 'error' | 'refused' | 'dry-run';
   /** `AUDIT_WRITE_FAILED` only: the op's own error, when it had one; `data` keeps its result. */
   op_error?: ErrorInfo;
   /** Non-255 exits only: the last lines of the remote command's stderr, scrubbed. */
@@ -107,6 +109,8 @@ export interface ErrorExtras {
   hint?: string;
   next?: string;
   did_you_mean?: string[];
+  /** Structured detail for `ErrorInfo.data` (`LOCK_HELD`: the holder's run_id). */
+  data?: Record<string, unknown>;
 }
 
 /**
@@ -177,6 +181,37 @@ export interface AuditExtra {
 }
 
 export type OutputMode = 'native-json' | 'ndjson' | 'raw' | { parse: (stdout: string) => unknown };
+
+/** What a mutating op's `--dry-run` reports instead of running. */
+export interface OpPlan {
+  /** The remote command the op would run, with any payload it carries (file content, a request
+   *  body) replaced by `maskedPayload`; null for an op that changes only this machine. */
+  remote_command: string | null;
+  /** What a local-only op would change on this machine. */
+  local_action?: string;
+  /** How to reverse the change, or why it cannot be. */
+  undo: string;
+  /** Op-specific counts (`files sync`: files, directories, bytes). */
+  counts?: Record<string, number>;
+}
+
+/** A payload's stand-in inside a planned command: its size and sha256, never its bytes. */
+export function maskedPayload(payload: string | Uint8Array): string {
+  const bytes = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
+  const sha256 = new Bun.CryptoHasher('sha256').update(bytes).digest('hex');
+  return `<payload: ${bytes.length} bytes, sha256 ${sha256}>`;
+}
+
+/** The per-alias remote lock a mutating op's remote commands run under (`src/lock.ts`). */
+export interface RemoteLockHandle {
+  /** This run's id, written into the holder record and the audit row. */
+  runId: string;
+  /** `remoteCmd` wrapped so it runs only while this run holds the alias's lock. */
+  wrap: (remoteCmd: string, timeoutSec: number) => string;
+  /** Takes this run's lock lines out of a wrapped command's stderr, records a reclaim, and returns
+   *  the `LOCK_HELD` error when another run held the lock (the command did not run). */
+  settle: (commandStderr: string) => { stderr: string; held: ErrorInfo | null };
+}
 
 export interface OpContext {
   alias: string;
@@ -269,7 +304,20 @@ export interface OpSpec<T = unknown> {
   /** Args holding text the caller wrote that an error may quote back (`db query`'s SQL): a psql
    *  error value repeating one of its whole tokens stays visible in errors. */
   echoArgs?: string[];
-  runLocal?: (ctx: OpContext, sshConfigPath: string, transport?: TransportDeps) => T | Promise<T>;
+  /** `lock` is set for a mutating op that is about to change something: a host-local op that still
+   *  runs a remote change (`files sync`'s apply step) wraps that command with it. */
+  runLocal?: (
+    ctx: OpContext,
+    sshConfigPath: string,
+    transport?: TransportDeps,
+    lock?: RemoteLockHandle,
+  ) => T | Promise<T>;
+  /** Required on every mutating op (the registry contract test holds it): what `--dry-run` reports
+   *  instead of running. */
+  plan?: (ctx: OpContext) => OpPlan;
+  /** The op's own `--dry-run` path runs instead of `plan()`'s report: `deploy run` resolves its
+   *  recipe, `hosts trust` lists the presented fingerprints, `db exec` runs then rolls back. */
+  ownDryRun?: true;
   /** Optional: one or more allowlist gates `executeOp` enforces before `buildRemote`. */
   allowlist?: AllowlistPolicy[];
   /** Optional: fields for this op's audit row, called once when the row is written; `stateDir` is

@@ -4,6 +4,7 @@ import {
   type ComposePsEntry,
   DEFAULT_LOG_TAIL,
   DEFAULT_TIMEOUT_SEC,
+  DRY_RUN_ARG,
   LOG_TIMEOUT_SEC,
   optBool,
   optStr,
@@ -66,6 +67,16 @@ const deployRun: OpSpec<DeployPlan | { output: string }> = {
   shape: (parsed) => ({ output: (parsed as string).trim() }),
   shapeError: shapeDeployError,
   runLocal: (ctx) => planRecipe(loadRecipeFromCtx(ctx)),
+  ownDryRun: true,
+  plan: (ctx) => {
+    const recipe = loadRecipeFromCtx(ctx);
+    return {
+      remote_command: buildRunScript(recipe.steps, recipe.workdir),
+      undo: recipe.rollback
+        ? `sshepherd deploy rollback ${recipe.name} --yes runs the recipe's [rollback] block.`
+        : `The recipe declares no [rollback] block, so sshepherd has no undo for it; redeploy the previous version with its own recipe.`,
+    };
+  },
 };
 
 const deployStatus: OpSpec<ComposePsEntry[]> = {
@@ -91,7 +102,7 @@ const deployRollback: OpSpec<{ output: string }> = {
   group: 'deploy',
   name: 'rollback',
   summary: 'Roll back using the recipe [rollback] block — refuses when the recipe declares none.',
-  args: [arg('recipe', 'positional', true, 'Recipe name.')],
+  args: [arg('recipe', 'positional', true, 'Recipe name.'), DRY_RUN_ARG],
   mutating: true,
   exposes: 'content',
   timeoutSec: DEPLOY_TIMEOUT_SEC,
@@ -100,6 +111,10 @@ const deployRollback: OpSpec<{ output: string }> = {
   output: 'raw',
   buildRemote: (ctx) => buildRollbackCommand(loadRecipeFromCtx(ctx)),
   shape: (parsed) => ({ output: (parsed as string).trim() }),
+  plan: (ctx) => ({
+    remote_command: buildRollbackCommand(loadRecipeFromCtx(ctx)),
+    undo: `sshepherd deploy run ${reqStr(ctx, 'recipe')} --yes deploys the recipe forward again.`,
+  }),
 };
 
 const deployLogs: OpSpec<{ output: string }> = {
@@ -131,7 +146,7 @@ const deployMigrate: OpSpec<{ output: string }> = {
   group: 'deploy',
   name: 'migrate',
   summary: 'Run only the migrate-kind steps of a recipe, in resolved order.',
-  args: [arg('recipe', 'positional', true, 'Recipe name.')],
+  args: [arg('recipe', 'positional', true, 'Recipe name.'), DRY_RUN_ARG],
   mutating: true,
   exposes: 'content',
   timeoutSec: DEPLOY_TIMEOUT_SEC,
@@ -141,6 +156,13 @@ const deployMigrate: OpSpec<{ output: string }> = {
   buildRemote: (ctx) => {
     const recipe = loadRecipeFromCtx(ctx);
     return buildMigrateScript(recipe.steps, recipe.workdir);
+  },
+  plan: (ctx) => {
+    const recipe = loadRecipeFromCtx(ctx);
+    return {
+      remote_command: buildMigrateScript(recipe.steps, recipe.workdir),
+      undo: "sshepherd never reverses a migration; the application's own down migration (or a db backup taken first with sshepherd db backup) is the way back.",
+    };
   },
   shape: (parsed) => ({ output: (parsed as string).trim() }),
   shapeError: shapeDeployError,

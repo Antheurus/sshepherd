@@ -15,6 +15,7 @@ import {
   MAX_STDOUT_BYTES,
   MAX_TIMEOUT_SEC,
 } from './limits.ts';
+import { RemoteLock } from './lock.ts';
 import { assertOpPositionals, optBool } from './op-args.ts';
 import {
   enforceAllowlist,
@@ -47,6 +48,7 @@ import {
   type ErrorInfo,
   type OpContext,
   OpError,
+  type OpPlan,
   type OpSpec,
   type OutputMode,
   Premasked,
@@ -223,16 +225,24 @@ function auditIdentifiers(op: OpSpec, ctx: OpContext): Partial<Record<AuditIdent
   return identifiers;
 }
 
+interface AuditRun {
+  outcome: AuditOutcome;
+  /** A mutating run's id (its remote lock's holder record carries the same one). */
+  runId?: string;
+  lockReclaimed?: string;
+}
+
 function auditFor(
   deps: ExecuteDeps,
   op: OpSpec,
   alias: string,
   command: string,
   ctx: OpContext,
-  outcome: AuditOutcome,
+  run: AuditRun,
   envelope: Envelope<unknown>,
 ): void {
-  const ran = outcome !== 'refused';
+  const { outcome } = run;
+  const ran = outcome !== 'refused' && outcome !== 'dry-run';
   const extra = op.auditFields?.(ctx, dirname(deps.auditLogPath ?? auditLogPath()));
   auditMutating(
     {
@@ -249,6 +259,8 @@ function auditFor(
       bytes: Buffer.byteLength(serializeJson(envelope)),
       ...(extra === undefined ? {} : { extra }),
       ...(op.mutating && optBool(ctx, 'dry-run', false) ? { dryRun: true } : {}),
+      ...(run.runId === undefined ? {} : { runId: run.runId }),
+      ...(run.lockReclaimed === undefined ? {} : { lockReclaimed: run.lockReclaimed }),
     },
     deps.auditLogPath ? { logPath: deps.auditLogPath } : undefined,
   );
@@ -337,11 +349,13 @@ interface OpResult {
  * The one place an `OpSpec` is turned into an `Envelope`: gate mutating ops through
  * `confirmGate`/`auditMutating` (the ONE mutating path, no per-op bespoke gating), resolve
  * the remote command (or run the host-local fallback), execute it through `transport.run`
- * (the single execution path), parse per `output`, then `shape` into the final payload.
- * `deploy run --dry-run` executes nothing and mutates nothing, so it is exempt from the
- * gate/audit — every other mutating op requires `--yes` (or an interactive confirm the CLI
- * resolves into `deps.yes`) and always writes exactly one audit line once the op has ended,
- * whether it succeeded, failed, was refused, or threw. Nothing escapes as an exception: a throw
+ * (the single execution path) under the alias's remote lock when it changes something, parse
+ * per `output`, then `shape` into the final payload. A mutating op's `--dry-run` needs no
+ * confirmation and returns its `plan()` (the masked remote command and an undo hint) without
+ * running anything, except the ops with their own dry run (`ownDryRun`); every other mutating
+ * call requires `--yes` (or an interactive confirm the CLI resolves into `deps.yes`). Every
+ * mutating call, a dry run included, writes exactly one audit line once the op has ended,
+ * whether it succeeded, failed, was refused, planned, or threw. Nothing escapes as an exception: a throw
  * becomes an `INVALID_ARGS`/`VALIDATION_ERROR` envelope (the caller's input) or an
  * `INTERNAL_ERROR` one (ours). An audit line that cannot be written leaves a mutating op's own
  * envelope standing with an `AUDIT_UNWRITABLE` warning (the op already ran), and turns a content
@@ -358,7 +372,9 @@ export async function executeOp(
   const dryRun = op.mutating && optBool(ctx, 'dry-run', false);
   const requiresConfirm = op.mutating && !dryRun;
   const auditedDryRun = dryRun && DRY_RUN_EXECUTES.has(command);
-  const audited = requiresConfirm || auditedDryRun || (!op.mutating && op.exposes === 'content');
+  const audited = op.mutating || op.exposes === 'content';
+  const runId = op.mutating ? Bun.randomUUIDv7() : undefined;
+  const lock = requiresConfirm || auditedDryRun ? new RemoteLock(ctx.alias, runId) : undefined;
   let outcome: AuditOutcome = 'error';
   let envelope: Envelope<unknown>;
   let commandStderr = '';
@@ -374,7 +390,17 @@ export async function executeOp(
       outputTruncated: cutAtTransport = false,
       premasked = 0,
       identity: scrubOptions.identity,
-    } = await runOp(op, ctx, deps, command, requiresConfirm, startedAtMs));
+    } = await runOp(
+      op,
+      ctx,
+      deps,
+      command,
+      { requiresConfirm, planOnly: dryRun && !op.ownDryRun, lock },
+      startedAtMs,
+    ));
+    if (dryRun && !auditedDryRun && outcome === 'ok') {
+      outcome = 'dry-run';
+    }
   } catch (err) {
     const error = err instanceof OpError ? opErrorInfo(err) : internalErrorInfo(command, err);
     envelope = buildEnvelope({
@@ -391,10 +417,11 @@ export async function executeOp(
   if (!audited) {
     return envelope;
   }
+  const lockReclaimed = lock?.reclaimed ?? undefined;
   try {
-    auditFor(deps, op, ctx.alias, command, ctx, outcome, envelope);
+    auditFor(deps, op, ctx.alias, command, ctx, { outcome, runId, lockReclaimed }, envelope);
   } catch (err) {
-    if (!requiresConfirm) {
+    if (!requiresConfirm && !(dryRun && !auditedDryRun)) {
       return unauditedEnvelope(envelope, command, outcome);
     }
     const { role, errno } =
@@ -428,12 +455,43 @@ function unauditedEnvelope(
   return { ...envelope, ok: false, error };
 }
 
+/** Words of a planned command that name an arg resolved from local config (`hiddenArgs`: a db
+ *  target's user, database, container) become `<arg>`, as the scrubber masks them in errors. */
+function maskHiddenArgs(op: OpSpec, ctx: OpContext, plan: OpPlan): OpPlan {
+  if (plan.remote_command === null) {
+    return plan;
+  }
+  let text = plan.remote_command;
+  const hidden = (op.hiddenArgs ?? [])
+    .map((name) => ({ name, value: ctx.args[name] }))
+    .filter((entry): entry is { name: string; value: string } => typeof entry.value === 'string')
+    .filter((entry) => entry.value.length > 0)
+    .sort((a, b) => b.value.length - a.value.length);
+  for (const { name, value } of hidden) {
+    const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    text = text.replace(
+      new RegExp(`(?<![A-Za-z0-9_.-])${escaped}(?![A-Za-z0-9_.-])`, 'g'),
+      `<${name}>`,
+    );
+  }
+  return { ...plan, remote_command: text };
+}
+
+interface RunMode {
+  /** A mutating op without `--dry-run`: the confirm gate applies. */
+  requiresConfirm: boolean;
+  /** `--dry-run` on a mutating op without its own dry run: report `plan()`, run nothing. */
+  planOnly: boolean;
+  /** Set when the op is about to change the host: its remote command runs under this lock. */
+  lock: RemoteLock | undefined;
+}
+
 async function runOp(
   op: OpSpec,
   ctx: OpContext,
   deps: ExecuteDeps,
   command: string,
-  requiresConfirm: boolean,
+  mode: RunMode,
   startedAtMs: number,
 ): Promise<OpResult> {
   const finish = (data: unknown, error: ErrorInfo | null, outcome: AuditOutcome): OpResult => ({
@@ -452,12 +510,18 @@ async function runOp(
     return finish(null, denied, 'refused');
   }
 
-  if (!confirmGate({ mutating: requiresConfirm, yes: deps.yes ?? false })) {
+  if (!confirmGate({ mutating: mode.requiresConfirm, yes: deps.yes ?? false })) {
     return finish(null, errorInfo('CONFIRMATION_REQUIRED'), 'refused');
   }
 
   assertOpPositionals(op, ctx);
   enforceAllowlist(op.allowlist, ctx);
+  if (mode.planOnly) {
+    if (op.plan === undefined) {
+      throw new Error(`registry: mutating op '${command}' declares no plan()`);
+    }
+    return finish({ dry_run: true, ...maskHiddenArgs(op, ctx, op.plan(ctx)) }, null, 'dry-run');
+  }
   const remoteCmd = op.buildRemote(ctx);
 
   if (remoteCmd === null) {
@@ -468,20 +532,21 @@ async function runOp(
     }
     const sshConfigPath = deps.sshConfigPath ?? defaultSshConfigPath();
     try {
-      const data = await op.runLocal(ctx, sshConfigPath, deps.transport);
+      const data = await op.runLocal(ctx, sshConfigPath, deps.transport, mode.lock);
       return finish(data, null, 'ok');
     } catch (err) {
       if (err instanceof OpError) {
-        return finish(null, opErrorInfo(err), 'error');
+        return finish(null, opErrorInfo(err), err.code === 'LOCK_HELD' ? 'refused' : 'error');
       }
       throw err;
     }
   }
 
+  const timeoutSec = effectiveTimeoutSec(op, ctx, deps);
   const result = await run(
     ctx.alias,
-    remoteCmd,
-    effectiveTimeoutSec(op, ctx, deps),
+    mode.lock === undefined ? remoteCmd : mode.lock.wrap(remoteCmd, timeoutSec),
+    timeoutSec,
     withConfigPath(deps),
     {
       stdoutCap: op.mutating || keepsTail(op) ? 'drain-tail' : 'kill-head',
@@ -490,17 +555,20 @@ async function runOp(
   );
   const outputTruncated = result.raw.outputTruncated === true;
   const { identity } = result;
+  const settled = mode.lock?.settle(result.raw.commandStderr);
+  if (settled?.held) {
+    return { ...finish(null, settled.held, 'refused'), identity };
+  }
+  const raw = settled ? { ...result.raw, commandStderr: settled.stderr } : result.raw;
   if (result.error) {
     const data =
-      op.shapeError?.(result.raw, ctx) ??
-      partialStdout(op, ctx, result.error, result.raw.stdout) ??
-      null;
-    const refined = op.refineError?.(result.raw.commandStderr, result.error, ctx) ?? result.error;
-    const errorData = op.errorData?.(result.raw.commandStderr);
+      op.shapeError?.(raw, ctx) ?? partialStdout(op, ctx, result.error, raw.stdout) ?? null;
+    const refined = op.refineError?.(raw.commandStderr, result.error, ctx) ?? result.error;
+    const errorData = op.errorData?.(raw.commandStderr);
     const error = errorData ? { ...refined, data: errorData } : refined;
     return {
       ...finish(data, error, 'error'),
-      commandStderr: op.exposeStderr === false ? '' : result.raw.commandStderr,
+      commandStderr: op.exposeStderr === false ? '' : raw.commandStderr,
       outputTruncated,
       identity,
     };
@@ -510,7 +578,7 @@ async function runOp(
     const tailCut = outputTruncated && keepsTail(op) && !op.mutating;
     const parsed = parseByMode(
       op.output,
-      tailCut ? dropPartialFirstLine(result.raw.stdout) : result.raw.stdout,
+      tailCut ? dropPartialFirstLine(raw.stdout) : raw.stdout,
       outputTruncated && !tailCut,
     );
     const shaped = op.shape(parsed, ctx);

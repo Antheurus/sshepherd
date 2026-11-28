@@ -113,6 +113,8 @@ describe('registry — getOp/listOps', () => {
     ['deploy', 'migrate'],
     ['security', 'harden'],
     ['files', 'upload'],
+    ['files', 'sync'],
+    ['git', 'pull'],
     ['hosts', 'trust'],
     ['http', 'send'],
     ['exec', 'change'],
@@ -1065,7 +1067,7 @@ describe('executeOp — mutating gate: the ONE path every mutating op goes throu
     expect(readAuditLines(auditLogPath)).toHaveLength(0);
   });
 
-  test('deploy run --dry-run needs no --yes, executes nothing, and writes no audit line', async () => {
+  test('deploy run --dry-run needs no --yes, executes nothing, and writes one dry-run audit line', async () => {
     const op = getOp('deploy', 'run');
     if (!op) {
       throw new Error('deploy run op missing');
@@ -1093,7 +1095,9 @@ describe('executeOp — mutating gate: the ONE path every mutating op goes throu
       ]);
       expect(data.steps.find((s) => s.name === 'migrate')?.mutates).toBe(true);
       expect(data.steps.find((s) => s.name === 'verify')?.mutates).toBe(false);
-      expect(readAuditLines(auditLogPath)).toHaveLength(0);
+      expect(readAuditLines(auditLogPath)).toEqual([
+        expect.objectContaining({ command: 'deploy run', outcome: 'dry-run', dry_run: true }),
+      ]);
     } finally {
       delete process.env.SSHEPHERD_RECIPE_PATH;
     }

@@ -1,4 +1,4 @@
-import { arg, DEFAULT_TIMEOUT_SEC, optBool } from '../op-args.ts';
+import { arg, DEFAULT_TIMEOUT_SEC, DRY_RUN_ARG, optBool } from '../op-args.ts';
 import { parseAuthorizedKeysLine, parseFingerprintLine } from '../parsers/authorized-keys.ts';
 import { parseFail2banStatus } from '../parsers/fail2ban.ts';
 import { splitSections } from '../parsers/sections.ts';
@@ -56,12 +56,17 @@ const securityHarden: OpSpec<{ applied: string[]; keep_session: boolean }> = {
       false,
       'Default true. Pass false to also apply lockout-risky directives (PermitRootLogin no, PasswordAuthentication no).',
     ),
+    DRY_RUN_ARG,
   ],
   mutating: true,
   exposes: 'none',
   timeoutSec: DEFAULT_TIMEOUT_SEC,
   output: 'raw',
   buildRemote: (ctx) => buildHardenScript(optBool(ctx, 'keep-session', true)),
+  plan: (ctx) => ({
+    remote_command: buildHardenScript(optBool(ctx, 'keep-session', true)),
+    undo: 'sshd_config is copied to /etc/ssh/sshd_config.bak-<UTC time> before any change; to undo, copy it back over /etc/ssh/sshd_config, check it with sshd -t and reload sshd.',
+  }),
   shape: (_parsed, ctx) => {
     const keepSession = optBool(ctx, 'keep-session', true);
     const directives = keepSession

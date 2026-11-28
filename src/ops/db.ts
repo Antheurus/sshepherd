@@ -66,7 +66,7 @@ import {
   DB_TIMEOUT_SEC,
   MAX_TIMEOUT_SEC,
 } from '../limits.ts';
-import { arg, optBool, optStr, optStrOrNull, readRecord, reqStr } from '../op-args.ts';
+import { arg, DRY_RUN_ARG, optBool, optStr, optStrOrNull, readRecord, reqStr } from '../op-args.ts';
 import { MASK, scrubText } from '../scrub.ts';
 import {
   DB_BACKUP_DEFAULT_DIR,
@@ -1228,6 +1228,11 @@ const dbExec: OpSpec<DbExecResult> = {
     }
     return command;
   },
+  ownDryRun: true,
+  plan: (ctx) => ({
+    remote_command: dbExec.buildRemote(ctx),
+    undo: `sshepherd keeps no copy of the rows a db exec changes; take one first with sshepherd db backup ${reqStr(ctx, 'target')} --yes, and review the change with --dry-run, which runs it and rolls it back.`,
+  }),
   shapeError: (raw) => ({
     committed: raw.commandStderr.includes(EXEC_TXN_ENDED_MARKER) ? null : false,
     statements_ok: parseExecOutput(raw.stdout).rows.size,
@@ -1343,6 +1348,7 @@ const dbBackup: OpSpec<DbBackupResult> = {
       false,
       `Dumps of this target to keep, 1-${DB_BACKUP_KEEP_MAX} (default backup_keep, else 7); older ones in the directory are deleted.`,
     ),
+    DRY_RUN_ARG,
   ],
   mutating: true,
   exposes: 'metadata',
@@ -1365,6 +1371,10 @@ const dbBackup: OpSpec<DbBackupResult> = {
       maxBytes: wholeNumber(ctx.args.backup_max_bytes ?? String(DB_BACKUP_MAX_BYTES_DEFAULT)),
     });
   },
+  plan: (ctx) => ({
+    remote_command: dbBackup.buildRemote(ctx),
+    undo: `The new dump can be deleted from the target's backup directory by hand; the oldest dumps pruned past --keep / backup_max_bytes are gone for good, so raise --keep to keep them (now ${keepCount(ctx)}).`,
+  }),
   shape: (parsed, ctx) => {
     const { values, pruned } = parsed as ReturnType<typeof parseMarkerLines>;
     const fields = (values.get('__BACKUP__') ?? '').split(' ');

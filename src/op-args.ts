@@ -111,6 +111,14 @@ export function arg(
   return { name, kind, required, description };
 }
 
+/** `--dry-run` on a mutating op without a dry run of its own: `executeOp` returns its `plan()`. */
+export const DRY_RUN_ARG = arg(
+  'dry-run',
+  'flag',
+  false,
+  'Show the remote command this would run (payloads masked) and how to undo it; run nothing, no --yes needed.',
+);
+
 export function readRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
 }

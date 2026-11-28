@@ -35,6 +35,11 @@
         "name": "auth-header",
         "kind": "flag",
         "required": false
+      },
+      {
+        "name": "dry-run",
+        "kind": "flag",
+        "required": false
       }
     ]
   },
@@ -130,7 +135,8 @@
               "enum": [
                 "ok",
                 "error",
-                "refused"
+                "refused",
+                "dry-run"
               ]
             },
             "op_error": {

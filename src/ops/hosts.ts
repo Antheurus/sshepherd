@@ -368,6 +368,12 @@ const hostsTrust: OpSpec<HostsTrustResult> = {
   output: 'raw',
   buildRemote: () => null,
   shape: (parsed) => parsed as HostsTrustResult,
+  ownDryRun: true,
+  plan: (ctx) => ({
+    remote_command: null,
+    local_action: `record in the known_hosts '${ctx.alias}' uses the host key whose fingerprint is ${typeof ctx.args.fingerprint === 'string' ? ctx.args.fingerprint : '<--fingerprint>'}${optBool(ctx, 'all-types', false) ? ', and every other key type the host presents' : ''}`,
+    undo: "remove the host's lines from that known_hosts file (ssh-keygen -R <host> -f <that file>); the next connection is then refused until the key is trusted again.",
+  }),
   runLocal: async (ctx, _sshConfigPath, transport) => {
     const scan = await scanHostKeys(ctx.alias, transport);
     if (scan.error !== null) {

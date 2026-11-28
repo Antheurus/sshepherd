@@ -2,9 +2,10 @@ import {
   GIT_DIFF_STAT_MAX_FILES,
   GIT_LOG_DEFAULT_COMMITS,
   GIT_LOG_MAX_COMMITS,
+  GIT_PULL_TIMEOUT_SEC,
   GIT_TIMEOUT_SEC,
 } from '../limits.ts';
-import { arg, optStrOrNull, reqStr } from '../op-args.ts';
+import { arg, DRY_RUN_ARG, optStrOrNull, reqStr } from '../op-args.ts';
 import { shellJoin, shq } from '../quote.ts';
 import { type OpContext, OpError, type OpSpec } from '../types.ts';
 
@@ -320,4 +321,114 @@ const gitDiffStat: OpSpec<GitDiffStat> = {
   },
 };
 
-export const gitOps = [gitHead, gitLog, gitDiffStat] as OpSpec[];
+const NOT_FF = '__NOT_FF__';
+const DIRTY = '__DIRTY__';
+const DETACHED = '__DETACHED__';
+const NO_UPSTREAM = '__NO_UPSTREAM__';
+
+/** The change `git pull` makes, after `gitPrelude`'s checks: fetch and fast-forward only, never a
+ *  rebase or a merge commit, never into submodules. It runs as a plain `git` with hooks and the
+ *  fsmonitor switched off; the fetch needs the host's own credential helper, ssh command and
+ *  transports, so `gb`'s offline overrides are not applied to it. git's own output is captured with
+ *  every `user:password@` cut out of URLs on the host, and reaches stderr only on a failure that is
+ *  not one of the refusals below. */
+function gitPullBody(): string[] {
+  return [
+    'gp() { git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -C "$p" "$@"; }',
+    `b=$(gb symbolic-ref --short -q HEAD) || { echo ${DETACHED}; exit 0; }`,
+    `u=$(gb rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || { echo ${NO_UPSTREAM}; exit 0; }`,
+    'before=$(gb rev-parse HEAD)',
+    'out=$(gp pull --ff-only --no-rebase --no-recurse-submodules -q 2>&1); rc=$?',
+    `out=$(printf '%s\n' "$out" | sed 's#://[^/@]*@#://#g')`,
+    'if [ "$rc" -ne 0 ]; then',
+    `case $out in *"ot possible to fast-forward"*|*"iverg"*) echo ${NOT_FF}; exit 0 ;; *"would be overwritten"*) echo ${DIRTY}; exit 0 ;; esac`,
+    `printf '%s\n' "$out" >&2`,
+    'exit 1',
+    'fi',
+    'after=$(gb rev-parse HEAD)',
+    'echo "branch=$b"',
+    'echo "upstream=$u"',
+    'echo "before=$before"',
+    'echo "after=$after"',
+    'echo "pulled=$(gb rev-list --count "$before..$after")"',
+    `g remote -v | awk ${shq(REMOTES_AWK)}`,
+  ];
+}
+
+function refusePull(text: string, ctx: OpContext): void {
+  const path = reqStr(ctx, 'path');
+  const read = `sshepherd git log ${ctx.alias} ${path} and sshepherd git diff-stat ${ctx.alias} ${path}`;
+  const messages: Record<string, [string, string]> = {
+    [NOT_FF]: [
+      `'${path}' cannot fast-forward to its upstream (it has commits the upstream lacks, or the two diverged); nothing changed`,
+      `Read where it stands with ${read}; git pull only fast-forwards, so a human merges or rebases on the host.`,
+    ],
+    [DIRTY]: [
+      `local changes in '${path}' would be overwritten by the pull; nothing changed`,
+      `See them with sshepherd git diff-stat ${ctx.alias} ${path}; a human commits, stashes or discards them on the host.`,
+    ],
+    [DETACHED]: [
+      `'${path}' has a detached HEAD, so there is no branch to pull into; nothing changed`,
+      `See where HEAD is with sshepherd git head ${ctx.alias} ${path}; a human checks out the branch on the host.`,
+    ],
+    [NO_UPSTREAM]: [
+      `the current branch of '${path}' has no upstream to pull from; nothing changed`,
+      'A human sets one on the host (git branch --set-upstream-to=<remote>/<branch>).',
+    ],
+  };
+  const refusal = messages[text.trim()];
+  if (refusal !== undefined) {
+    throw new OpError('VALIDATION_ERROR', `git pull: ${refusal[0]}`, {
+      hint: refusal[1],
+      next: `sshepherd git log ${ctx.alias} ${path}`,
+    });
+  }
+}
+
+interface GitPull {
+  branch: string | null;
+  upstream: string | null;
+  before: string | null;
+  after: string | null;
+  updated: boolean;
+  commits_pulled: number;
+  remotes: GitRemote[];
+}
+
+const gitPull: OpSpec<GitPull> = {
+  group: 'git',
+  name: 'pull',
+  summary:
+    'Fast-forward a repository on the host to its upstream (git pull --ff-only, never a rebase or a merge): branch, the commit before and after, commits pulled, and remote URLs with any credential removed. Needs --yes; refuses a non-fast-forward or local changes it would overwrite.',
+  args: [...PATH_ARGS, DRY_RUN_ARG],
+  mutating: true,
+  exposes: 'metadata',
+  timeoutSec: GIT_PULL_TIMEOUT_SEC,
+  output: 'raw',
+  allowlist: [{ kind: 'path', scope: 'files', argName: 'path' }],
+  buildRemote: (ctx) => gitCommand(reqStr(ctx, 'path'), gitPullBody()),
+  shape: (parsed, ctx) => {
+    const text = parsed as string;
+    refuseMarker(text, ctx);
+    refusePull(text, ctx);
+    const lines = text.split('\n');
+    const before = field(lines, 'before');
+    const after = field(lines, 'after');
+    const pulled = Number((field(lines, 'pulled') ?? '0').trim());
+    return {
+      branch: field(lines, 'branch'),
+      upstream: field(lines, 'upstream'),
+      before,
+      after,
+      updated: before !== after,
+      commits_pulled: Number.isInteger(pulled) ? pulled : 0,
+      remotes: readRemotes(lines),
+    };
+  },
+  plan: (ctx) => ({
+    remote_command: gitCommand(reqStr(ctx, 'path'), gitPullBody()),
+    undo: `git pull only fast-forwards: the real run reports before, the commit the branch was at, and moving the branch back to it on the host (git -C ${reqStr(ctx, 'path')} reset --keep <before>) undoes it.`,
+  }),
+};
+
+export const gitOps = [gitHead, gitLog, gitDiffStat, gitPull] as OpSpec[];

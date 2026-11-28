@@ -25,7 +25,7 @@ const ERROR_FIELDS: Record<keyof ErrorInfo, JsonSchema> = {
   timeout_sec: { type: 'integer' },
   budget_sec: { type: 'integer' },
   elapsed_ms: { type: 'integer' },
-  op_outcome: { enum: ['ok', 'error', 'refused'] },
+  op_outcome: { enum: ['ok', 'error', 'refused', 'dry-run'] },
   op_error: { type: 'object', description: 'AUDIT_WRITE_FAILED only: the op error, same shape.' },
   stderr_tail: {
     type: 'string',

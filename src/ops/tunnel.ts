@@ -1,4 +1,4 @@
-import { arg, DEFAULT_TIMEOUT_SEC } from '../op-args.ts';
+import { arg, DEFAULT_TIMEOUT_SEC, DRY_RUN_ARG } from '../op-args.ts';
 import {
   closeTunnel,
   DEFAULT_DURATION_SEC,
@@ -47,6 +47,7 @@ const tunnelOpen: OpSpec<TunnelOpenResult> = {
       false,
       `Tunnel lifetime in seconds before it self-closes (default ${DEFAULT_DURATION_SEC}, max ${MAX_DURATION_SEC}).`,
     ),
+    DRY_RUN_ARG,
   ],
   mutating: true,
   exposes: 'none',
@@ -54,6 +55,11 @@ const tunnelOpen: OpSpec<TunnelOpenResult> = {
   output: 'raw',
   buildRemote: () => null,
   shape: (parsed) => parsed as TunnelOpenResult,
+  plan: (ctx) => ({
+    remote_command: null,
+    local_action: `start a local ssh -N ${String(ctx.args.kind)} forward through '${ctx.alias}' that closes itself after ${typeof ctx.args.duration === 'string' ? ctx.args.duration : DEFAULT_DURATION_SEC} s`,
+    undo: 'sshepherd tunnel close <id> --yes with the id tunnel open returns, or let it expire.',
+  }),
   runLocal: async (ctx, sshConfigPath) => {
     const kind = ctx.args.kind as TunnelKind;
     const durationSec =
@@ -117,13 +123,18 @@ const tunnelClose: OpSpec<TunnelCloseResultShape> = {
   group: 'tunnel',
   name: 'close',
   summary: 'Close an open tunnel by id (idempotent — an already-gone id still succeeds).',
-  args: [arg('id', 'positional', true, "Tunnel id, as returned by 'tunnel open'.")],
+  args: [arg('id', 'positional', true, "Tunnel id, as returned by 'tunnel open'."), DRY_RUN_ARG],
   mutating: true,
   exposes: 'none',
   timeoutSec: DEFAULT_TIMEOUT_SEC,
   output: 'raw',
   buildRemote: () => null,
   shape: (parsed) => parsed as TunnelCloseResultShape,
+  plan: (ctx) => ({
+    remote_command: null,
+    local_action: `stop tunnel ${String(ctx.args.id)} and remove its record`,
+    undo: 'A closed tunnel cannot be reopened under its id; sshepherd tunnel open starts a new one.',
+  }),
   runLocal: (ctx) => closeTunnel(ctx.args.id as string),
 };
 

@@ -1,5 +1,12 @@
 import { SERVICES_TIMEOUT_SEC } from '../limits.ts';
-import { arg, type ComposePsEntry, readRecord, reqStr, shapeComposePsEntry } from '../op-args.ts';
+import {
+  arg,
+  type ComposePsEntry,
+  DRY_RUN_ARG,
+  readRecord,
+  reqStr,
+  shapeComposePsEntry,
+} from '../op-args.ts';
 import { parseHumanBytesPair, parsePercent } from '../parsers/bytes.ts';
 import { type PortMapping, parseInspectPorts } from '../parsers/docker-ports.ts';
 import { parseSystemctlShow } from '../parsers/systemctl-show.ts';
@@ -397,13 +404,32 @@ const servicesRestart: OpSpec<{ container: string; restarted: boolean }> = {
   group: 'services',
   name: 'restart',
   summary: 'docker restart a container.',
-  args: [arg('container', 'positional', true, 'Container name or ID.')],
+  args: [arg('container', 'positional', true, 'Container name or ID.'), DRY_RUN_ARG],
   mutating: true,
   exposes: 'none',
   timeoutSec: SERVICES_TIMEOUT_SEC,
   output: 'raw',
   buildRemote: (ctx) => shellJoin(['docker', 'restart', '--', reqStr(ctx, 'container')]),
   shape: (_parsed, ctx) => ({ container: reqStr(ctx, 'container'), restarted: true }),
+  plan: (ctx) => ({
+    remote_command: servicesRestart.buildRemote(ctx),
+    undo: `A restart cannot be undone: the container comes back with the same image and config. If it does not come back healthy, read why with sshepherd logs docker ${ctx.alias} ${reqStr(ctx, 'container')}.`,
+  }),
+};
+
+/** How each systemctl verb is reversed. */
+const SYSTEMCTL_UNDO: Record<
+  'start' | 'stop' | 'restart' | 'reload',
+  (alias: string, unit: string) => string
+> = {
+  start: (alias, unit) =>
+    `sshepherd services systemctl-stop ${alias} ${unit} --yes stops it again.`,
+  stop: (alias, unit) =>
+    `sshepherd services systemctl-start ${alias} ${unit} --yes starts it again.`,
+  restart: (alias, unit) =>
+    `A restart cannot be undone; sshepherd services systemctl-status ${alias} ${unit} shows whether it came back.`,
+  reload: (alias, unit) =>
+    `A reload cannot be undone; to return to the previous config, put it back and reload again (sshepherd services systemctl-status ${alias} ${unit} shows the unit).`,
 };
 
 /** One factory for all four systemctl verbs — variation (the verb) is data, not four near-identical OpSpecs. */
@@ -415,13 +441,17 @@ function systemctlVerbOp(
     group: 'services',
     name,
     summary: `systemctl ${verb} a unit.`,
-    args: [arg('unit', 'positional', true, 'systemd unit name.')],
+    args: [arg('unit', 'positional', true, 'systemd unit name.'), DRY_RUN_ARG],
     mutating: true,
     exposes: 'none',
     timeoutSec: SERVICES_TIMEOUT_SEC,
     output: 'raw',
     buildRemote: (ctx) => shellJoin(['systemctl', verb, '--', reqStr(ctx, 'unit')]),
     shape: (_parsed, ctx) => ({ unit: reqStr(ctx, 'unit'), action: verb }),
+    plan: (ctx) => ({
+      remote_command: shellJoin(['systemctl', verb, '--', reqStr(ctx, 'unit')]),
+      undo: SYSTEMCTL_UNDO[verb](ctx.alias, reqStr(ctx, 'unit')),
+    }),
   };
 }
 

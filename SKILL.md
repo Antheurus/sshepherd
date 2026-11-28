@@ -128,7 +128,7 @@ The **first positional** differs by group:
 | Flag | Effect |
 |---|---|
 | `--yes` | confirm a mutating op — required; sshepherd never prompts interactively |
-| `--dry-run` | `deploy run` only: print the resolved plan, execute nothing, no `--yes` needed |
+| `--dry-run` | any mutating op: return `remote_command` (payloads as `<payload: N bytes, sha256 ...>`, target names as `<arg>`) and an `undo` hint, run nothing, no `--yes` needed, audited with `outcome: "dry-run"`. Three keep their own dry run: `deploy run` prints the resolved plan, `hosts trust` lists the presented fingerprints, `db exec` runs then rolls back |
 | `--timeout <sec>` | any op: seconds the remote command may run, 1-3600 (each op has its own default); out of range returns `INVALID_ARGS` |
 | `--max-bytes <n>` | any op: the printed JSON never exceeds n bytes, 8192-2097152 (default 65536); a cut sets `output_truncated: true` and keeps `error` whole |
 | `--fields <a,b.c>` | any op: keep only these dot paths of `data` (a leading `data.` is optional; a list is walked per item); paths that matched nothing come back in `fields_unmatched` |
@@ -157,7 +157,7 @@ Exit codes: `0` success, `1` the op ran and failed (transport/command error, or 
 `CONFIRMATION_REQUIRED`), `2` a usage error (unknown group/action, missing required
 argument — no ssh connection was attempted).
 
-## Quick reference — 16 registry-driven groups (79 ops) + 1 `setup` group (7 sub-groups, 16 actions)
+## Quick reference — 16 registry-driven groups (81 ops) + 1 `setup` group (7 sub-groups, 16 actions)
 
 ```bash
 # hosts
@@ -212,6 +212,8 @@ sshepherd files find web-01 /opt/myapp --name '*.log'
 sshepherd files download web-01 /opt/myapp/backup.sql ./backup.sql
 sshepherd files disk-usage web-01 /var/lib/docker
 sshepherd files upload web-01 ./local.conf /opt/myapp/local.conf --yes
+sshepherd files sync web-01 ./site /opt/myapp/site --dry-run      # counts: files, directories, bytes
+sshepherd files sync web-01 ./site /opt/myapp/site --yes          # add/update only, sha256-verified on the host; default max 500 MiB (--max-size)
 
 # env (key names only — values never leave the host)
 sshepherd env keys web-01 --container myapp   # only a container listed in containers = [...] in targets.toml
@@ -275,10 +277,11 @@ sshepherd wait for web-01 --until 'log-contains:listening on@container=myapp' --
 sshepherd wait for web-01 --until port-open:5432
 sshepherd wait for web-01 --until url:http://127.0.0.1:8080/health:status=200
 
-# git (read-only; the path is an allowlisted repository root; remote URLs come back without credentials)
+# git (the path is an allowlisted repository root; remote URLs come back without credentials)
 sshepherd git head web-01 /opt/myapp
 sshepherd git log web-01 /opt/myapp --n 10
 sshepherd git diff-stat web-01 /opt/myapp
+sshepherd git pull web-01 /opt/myapp --yes      # fast-forward only, never a rebase or merge; refuses a non-ff
 
 # exec (only commands a human declared in ~/.config/sshepherd/exec/<alias>.toml, 0600; see references/exec.md)
 sshepherd exec list web-01                                                        # names, params, mutating
@@ -316,7 +319,12 @@ sshepherd setup ssh-alias adopt-env ./my-project --yes                 # SSH_* /
 2. **Every mutating op needs `--yes`, always writes an audit line.** sshepherd never
    prompts interactively (agent-first design) — without `--yes` a mutating op returns a
    `CONFIRMATION_REQUIRED` envelope and refuses before touching ssh. Success *and* failure
-   both get an audit line in `~/.local/state/sshepherd/audit.jsonl`.
+   both get an audit line in `~/.local/state/sshepherd/audit.jsonl`, each with its `run_id`.
+   **A mutating op takes a per-alias lock on the host while it runs:** a second change through
+   the same alias, from any machine or session, gets `LOCK_HELD` with the holder's run_id
+   (`error.data.holder_run_id`) and runs nothing; retry once that run is done. A lock left by a
+   crash is reclaimed once it is older than its holder's timeout plus 60 s, and the reclaim is
+   recorded in the audit row (`lock_reclaimed`). Reads never take it.
    **`SSHEPHERD_PROFILE` caps what a caller may run, before any ssh call:** `read` (every
    read-only op and any `--dry-run` but `db exec`'s), `deploy` (adds services/config/files/deploy/tunnel
    changes), `admin` (adds `security harden` and `hosts trust`). Unset means `admin`; any other
@@ -472,6 +480,7 @@ sshepherd setup ssh-alias adopt-env ./my-project --yes                 # SSH_* /
 | `AUDIT_WRITE_FAILED` | a content read (`logs *`, `files cat`, …) finished but its audit line could not be written; `data` keeps the op's result, `error.op_outcome` says how it ended (`ok`/`error` ran, `refused` did not) and `error.op_error` holds its own error. A mutating op is never failed for this: it keeps its own envelope plus a `warnings[]` entry `AUDIT_UNWRITABLE` (`path_role` `state_dir`/`audit_archive`/`audit_file`, `errno`, a `hint` naming the fix) — do not re-run either just to record it |
 | `INTERNAL_ERROR` | sshepherd failed while running the op (a bug or an unparseable reply from the host); the message names only the error class |
 | `CONFIRMATION_REQUIRED` | a mutating op ran without `--yes` — refused before any ssh call |
+| `LOCK_HELD` | another sshepherd run holds the alias's remote lock (it is changing that host right now); nothing ran; `error.data.holder_run_id` names it; retryable once it is done |
 | `PROFILE_DENIED` | the op needs a higher `SSHEPHERD_PROFILE` than the caller holds (or a target's `max_profile` caps it, or the profile value is unknown) — refused before any ssh call |
 
 Every failure is a JSON envelope whose `error` carries `hint` (what to do), `retryable` (whether the

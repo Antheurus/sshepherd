@@ -115,7 +115,8 @@
               "enum": [
                 "ok",
                 "error",
-                "refused"
+                "refused",
+                "dry-run"
               ]
             },
             "op_error": {

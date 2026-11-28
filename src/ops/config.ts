@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import {
   arg,
   DEFAULT_TIMEOUT_SEC,
+  DRY_RUN_ARG,
   FILE_CAT_MAX_BYTES,
   FILE_TIMEOUT_SEC,
   optStr,
@@ -13,7 +14,13 @@ import {
 import { shellJoin, shq } from '../quote.ts';
 import { isEnvFile, maskEnvContent, REVEAL_DENYLIST_PATTERNS } from '../scrub.ts';
 import { parseTomlFile } from '../toml-parse.ts';
-import { type AllowlistPolicy, type OpContext, OpError, type OpSpec } from '../types.ts';
+import {
+  type AllowlistPolicy,
+  maskedPayload,
+  type OpContext,
+  OpError,
+  type OpSpec,
+} from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // config
@@ -375,6 +382,7 @@ const configPut: OpSpec<{ written: boolean }> = {
       true,
       'Base64-encoded content to write (CLI reads the local --from file and encodes it).',
     ),
+    DRY_RUN_ARG,
   ],
   mutating: true,
   exposes: 'none',
@@ -387,6 +395,14 @@ const configPut: OpSpec<{ written: boolean }> = {
     return buildConfigPutScript(path, contentBase64);
   },
   shape: () => ({ written: true }),
+  plan: (ctx) => {
+    const path = reqStr(ctx, 'path');
+    const content = Buffer.from(reqStr(ctx, 'content-base64'), 'base64');
+    return {
+      remote_command: buildConfigPutScript(path, maskedPayload(content)),
+      undo: `The current ${path} is copied to ${path}.bak-<UTC time> on the host before the write; to undo, copy that file back over ${path}, then sshepherd config reload ${ctx.alias} <service> --yes.`,
+    };
+  },
 };
 
 function buildConfigReloadCommand(service: string): string {
@@ -400,13 +416,17 @@ const configReload: OpSpec<{ reloaded: boolean }> = {
   group: 'config',
   name: 'reload',
   summary: 'Reload a service after a config change (systemctl reload / nginx -s reload).',
-  args: [arg('service', 'positional', true, 'Service name (e.g. nginx, sshd).')],
+  args: [arg('service', 'positional', true, 'Service name (e.g. nginx, sshd).'), DRY_RUN_ARG],
   mutating: true,
   exposes: 'none',
   timeoutSec: DEFAULT_TIMEOUT_SEC,
   output: 'raw',
   buildRemote: (ctx) => buildConfigReloadCommand(reqStr(ctx, 'service')),
   shape: () => ({ reloaded: true }),
+  plan: (ctx) => ({
+    remote_command: buildConfigReloadCommand(reqStr(ctx, 'service')),
+    undo: 'A reload cannot be undone; to return to the previous config, copy back the .bak-<UTC time> file config put kept and reload again.',
+  }),
 };
 
 export const configOps = [configGet, configValidate, configPut, configReload] as OpSpec[];

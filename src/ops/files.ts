@@ -1,8 +1,26 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { join, sep } from 'node:path';
 import {
   DEFAULT_HEAD_LINES,
   DOWNLOAD_MAX_BYTES,
   DOWNLOAD_MAX_STDOUT_BYTES,
+  FILES_SYNC_APPLY_TIMEOUT_SEC,
+  FILES_SYNC_CHUNK_BYTES,
+  FILES_SYNC_DEFAULT_MAX_BYTES,
+  FILES_SYNC_MAX_BYTES_CEILING,
+  FILES_SYNC_MAX_ENTRIES,
+  FILES_SYNC_MAX_LISTED_PATHS,
+  FILES_SYNC_STEP_TIMEOUT_SEC,
   MAX_FILES_GREP_PATTERN_CHARS,
   MAX_FILES_LINE_SPAN,
   MAX_FIND_NAME_CHARS,
@@ -15,6 +33,7 @@ import {
 import {
   arg,
   DEFAULT_LOG_TAIL,
+  DRY_RUN_ARG,
   FILE_CAT_MAX_BYTES,
   FILE_TIMEOUT_SEC,
   optStr,
@@ -27,7 +46,15 @@ import { parseLs } from '../parsers/ls.ts';
 import { shellJoin, shq } from '../quote.ts';
 import { niced } from '../remote-nice.ts';
 import { isEnvFile, MASK, maskEnvContent, scrubText } from '../scrub.ts';
-import { type OpContext, OpError, type OpSpec, Premasked } from '../types.ts';
+import { run, type TransportDeps } from '../transport.ts';
+import {
+  maskedPayload,
+  type OpContext,
+  OpError,
+  type OpSpec,
+  Premasked,
+  type RemoteLockHandle,
+} from '../types.ts';
 import { loadFilesAllowlist, loadScrubExtraPatterns, revealKeysOf } from './config.ts';
 
 const DOWNLOAD_TIMEOUT_SEC = 30;
@@ -977,6 +1004,17 @@ function buildFilesUploadScript(remotePath: string, contentBase64: string): stri
   return shellJoin(['sh', '-c', script]);
 }
 
+function readUploadSource(localPath: string): Buffer {
+  try {
+    return readFileSync(localPath);
+  } catch {
+    throw new OpError(
+      'VALIDATION_ERROR',
+      `files upload: local file '${localPath}' not found or unreadable`,
+    );
+  }
+}
+
 interface FilesUploadResult {
   written: boolean;
   remote_path: string;
@@ -995,27 +1033,617 @@ const filesUpload: OpSpec<FilesUploadResult> = {
       true,
       'Destination path on the remote — must be on files-allowlist.toml.',
     ),
+    DRY_RUN_ARG,
   ],
   mutating: true,
   exposes: 'none',
   timeoutSec: FILE_TIMEOUT_SEC,
   output: 'raw',
   allowlist: [{ kind: 'path', scope: 'files', argName: 'remote_path' }],
-  buildRemote: (ctx) => {
-    const localPath = reqStr(ctx, 'local_path');
+  buildRemote: (ctx) =>
+    buildFilesUploadScript(
+      reqStr(ctx, 'remote_path'),
+      readUploadSource(reqStr(ctx, 'local_path')).toString('base64'),
+    ),
+  shape: (_parsed, ctx) => ({ written: true, remote_path: reqStr(ctx, 'remote_path') }),
+  plan: (ctx) => {
     const remotePath = reqStr(ctx, 'remote_path');
-    let contentBase64: string;
-    try {
-      contentBase64 = readFileSync(localPath).toString('base64');
-    } catch {
-      throw new OpError(
-        'VALIDATION_ERROR',
-        `files upload: local file '${localPath}' not found or unreadable`,
+    return {
+      remote_command: buildFilesUploadScript(
+        remotePath,
+        maskedPayload(readUploadSource(reqStr(ctx, 'local_path'))),
+      ),
+      undo: `${remotePath} is overwritten in place with no backup; fetch the current file first with sshepherd files download ${ctx.alias} ${remotePath} <local path> if it may be needed again.`,
+    };
+  },
+};
+
+// files sync
+
+interface SyncFile {
+  rel: string;
+  abs: string;
+  size: number;
+  mode: '644' | '755';
+}
+
+interface SyncSource {
+  root: string;
+  dirs: string[];
+  files: SyncFile[];
+  bytes: number;
+}
+
+/** A name that crosses the manifest's `read -r` line intact: no control character, and no blank at
+ *  either end (the shell's field splitting would trim it). */
+function syncNameCarried(rel: string): boolean {
+  for (const char of rel) {
+    const code = char.charCodeAt(0);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return rel.trim() === rel;
+}
+
+function syncRefusal(message: string, hint: string): OpError {
+  return new OpError('VALIDATION_ERROR', `files sync: ${message}; nothing was sent`, { hint });
+}
+
+function syncMaxBytes(ctx: OpContext): number {
+  const raw = optStrOrNull(ctx, 'max-size');
+  if (raw === null) {
+    return FILES_SYNC_DEFAULT_MAX_BYTES;
+  }
+  const value = /^\d{1,12}$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isInteger(value) || value < 1 || value > FILES_SYNC_MAX_BYTES_CEILING) {
+    throw new OpError(
+      'INVALID_ARGS',
+      `files sync: --max-size must be a whole number of bytes from 1 to ${FILES_SYNC_MAX_BYTES_CEILING} (got '${raw}')`,
+    );
+  }
+  return value;
+}
+
+/** Walks the local source: directories parent first, regular files, and symlinks that resolve
+ *  inside the source (a file link is sent as the file it names, a directory link is walked once).
+ *  A link leading out of the source, a dangling link, a device, socket or pipe is refused, as is a
+ *  name the manifest cannot carry; the walk stops at the entry and byte limits. */
+function walkSyncSource(localPath: string, maxBytes: number): SyncSource {
+  let root: string;
+  try {
+    root = realpathSync(localPath);
+  } catch {
+    throw syncRefusal(
+      `local directory '${localPath}' not found or unreadable`,
+      'Pass an existing local directory.',
+    );
+  }
+  if (!statSync(root).isDirectory()) {
+    throw syncRefusal(
+      `'${localPath}' is not a directory`,
+      'Pass a directory; files upload sends one file.',
+    );
+  }
+  const source: SyncSource = { root, dirs: [], files: [], bytes: 0 };
+  const visited = new Set<string>([root]);
+  const inside = (real: string): boolean => real === root || real.startsWith(`${root}${sep}`);
+  const walk = (dir: string, prefix: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const rel = prefix === '' ? name : `${prefix}/${name}`;
+      if (!syncNameCarried(rel)) {
+        throw syncRefusal(
+          `the source holds a name the manifest cannot carry (${JSON.stringify(rel)})`,
+          'Rename it: control characters and blanks at either end of a path are refused.',
+        );
+      }
+      const path = join(dir, name);
+      let real = path;
+      if (lstatSync(path).isSymbolicLink()) {
+        try {
+          real = realpathSync(path);
+        } catch {
+          throw syncRefusal(
+            `'${rel}' is a symlink that leads nowhere`,
+            'Remove the dangling link or point it inside the source.',
+          );
+        }
+        if (!inside(real)) {
+          throw syncRefusal(
+            `'${rel}' is a symlink that leads outside the source directory`,
+            'Copy what it names into the source, or remove the link; a link out of the source is never followed.',
+          );
+        }
+      }
+      const stat = statSync(real);
+      if (stat.isDirectory()) {
+        if (visited.has(real)) {
+          throw syncRefusal(
+            `'${rel}' links back to a directory already in the source`,
+            'Remove the looping symlink.',
+          );
+        }
+        visited.add(real);
+        source.dirs.push(rel);
+        walk(real, rel);
+      } else if (stat.isFile()) {
+        source.files.push({
+          rel,
+          abs: real,
+          size: stat.size,
+          mode: stat.mode & 0o111 ? '755' : '644',
+        });
+        source.bytes += stat.size;
+        if (source.bytes > maxBytes) {
+          throw syncRefusal(
+            `the source is over ${maxBytes} bytes`,
+            `Sync a smaller directory, or raise --max-size (at most ${FILES_SYNC_MAX_BYTES_CEILING}).`,
+          );
+        }
+      } else {
+        throw syncRefusal(
+          `'${rel}' is not a regular file or directory`,
+          'Remove the device, socket or pipe from the source.',
+        );
+      }
+      if (source.dirs.length + source.files.length > FILES_SYNC_MAX_ENTRIES) {
+        throw syncRefusal(
+          `the source holds more than ${FILES_SYNC_MAX_ENTRIES} files and directories`,
+          'Sync its subdirectories one at a time.',
+        );
+      }
+    }
+  };
+  walk(root, '');
+  return source;
+}
+
+function sha256File(path: string): string {
+  const hasher = new Bun.CryptoHasher('sha256');
+  const fd = openSync(path, 'r');
+  try {
+    const buffer = Buffer.alloc(FILES_SYNC_CHUNK_BYTES);
+    for (let read = readSync(fd, buffer); read > 0; read = readSync(fd, buffer)) {
+      hasher.update(buffer.subarray(0, read));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hasher.digest('hex');
+}
+
+/** One line per directory (`d - - - <rel>`) then per file (`f <index> <sha256> <mode> <rel>`): the
+ *  path is the last field, so `read -r k i h m p` keeps any blank inside it. */
+function syncManifest(source: SyncSource, hashes: string[]): string {
+  return [
+    ...source.dirs.map((rel) => `d - - - ${rel}`),
+    ...source.files.map((file, index) => `f ${index} ${hashes[index]} ${file.mode} ${file.rel}`),
+  ]
+    .map((line) => `${line}\n`)
+    .join('');
+}
+
+const SYNC_MARKERS: Record<string, [string, string]> = {
+  __NOT_DIR__: [
+    'the destination exists and is not a directory',
+    'Pass a directory path on the host.',
+  ],
+  __NO_PARENT__: [
+    "the destination's parent directory does not exist on the host",
+    'Create the parent first, or sync into an existing directory.',
+  ],
+  __ESCAPE__: [
+    'the destination resolves outside every files-allowlist.toml root for the alias (a symlink leads out of it)',
+    'Sync into the real directory, and have a human declare it with setup files-allowlist scaffold.',
+  ],
+  __STAGE_GONE__: [
+    'the staged files vanished from the host before they were applied',
+    'Run it again; something on the host cleared its /tmp.',
+  ],
+};
+
+/** Resolves the destination on the host (its parent, when it does not exist yet) and refuses it
+ *  unless it lies under an allowlisted root there; leaves `$r` (resolved) and `$new`. */
+function syncDestLines(dest: string, alias: string): string[] {
+  const entries = (loadFilesAllowlist()[alias] ?? []).filter((entry) => entry !== '/');
+  return [
+    `d=${shq(dest)}`,
+    'if [ -e "$d" ] || [ -L "$d" ]; then [ -d "$d" ] || { echo __NOT_DIR__; exit 0; }; r=$(realpath -- "$d") || { echo __ESCAPE__; exit 0; }; new=0',
+    'else q=$(dirname "$d"); [ -d "$q" ] || { echo __NO_PARENT__; exit 0; }; r=$(realpath -- "$q") || { echo __ESCAPE__; exit 0; }; case $r in */) ;; *) r="$r/" ;; esac; r="$r$(basename "$d")"; new=1; fi',
+    'ok=0',
+    `for a in ${entries.map(shq).join(' ') || "''"}; do ra=$(realpath -- "$a" 2>/dev/null) || continue; case "$r" in "$ra"|"$ra"/*) ok=1;; esac; done`,
+    '[ "$ok" = 1 ] || { echo __ESCAPE__; exit 0; }',
+  ];
+}
+
+function syncStageDir(runId: string): string {
+  return `/tmp/sshepherd-sync-${runId}`;
+}
+
+/** Prints `same <index>` for every manifest file the destination already holds byte for byte. */
+function syncCompareScript(stage: string, dest: string, alias: string): string {
+  return shellJoin([
+    'sh',
+    '-c',
+    [
+      `S=${shq(stage)}`,
+      '[ -f "$S/m" ] || { echo __STAGE_GONE__; exit 0; }',
+      ...syncDestLines(dest, alias),
+      '[ "$new" = 0 ] || exit 0',
+      'while IFS=" " read -r k i h m p; do',
+      '[ "$k" = f ] || continue',
+      't="$r/$p"',
+      'if [ -f "$t" ] && [ ! -L "$t" ]; then set -- $(sha256sum < "$t"); [ "$1" = "$h" ] && printf "same %s\\n" "$i"; fi',
+      'done < "$S/m"',
+    ].join('\n'),
+  ]);
+}
+
+/** The change itself, run under the alias's remote lock: every staged file's sha256 checked, every
+ *  destination entry checked for a symlink or a type conflict before anything is written, then each
+ *  directory made and each staged file copied beside its target and renamed over it, then every
+ *  destination file hashed against the manifest. Prints `add|over|fail|mismatch|conflict <rel>`,
+ *  `badstage <index>` and `__DONE__`; the stage directory is removed on exit. */
+function syncApplyScript(stage: string, dest: string, alias: string, runId: string): string {
+  return shellJoin([
+    'sh',
+    '-c',
+    [
+      `S=${shq(stage)}`,
+      `trap 'rm -rf "$S"' EXIT`,
+      '[ -f "$S/m" ] || { echo __STAGE_GONE__; exit 0; }',
+      ...syncDestLines(dest, alias),
+      'bad=0',
+      'while IFS=" " read -r k i h m p; do',
+      '[ "$k" = f ] && [ -f "$S/$i" ] || continue',
+      'set -- $(sha256sum < "$S/$i"); [ "$1" = "$h" ] || { printf "badstage %s\\n" "$i"; bad=1; }',
+      'done < "$S/m"',
+      '[ "$bad" = 0 ] || exit 0',
+      'if [ "$new" = 0 ]; then',
+      'while IFS=" " read -r k i h m p; do',
+      't="$r/$p"',
+      'if [ -L "$t" ]; then printf "conflict %s\\n" "$p"; bad=1',
+      'elif [ "$k" = d ] && [ -e "$t" ] && [ ! -d "$t" ]; then printf "conflict %s\\n" "$p"; bad=1',
+      'elif [ "$k" = f ] && [ -d "$t" ]; then printf "conflict %s\\n" "$p"; bad=1; fi',
+      'done < "$S/m"',
+      'fi',
+      '[ "$bad" = 0 ] || exit 0',
+      '[ "$new" = 0 ] || mkdir "$r" || { printf "fail %s\\n" .; exit 0; }',
+      'while IFS=" " read -r k i h m p; do',
+      't="$r/$p"',
+      'if [ "$k" = d ]; then [ -d "$t" ] || mkdir "$t" || printf "fail %s\\n" "$p"; continue; fi',
+      '[ -f "$S/$i" ] || continue',
+      'w=add; [ -e "$t" ] && w=over',
+      `n="$t.sshepherd-${runId}"`,
+      'if cp "$S/$i" "$n" && chmod "$m" "$n" && mv -f "$n" "$t"; then printf "%s %s\\n" "$w" "$p"; else rm -f "$n"; printf "fail %s\\n" "$p"; fi',
+      'done < "$S/m"',
+      'while IFS=" " read -r k i h m p; do',
+      '[ "$k" = f ] || continue',
+      'set -- $(sha256sum < "$r/$p" 2>/dev/null) -; [ "$1" = "$h" ] || printf "mismatch %s\\n" "$p"',
+      'done < "$S/m"',
+      'echo __DONE__',
+    ].join('\n'),
+  ]);
+}
+
+/** One staging call: its pieces appended, base64 on the command line, to the stage's files. */
+function syncStageScript(stage: string, first: boolean, pieces: Array<[string, Buffer]>): string {
+  return shellJoin([
+    'sh',
+    '-c',
+    [
+      `S=${shq(stage)}`,
+      first ? 'umask 077; mkdir "$S" || exit 70' : '[ -d "$S" ] || exit 70',
+      ...pieces.map(
+        ([name, bytes]) =>
+          `printf '%s' ${shq(bytes.toString('base64'))} | base64 -d >> "$S/${name}" || exit 70`,
+      ),
+    ].join('\n'),
+  ]);
+}
+
+interface SyncStream {
+  name: string;
+  size: number;
+  read: (offset: number, length: number) => Buffer;
+}
+
+function fileStream(name: string, file: SyncFile): SyncStream {
+  return {
+    name,
+    size: file.size,
+    read: (offset, length) => {
+      const fd = openSync(file.abs, 'r');
+      try {
+        const buffer = Buffer.alloc(length);
+        const read = readSync(fd, buffer, 0, length, offset);
+        return buffer.subarray(0, read);
+      } finally {
+        closeSync(fd);
+      }
+    },
+  };
+}
+
+/** Packs the streams into calls of at most `FILES_SYNC_CHUNK_BYTES` raw bytes, a big file across
+ *  several calls and many small ones into one; an empty file still gets its (empty) piece. */
+function syncCalls(streams: SyncStream[]): Array<Array<[string, Buffer]>> {
+  const calls: Array<Array<[string, Buffer]>> = [];
+  let current: Array<[string, Buffer]> = [];
+  let room = FILES_SYNC_CHUNK_BYTES;
+  for (const stream of streams) {
+    let offset = 0;
+    do {
+      if (room === 0) {
+        calls.push(current);
+        current = [];
+        room = FILES_SYNC_CHUNK_BYTES;
+      }
+      const length = Math.min(room, stream.size - offset);
+      current.push([stream.name, stream.read(offset, length)]);
+      offset += length;
+      room -= length;
+    } while (offset < stream.size);
+  }
+  if (current.length > 0) {
+    calls.push(current);
+  }
+  return calls;
+}
+
+interface FilesSyncResult {
+  source: string;
+  destination: string;
+  files: number;
+  directories: number;
+  bytes: number;
+  transferred_files: number;
+  transferred_bytes: number;
+  added: number;
+  overwritten: number;
+  unchanged: number;
+  verified: boolean;
+  added_paths: string[];
+  overwritten_paths: string[];
+  paths_truncated: boolean;
+  undo: string;
+}
+
+function syncUndo(added: number, overwritten: number): string {
+  return `files sync adds and updates, it never deletes: undo the ${added} added path(s) by removing them (added_paths), and know that the ${overwritten} overwritten file(s) (overwritten_paths) kept no previous copy on the host.`;
+}
+
+function listed(paths: string[]): string[] {
+  return paths.slice(0, FILES_SYNC_MAX_LISTED_PATHS);
+}
+
+async function syncCall(
+  step: string,
+  alias: string,
+  command: string,
+  timeoutSec: number,
+  transport: TransportDeps | undefined,
+): Promise<string> {
+  const result = await run(alias, command, timeoutSec, transport);
+  if (result.error !== null) {
+    throw new OpError(
+      result.error.code,
+      `files sync: the ${step} step failed: ${result.error.message}`,
+      {
+        hint: result.error.hint,
+      },
+    );
+  }
+  return result.raw.stdout;
+}
+
+function refuseSyncMarker(stdout: string): void {
+  const marker = stdout.trim().split('\n')[0] ?? '';
+  const refusal = SYNC_MARKERS[marker];
+  if (refusal !== undefined) {
+    throw new OpError('VALIDATION_ERROR', `files sync: ${refusal[0]}`, { hint: refusal[1] });
+  }
+}
+
+function linesOf(stdout: string, kind: string): string[] {
+  return stdout
+    .split('\n')
+    .filter((line) => line.startsWith(`${kind} `))
+    .map((line) => line.slice(kind.length + 1));
+}
+
+async function runFilesSync(
+  ctx: OpContext,
+  sshConfigPath: string,
+  transportDeps: TransportDeps | undefined,
+  lock: RemoteLockHandle | undefined,
+): Promise<FilesSyncResult> {
+  if (lock === undefined) {
+    throw new Error('files sync: the apply step runs only under the remote lock executeOp takes');
+  }
+  const localPath = reqStr(ctx, 'local_path');
+  const dest = reqStr(ctx, 'remote_path');
+  const source = walkSyncSource(localPath, syncMaxBytes(ctx));
+  const hashes = source.files.map((file) => sha256File(file.abs));
+  const manifest = Buffer.from(syncManifest(source, hashes), 'utf8');
+  const transport = transportDeps && { ...transportDeps, sshConfigPath };
+  const stage = syncStageDir(lock.runId);
+  const stageStreams = async (streams: SyncStream[], first: boolean): Promise<void> => {
+    for (const [index, pieces] of syncCalls(streams).entries()) {
+      await syncCall(
+        'staging',
+        ctx.alias,
+        syncStageScript(stage, first && index === 0, pieces),
+        FILES_SYNC_STEP_TIMEOUT_SEC,
+        transport,
       );
     }
-    return buildFilesUploadScript(remotePath, contentBase64);
+  };
+  /** Set once the apply script ran to its own exit, whose trap removes the stage. */
+  let stageRemoved = false;
+  try {
+    await stageStreams(
+      [
+        {
+          name: 'm',
+          size: manifest.length,
+          read: (offset, length) => manifest.subarray(offset, offset + length),
+        },
+      ],
+      true,
+    );
+    const compared = await syncCall(
+      'compare',
+      ctx.alias,
+      syncCompareScript(stage, dest, ctx.alias),
+      FILES_SYNC_STEP_TIMEOUT_SEC,
+      transport,
+    );
+    refuseSyncMarker(compared);
+    const same = new Set(linesOf(compared, 'same').map(Number));
+    const changed = source.files.flatMap((file, index) =>
+      same.has(index) ? [] : [fileStream(String(index), file)],
+    );
+    await stageStreams(changed, false);
+    const result = await run(
+      ctx.alias,
+      lock.wrap(syncApplyScript(stage, dest, ctx.alias, lock.runId), FILES_SYNC_APPLY_TIMEOUT_SEC),
+      FILES_SYNC_APPLY_TIMEOUT_SEC,
+      transport,
+    );
+    const settled = lock.settle(result.raw.commandStderr);
+    stageRemoved = settled.held === null && result.error === null;
+    if (settled.held !== null) {
+      throw new OpError('LOCK_HELD', settled.held.message, {
+        hint: settled.held.hint,
+        ...(settled.held.data === undefined ? {} : { data: settled.held.data }),
+      });
+    }
+    if (result.error !== null) {
+      throw new OpError(
+        result.error.code,
+        `files sync: the apply step failed: ${result.error.message}`,
+        {
+          hint: 'Some files may already be in place; run it again (unchanged files are skipped), and read the host with files ls.',
+        },
+      );
+    }
+    const stdout = result.raw.stdout;
+    refuseSyncMarker(stdout);
+    const badStage = linesOf(stdout, 'badstage');
+    if (badStage.length > 0) {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `files sync: ${badStage.length} staged file(s) arrived with a different sha256 than sent; nothing was written`,
+        {
+          hint: 'Run it again; the transfer was corrupted on the way.',
+        },
+      );
+    }
+    const conflicts = linesOf(stdout, 'conflict');
+    if (conflicts.length > 0) {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `files sync: ${conflicts.length} destination path(s) are a symlink or the wrong type; nothing was written`,
+        {
+          hint: 'A symlink inside the destination is never written through; read the listed paths with files ls and resolve them on the host.',
+          data: { conflicts: listed(conflicts) },
+        },
+      );
+    }
+    const added = linesOf(stdout, 'add');
+    const overwritten = linesOf(stdout, 'over');
+    const failed = linesOf(stdout, 'fail');
+    const mismatched = linesOf(stdout, 'mismatch');
+    const undo = syncUndo(added.length, overwritten.length);
+    if (!stdout.includes('__DONE__') || failed.length > 0 || mismatched.length > 0) {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `files sync: ${failed.length} path(s) could not be written and ${mismatched.length} file(s) on the host do not match the sha256 manifest after the transfer`,
+        {
+          hint: 'The listed paths differ from the source; check permissions on the host and run it again. What was already added or overwritten is listed too.',
+          data: {
+            failed: listed(failed),
+            mismatched: listed(mismatched),
+            added_paths: listed(added),
+            overwritten_paths: listed(overwritten),
+            undo,
+          },
+        },
+      );
+    }
+    return {
+      source: localPath,
+      destination: dest,
+      files: source.files.length,
+      directories: source.dirs.length,
+      bytes: source.bytes,
+      transferred_files: changed.length,
+      transferred_bytes: changed.reduce((sum, stream) => sum + stream.size, 0),
+      added: added.length,
+      overwritten: overwritten.length,
+      unchanged: source.files.length - changed.length,
+      verified: true,
+      added_paths: listed(added),
+      overwritten_paths: listed(overwritten),
+      paths_truncated:
+        added.length > FILES_SYNC_MAX_LISTED_PATHS ||
+        overwritten.length > FILES_SYNC_MAX_LISTED_PATHS,
+      undo,
+    };
+  } finally {
+    if (!stageRemoved) {
+      await run(
+        ctx.alias,
+        shellJoin(['rm', '-rf', '--', stage]),
+        FILES_SYNC_STEP_TIMEOUT_SEC,
+        transport,
+      ).catch(() => undefined);
+    }
+  }
+}
+
+const filesSync: OpSpec<FilesSyncResult> = {
+  group: 'files',
+  name: 'sync',
+  summary: `Copy a local directory into an allowlisted remote directory: adds and updates only (never deletes), skips files already identical, refuses symlinks out of the source, verifies every file by sha256 on the host; at most ${FILES_SYNC_DEFAULT_MAX_BYTES} bytes unless --max-size. Counts and paths only, never content.`,
+  args: [
+    arg('local_path', 'positional', true, 'Local source directory.'),
+    arg(
+      'remote_path',
+      'positional',
+      true,
+      'Destination directory on the remote — on, or under, a files-allowlist.toml entry.',
+    ),
+    arg(
+      'max-size',
+      'flag',
+      false,
+      `Largest total in bytes the source may hold (default ${FILES_SYNC_DEFAULT_MAX_BYTES}, at most ${FILES_SYNC_MAX_BYTES_CEILING}).`,
+    ),
+    DRY_RUN_ARG,
+  ],
+  mutating: true,
+  exposes: 'metadata',
+  timeoutSec: FILES_SYNC_APPLY_TIMEOUT_SEC,
+  output: 'raw',
+  allowlist: [{ kind: 'path', scope: 'files', argName: 'remote_path', within: true }],
+  buildRemote: () => null,
+  shape: (parsed) => parsed as FilesSyncResult,
+  runLocal: runFilesSync,
+  plan: (ctx) => {
+    const source = walkSyncSource(reqStr(ctx, 'local_path'), syncMaxBytes(ctx));
+    return {
+      remote_command: syncApplyScript(
+        syncStageDir('<run_id>'),
+        reqStr(ctx, 'remote_path'),
+        ctx.alias,
+        '<run_id>',
+      ),
+      undo: 'files sync adds and updates, it never deletes: the real run lists every path it added (remove them to undo) and every file it overwrote, of which it keeps no previous copy; fetch any you may need first with files download.',
+      counts: { files: source.files.length, directories: source.dirs.length, bytes: source.bytes },
+    };
   },
-  shape: (_parsed, ctx) => ({ written: true, remote_path: reqStr(ctx, 'remote_path') }),
 };
 
 export const filesOps = [
@@ -1028,4 +1656,5 @@ export const filesOps = [
   filesDownload,
   filesDiskUsage,
   filesUpload,
+  filesSync,
 ] as OpSpec[];

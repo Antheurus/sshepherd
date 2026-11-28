@@ -37,6 +37,7 @@ const ERROR_MESSAGES: Record<SshErrorCode, string> = {
     'The command printed more than sshepherd reads and its output could not be parsed',
   PROFILE_DENIED: 'This op needs a higher SSHEPHERD_PROFILE than the caller holds',
   DDL_REFUSED: 'The SQL changes the schema or privileges and --allow-ddl was not given',
+  LOCK_HELD: "Another sshepherd run holds this alias's remote lock, so nothing ran",
   INTERNAL_ERROR: 'sshepherd failed while running the op',
 };
 
@@ -135,6 +136,10 @@ const GUIDANCE: Record<SshErrorCode, Guidance> = {
     hint: 'Nothing ran. Once a human has approved the schema change, run the same command again with --allow-ddl; review it first with --dry-run --allow-ddl.',
     retryable: false,
   },
+  LOCK_HELD: {
+    hint: "Another session is changing this host right now (error.data.holder_run_id names its run, the run_id of its audit row on the machine that started it); run this again once it is done. A lock its holder left behind is reclaimed on its own once it is older than the holder's timeout plus 60 s.",
+    retryable: true,
+  },
   INTERNAL_ERROR: {
     hint: 'This is a bug in sshepherd or an unexpected reply from the host; re-running rarely helps, report the command.',
     retryable: false,
@@ -177,6 +182,9 @@ export function describeError(
   }
   if (extras.did_you_mean !== undefined && extras.did_you_mean.length > 0) {
     info.did_you_mean = extras.did_you_mean;
+  }
+  if (extras.data !== undefined) {
+    info.data = extras.data;
   }
   return info;
 }

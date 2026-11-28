@@ -74,6 +74,11 @@ const CANARY_CONTAINER = `${PREFIX}-canary`;
 /** Holds API_KEY (the `http --auth` credential); the app answering on each sshd's 127.0.0.1:80. */
 const CANARY_APP = `${PREFIX}-canary-app`;
 const CANARY_REPO = '/opt/canary/repo';
+/** A clone of the canary repo whose upstream (a bare repo beside it) is one commit ahead, its
+ *  subject carrying the canary: `git pull` fast-forwards it and must not hand the subject back. */
+const CANARY_PULL_REPO = '/opt/canary/pull';
+/** Where `files sync` copies `scratch/site` (local files holding the canary) on the host. */
+const CANARY_SYNC_DEST = '/opt/canary/site';
 
 /** Placement tags, one per planted value (scripts/sshd-fixture/canary/*). */
 const PLACEMENTS: Record<string, string> = {
@@ -273,6 +278,11 @@ function explicitDrives(alias: string): Record<string, Record<string, string | b
     'git head': [{ path: CANARY_REPO }],
     'git log': [{ path: CANARY_REPO }],
     'git diff-stat': [{ path: CANARY_REPO }],
+    'git pull': [{ path: CANARY_PULL_REPO, 'dry-run': true }, { path: CANARY_PULL_REPO }],
+    'files sync': [
+      { local_path: join(scratch, 'site'), remote_path: CANARY_SYNC_DEST, 'dry-run': true },
+      { local_path: join(scratch, 'site'), remote_path: CANARY_SYNC_DEST },
+    ],
     'db exec': [
       { target: alias, file: join(scratch, 'exec-read.sql'), 'dry-run': true },
       { target: alias, file: join(scratch, 'exec-noop.sql') },
@@ -459,7 +469,9 @@ function writeFixtureConfig(): void {
   for (const [name, sql] of Object.entries(CANARY_EXEC_SQL)) {
     writeFileSync(join(scratch, name), sql);
   }
-  const paths = ['/opt/canary', CANARY_REPO, ...CANARY_FILES].map((path) => `"${path}"`).join(', ');
+  const paths = ['/opt/canary', CANARY_REPO, CANARY_PULL_REPO, ...CANARY_FILES]
+    .map((path) => `"${path}"`)
+    .join(', ');
   const allowlist = aliases.map((alias) => `[${alias}]\npaths = [${paths}]\n`).join('\n');
   writeFileSync(join(scratch, 'files-allowlist.toml'), allowlist);
   writeFileSync(join(scratch, 'config-allowlist.toml'), allowlist);
@@ -760,6 +772,47 @@ async function drive(
   };
 }
 
+/** `git pull`'s repository on each sshd (plant.sh clean removes it with the rest of /opt/canary),
+ *  and the local tree `files sync` sends: an env file and a config holding the canary. */
+function plantPullAndSync(): void {
+  const script = [
+    'set -e',
+    `git clone -q --bare ${CANARY_REPO} /opt/canary/upstream.git`,
+    `git clone -q /opt/canary/upstream.git ${CANARY_PULL_REPO}`,
+    'w=$(mktemp -d)',
+    'git clone -q /opt/canary/upstream.git "$w/c"',
+    'printf "next\n" > "$w/c/NEXT"',
+    'git -C "$w/c" add NEXT',
+    'git -C "$w/c" -c user.name=canary -c user.email=canary@example.invalid commit -qm "$1"',
+    'git -C "$w/c" push -q origin HEAD',
+    'rm -rf "$w"',
+  ].join('\n');
+  for (const variant of VARIANTS) {
+    const proc = Bun.spawnSync(
+      [
+        'docker',
+        'exec',
+        `${PREFIX}-sshd-${variant}`,
+        'sh',
+        '-c',
+        script,
+        'sh',
+        `pull: rotate token=${canary}gm`,
+      ],
+      { stdout: 'pipe', stderr: 'pipe' },
+    );
+    if (proc.exitCode !== 0) {
+      throw new Error(
+        `pull repo setup failed on ${variant}: ${proc.stderr.toString().slice(-300)}`,
+      );
+    }
+  }
+  mkdirSync(join(scratch, 'site', 'assets'), { recursive: true });
+  writeFileSync(join(scratch, 'site', 'index.html'), '<h1>canary site</h1>\n');
+  writeFileSync(join(scratch, 'site', '.env'), `SECRET_KEY=${canary}fs\nAPI_TOKEN=${digits}\n`);
+  writeFileSync(join(scratch, 'site', 'assets', 'config.json'), `{"token":"${canary}fj"}\n`);
+}
+
 const exposingOps = (): OpSpec[] => listOps().filter((op) => op.exposes !== 'none');
 
 describe('canary skip-list is explicit and reviewed', () => {
@@ -828,6 +881,7 @@ describe.skipIf(!FIXTURE_UP)('canary leak gate (smoke fixture)', () => {
     process.env.SSHEPHERD_EXEC_DIR = join(scratch, 'exec');
     delete process.env.SSHEPHERD_PROFILE;
     runPlant('plant', canary, digits, identity.user, identity.host, identity.port);
+    plantPullAndSync();
   }, 120_000);
 
   afterAll(async () => {

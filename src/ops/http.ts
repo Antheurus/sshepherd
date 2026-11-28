@@ -7,14 +7,21 @@ import {
   HTTP_REQUEST_BODY_MAX_BYTES,
   HTTP_REQUEST_TIMEOUT_SEC,
 } from '../limits.ts';
-import { arg, assertPositional, optStrOrNull, reqStr } from '../op-args.ts';
+import { arg, assertPositional, DRY_RUN_ARG, optStrOrNull, reqStr } from '../op-args.ts';
 import { capLineText } from '../parsers/logs-shape.ts';
 import { shellJoin, shq } from '../quote.ts';
 import { hostCurlCommand } from '../recipes.ts';
 import { didYouMean } from '../suggest.ts';
 import { declaredContainers } from '../targets.ts';
 import { parseTomlFile } from '../toml-parse.ts';
-import { type ErrorInfo, type OpContext, OpError, type OpSpec, Premasked } from '../types.ts';
+import {
+  type ErrorInfo,
+  maskedPayload,
+  type OpContext,
+  OpError,
+  type OpSpec,
+  Premasked,
+} from '../types.ts';
 import { assertPathAllowed, defaultFilesAllowlistPath } from './config.ts';
 
 // The `--auth` credential is read into a shell variable on the host and reaches curl and awk only
@@ -286,7 +293,7 @@ function jsonBody(ctx: OpContext): string | null {
  *  the header on stdin, then print the status line, the header names and the masked body, read
  *  `HTTP_BODY_SCRUB_MARGIN_BYTES` past the cap so the scrubber sees a value straddling it whole;
  *  `capHttpBody` cuts it back once the envelope is scrubbed. */
-export function httpScript(ctx: OpContext, method: string): string {
+export function httpScript(ctx: OpContext, method: string, planned = false): string {
   const command = `http ${method === 'GET' ? 'get' : 'send'}`;
   const url = localUrl(reqStr(ctx, 'url'), command, httpAllowance(ctx.alias));
   const auth = authSource(ctx, command);
@@ -319,7 +326,7 @@ export function httpScript(ctx: OpContext, method: string): string {
     ...(body === null
       ? []
       : [
-          `printf '%s' ${shq(Buffer.from(body, 'utf8').toString('base64'))} | base64 -d > "$t/req" || exit 70`,
+          `printf '%s' ${shq(planned ? maskedPayload(body) : Buffer.from(body, 'utf8').toString('base64'))} | base64 -d > "$t/req" || exit 70`,
         ]),
     `w=$(${request}) || exit $?`,
     'set -- $w',
@@ -527,6 +534,7 @@ const httpSend: OpSpec<HttpResult> = {
       `Request body: @PATH reads a LOCAL file, otherwise the text itself; must be JSON, at most ${HTTP_REQUEST_BODY_MAX_BYTES} bytes.`,
     ),
     ...AUTH_ARGS,
+    DRY_RUN_ARG,
   ],
   mutating: true,
   exposes: 'content',
@@ -538,6 +546,10 @@ const httpSend: OpSpec<HttpResult> = {
   hiddenArgs: ['json'],
   buildRemote: (ctx) => httpScript(ctx, sendMethod(ctx)),
   shape: (parsed, ctx) => shapeHttp(parsed as string, ctx, 'http send'),
+  plan: (ctx) => ({
+    remote_command: httpScript(ctx, sendMethod(ctx), true),
+    undo: `sshepherd cannot take back a ${sendMethod(ctx)} to ${reqStr(ctx, 'url')}; the service's own API (a DELETE, or a PUT of the previous state) is the way back.`,
+  }),
 };
 
 export const httpOps = [httpGet, httpSend] as OpSpec[];

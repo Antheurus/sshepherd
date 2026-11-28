@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path';
 import { AUDIT_KEEP_FILES, AUDIT_ROTATE_BYTES, MAX_SESSION_ID_CHARS } from './limits.ts';
 import type { AuditExtra, AuditPathRole } from './types.ts';
 
-export type AuditOutcome = 'ok' | 'error' | 'refused';
+/** `dry-run`: a mutating op only reported its plan (or ran its own read-only dry run). */
+export type AuditOutcome = 'ok' | 'error' | 'refused' | 'dry-run';
 
 export interface AuditEntryInput {
   alias: string;
@@ -22,8 +23,12 @@ export interface AuditEntryInput {
   bytes?: number;
   /** Op-specific fields (`db exec`: `sql_sha256`, `tables`). */
   extra?: AuditExtra;
-  /** Set on the row of a `--dry-run` that ran for real (`db exec`). */
+  /** Set on the row of every mutating `--dry-run`, the one that ran for real (`db exec`) too. */
   dryRun?: boolean;
+  /** The mutating run's id, the one its remote lock's holder record carries. */
+  runId?: string;
+  /** The run id (or `unknown`) of a stale remote lock this run reclaimed before it ran. */
+  lockReclaimed?: string;
 }
 
 /** The arg names whose values are safe to log: they name a thing, they are not its contents. */
@@ -174,6 +179,8 @@ export function auditMutating(
       sessionId !== undefined && sessionId.length > 0
         ? sessionId.slice(0, MAX_SESSION_ID_CHARS)
         : undefined,
+    run_id: input.runId,
+    lock_reclaimed: input.lockReclaimed,
   };
   writeStep('audit_file', () =>
     appendFileSync(deps.logPath, `${JSON.stringify(entry)}\n`, { mode: 0o600 }),

@@ -371,9 +371,60 @@ export const SCRUB_MAX_PERCENT_DECODE_LEVELS = 3;
  *  past the budget to cancel and terminating it: a cancelled statement ends in well under a second,
  *  so five covers a loaded server, and the lock it holds is gone at most five seconds later. */
 export const DB_EXEC_CANCEL_GRACE_SEC = 5;
+/** Bytes the lock wrapper adds in front of a mutating op's remote command (its script and argv
+ *  prefix, about 1.1 KiB); `DB_EXEC_MAX_COMMAND_BYTES` leaves room for it inside the one-argument
+ *  limit of the login shell. */
+export const REMOTE_LOCK_WRAPPER_MAX_BYTES = 2_048;
 /** Bytes `db exec`'s remote command may take: Linux runs it as ONE argument of the login shell,
- *  capped at 131,072 (`MAX_ARG_STRLEN`), less 1 KiB for the transport's `timeout` prefix. Every
+ *  capped at 131,072 (`MAX_ARG_STRLEN`), less 1 KiB for the transport's `timeout` prefix and
+ *  `REMOTE_LOCK_WRAPPER_MAX_BYTES` for the remote lock wrapped around it. Every
  *  statement adds its quoted text, its pin and a row-count echo, and each quote in it costs four
  *  bytes once quoted, so a file under `DB_EXEC_MAX_SQL_BYTES` can still not fit; it is refused
  *  here with its size instead of failing remotely as "Argument list too long". */
-export const DB_EXEC_MAX_COMMAND_BYTES = 130_048;
+export const DB_EXEC_MAX_COMMAND_BYTES = 130_048 - REMOTE_LOCK_WRAPPER_MAX_BYTES;
+
+/** How long a mutating op waits for another run's remote lock on the same alias before it answers
+ *  `LOCK_HELD`: none. A held lock means another session is changing that host right now, and the
+ *  caller should see that (with the holder's run_id) before it stacks a second change on one it has
+ *  not seen; it runs again once the holder is done. */
+export const REMOTE_LOCK_WAIT_SEC = 0;
+/** A lock older than its holder's own timeout plus this many seconds is stale and the next run
+ *  reclaims it (and audits the reclaim): the remote `timeout` kills a holder `KILL_AFTER_SEC` after
+ *  its budget, so 60 s past the budget no live run can still be inside it, with room for clock steps. */
+export const REMOTE_LOCK_STALE_MARGIN_SEC = 60;
+/** A lock this young with no holder record yet belongs to a run that has just taken it and is
+ *  writing the record (microseconds after its `mkdir`): the next run waits this long for the record,
+ *  so its `LOCK_HELD` names the holder's run_id instead of `unknown`. */
+export const REMOTE_LOCK_RECORD_WAIT_SEC = 2;
+/** The timeout a lock is judged by when its holder record is missing or unreadable (a run that
+ *  crashed between taking the lock and writing the record): the longest any run can hold it
+ *  (`MAX_TIMEOUT_SEC` plus the kill grace), so such a lock is never taken from a live run and is
+ *  still reclaimed once that much time and the stale margin have passed. */
+export const REMOTE_LOCK_TIMEOUT_SEC = MAX_TIMEOUT_SEC + KILL_AFTER_SEC;
+
+/** `files sync` total when `--max-size` is absent: 500 MiB is a built site or an asset tree many
+ *  times over, while a home directory or a dataset synced by mistake is refused before anything
+ *  is sent. */
+export const FILES_SYNC_DEFAULT_MAX_BYTES = 500 * 1_024 * 1_024;
+/** `files sync --max-size` ceiling: every byte travels base64 inside command lines of
+ *  `FILES_SYNC_CHUNK_BYTES`, one ssh call each, so 2 GiB is about 32,000 calls; more belongs to
+ *  rsync or an image, not this op. */
+export const FILES_SYNC_MAX_BYTES_CEILING = 2 * 1_024 * 1_024 * 1_024;
+/** Files and directories one `files sync` may carry: the per-file compare and the apply pass run
+ *  one shell loop each over the manifest, and 10,000 entries stay inside their budget on a slow
+ *  disk. */
+export const FILES_SYNC_MAX_ENTRIES = 10_000;
+/** Raw bytes one `files sync` staging call carries: 64 KiB is 87,384 bytes of base64, inside the
+ *  128 KiB one-argument limit of the login shell with room for the staging script around it. */
+export const FILES_SYNC_CHUNK_BYTES = 65_536;
+/** ssh budget of one `files sync` staging or compare call: one chunk written, or one hash pass. */
+export const FILES_SYNC_STEP_TIMEOUT_SEC = 60;
+/** ssh budget of the `files sync` apply call (it holds the remote lock): every staged file hashed,
+ *  moved into place, and every destination file hashed again; two passes over 500 MiB at 20 MB/s
+ *  is under a minute, and 300 s leaves room for a busy disk. */
+export const FILES_SYNC_APPLY_TIMEOUT_SEC = 300;
+/** Paths `files sync` lists per kind (added, overwritten, mismatched); the counts stay exact. */
+export const FILES_SYNC_MAX_LISTED_PATHS = 500;
+/** `git pull`'s ssh budget: a fetch over a slow link plus the fast-forward checkout; 120 s, as a
+ *  pull that has not finished by then is waiting on a network that is not coming back. */
+export const GIT_PULL_TIMEOUT_SEC = 120;

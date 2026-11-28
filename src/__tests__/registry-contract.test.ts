@@ -33,7 +33,9 @@ const AUDITED_MUTATING_OPS = [
   'deploy rollback',
   'deploy run',
   'exec change',
+  'files sync',
   'files upload',
+  'git pull',
   'hosts trust',
   'http send',
   'security harden',
@@ -55,6 +57,26 @@ const READ_ONLY_ABOVE_READ: Record<string, string> = {
     'creates, restores into and drops a throwaway database as the write login; disk and load on the database server',
 };
 
+/** Mutating ops whose `--dry-run` is their own, not `plan()`'s report, each with the reason a
+ *  reviewer (the user) accepted; they still declare a `plan()`. */
+const OWN_DRY_RUN: Record<string, string> = {
+  'db exec':
+    'runs every statement for real and then ROLLBACK, reporting real row counts; needs deploy and writes an audit row with dry_run (user decision)',
+  'deploy run':
+    'prints the resolved recipe plan (order, exact command per step, which steps mutate) the way it always has (user decision)',
+  'hosts trust':
+    'lists the host key fingerprints the host presents, the read a human needs before trusting one; setup host add relies on it',
+};
+
+/** Mutating ops that take no remote lock, each with the reason: they change only this machine. */
+const NO_REMOTE_LOCK: Record<string, string> = {
+  'hosts trust':
+    "writes the alias's local known_hosts; before it the host is not trusted, so nothing can run there",
+  'tunnel open':
+    'starts a local ssh forward process and its local record; nothing on the host changes',
+  'tunnel close': 'stops a local ssh forward process; nothing on the host changes',
+};
+
 const EXPOSURES = ['none', 'metadata', 'content'];
 const FAKE_SECRET = 'fake-secret-value-1';
 
@@ -74,6 +96,9 @@ beforeAll(() => {
     `[contract-db]\nalias = "${ALIAS}"\ncontainer = "app-db"\nuser = "ro"\ndatabase = "app"\ncontainers = ["app"]\n`,
   );
   writeFileSync(join(scratch, 'source.txt'), 'content\n');
+  mkdirSync(join(scratch, 'site', 'css'), { recursive: true });
+  writeFileSync(join(scratch, 'site', 'index.html'), '<h1>site</h1>\n');
+  writeFileSync(join(scratch, 'site', 'css', 'main.css'), 'h1 { color: teal; }\n');
   writeFileSync(join(scratch, 'change.sql'), "UPDATE app SET note = 'x';\n");
   writeFileSync(join(scratch, 'ssh_config'), `Host ${ALIAS}\n  HostName 10.0.0.9\n`);
   process.env.SSHEPHERD_FILES_ALLOWLIST_PATH = join(scratch, 'files-allowlist.toml');
@@ -489,5 +514,300 @@ describe('permission profiles — every op declares one, SSHEPHERD_PROFILE gates
     const op = ops.find((entry) => nameOf(entry) === 'services restart') as OpSpec;
     const { envelope } = await underProfile(op, 'read', { ...argsFor(op), max_profile: 'admin' });
     expect(envelope.error?.code).toBe('PROFILE_DENIED');
+  });
+});
+
+describe('plan, --dry-run and the remote lock — every mutating op', () => {
+  const ops = listOps();
+  const nameOf = (op: OpSpec): string => `${op.group} ${op.name}`;
+  const mutating = ops.filter((op) => op.mutating);
+
+  function liveArgs(op: OpSpec): Record<string, string | boolean> {
+    const args = argsFor(op);
+    if (op.group === 'db') {
+      args.container = 'app-db';
+    }
+    if (nameOf(op) === 'files sync') {
+      args.local_path = join(scratch, 'site');
+    }
+    return args;
+  }
+
+  function dryArgs(op: OpSpec): Record<string, string | boolean> {
+    const args: Record<string, string | boolean> = { ...liveArgs(op), 'dry-run': true };
+    if (nameOf(op) === 'tunnel open') {
+      args.duration = '60';
+      args.remote = '127.0.0.1:5432';
+    }
+    if (nameOf(op) === 'config put') {
+      args['content-base64'] = Buffer.from(`API_TOKEN=${FAKE_SECRET}\n`).toString('base64');
+    }
+    if (nameOf(op) === 'http send') {
+      args.json = JSON.stringify({ token: FAKE_SECRET });
+    }
+    return args;
+  }
+
+  test('every mutating op declares plan() and a --dry-run arg; the own-dry-run list is exactly the reviewed one', () => {
+    for (const op of mutating) {
+      expect({
+        op: nameOf(op),
+        plan: typeof op.plan,
+        dryRunArg: op.args.some((arg) => arg.name === 'dry-run' && arg.kind === 'flag'),
+      }).toEqual({ op: nameOf(op), plan: 'function', dryRunArg: true });
+    }
+    const own = mutating.filter((op) => op.ownDryRun === true).map(nameOf);
+    expect(own.sort()).toEqual(Object.keys(OWN_DRY_RUN).sort());
+    expect(ops.filter((op) => !op.mutating && (op.plan || op.ownDryRun)).map(nameOf)).toEqual([]);
+  });
+
+  test('--dry-run on each mutating op: no runner call, no runLocal call, no --yes, the masked command, an undo hint and an audit row with outcome dry-run', async () => {
+    const checked: string[] = [];
+    for (const [index, op] of mutating.filter((entry) => !entry.ownDryRun).entries()) {
+      let runnerCalls = 0;
+      let localCalls = 0;
+      const runner: SshRunner = async () => {
+        runnerCalls += 1;
+        return FAILING_OUTCOME;
+      };
+      const runLocal = op.runLocal;
+      const spied: OpSpec = runLocal
+        ? {
+            ...op,
+            runLocal: (ctx, path, transport, lock) => {
+              localCalls += 1;
+              return runLocal(ctx, path, transport, lock);
+            },
+          }
+        : op;
+      const auditLogPath = join(scratch, `audit-dry-${index}.jsonl`);
+      const envelope = await executeOp(
+        spied,
+        { alias: ALIAS, args: dryArgs(op) },
+        {
+          transport: { runner },
+          sshConfigPath: join(scratch, 'ssh_config'),
+          yes: false,
+          auditLogPath,
+        },
+      );
+      const data = envelope.data as {
+        dry_run?: boolean;
+        remote_command?: string | null;
+        local_action?: string;
+        undo?: string;
+      } | null;
+      const described =
+        typeof data?.remote_command === 'string'
+          ? data.remote_command.length > 0
+          : data?.remote_command === null && (data.local_action ?? '').length > 0;
+      const rows = auditRows(auditLogPath) as Array<{ outcome: string; dry_run?: boolean }>;
+      expect({
+        op: nameOf(op),
+        error: envelope.error?.message ?? null,
+        dryRun: data?.dry_run,
+        described,
+        undo: (data?.undo ?? '').length > 0,
+        runnerCalls,
+        localCalls,
+        rows: rows.map((row) => [row.outcome, row.dry_run]),
+        leaked: JSON.stringify(envelope).includes(FAKE_SECRET),
+      }).toEqual({
+        op: nameOf(op),
+        error: null,
+        dryRun: true,
+        described: true,
+        undo: true,
+        runnerCalls: 0,
+        localCalls: 0,
+        rows: [['dry-run', true]],
+        leaked: false,
+      });
+      checked.push(nameOf(op));
+    }
+    expect(checked.length).toBe(mutating.length - Object.keys(OWN_DRY_RUN).length);
+  });
+
+  test('a payload in a planned command is its size and sha256: config put, files upload, http send', async () => {
+    for (const name of ['config put', 'files upload', 'http send']) {
+      const op = ops.find((entry) => nameOf(entry) === name) as OpSpec;
+      const plan = op.plan?.({ alias: ALIAS, args: dryArgs(op) });
+      expect({
+        op: name,
+        masked: /<payload: \d+ bytes, sha256 [0-9a-f]{64}>/.test(plan?.remote_command ?? ''),
+      }).toEqual({
+        op: name,
+        masked: true,
+      });
+    }
+  });
+
+  test('db ops plan with the names resolved from targets.toml masked as <arg>', async () => {
+    const op = ops.find((entry) => nameOf(entry) === 'db backup') as OpSpec;
+    const args = {
+      ...dryArgs(op),
+      container: 'app-db-hidden',
+      db_user: 'hidden_user',
+      db_name: 'hidden_db',
+    };
+    const envelope = await executeOp(
+      op,
+      { alias: ALIAS, args },
+      {
+        transport: { runner: failingRunner },
+        sshConfigPath: join(scratch, 'ssh_config'),
+        auditLogPath: join(scratch, 'audit-dry-db.jsonl'),
+      },
+    );
+    const command = (envelope.data as { remote_command: string }).remote_command;
+    expect(command).toContain('<container>');
+    expect(command).not.toContain('hidden_db');
+    expect(command).not.toContain('hidden_user');
+    expect(command).not.toContain('app-db-hidden');
+  });
+
+  async function wrappedCommand(op: OpSpec): Promise<{ command: string | null; calls: number }> {
+    let command: string | null = null;
+    let calls = 0;
+    const runner: SshRunner = async (args) => {
+      if (args[0] === '-G') {
+        return { code: 0, stdout: 'hostname 10.0.0.9\n', stderr: '', timedOut: false };
+      }
+      if (args.includes('timeout')) {
+        calls += 1;
+        command = args[args.length - 1] ?? null;
+      }
+      return { code: 0, stdout: '', stderr: '', timedOut: false };
+    };
+    await executeOp(
+      op,
+      {
+        alias: ALIAS,
+        args: liveArgs(op),
+      },
+      {
+        transport: { runner },
+        sshConfigPath: join(scratch, 'ssh_config'),
+        yes: true,
+        auditLogPath: join(scratch, 'audit-lock.jsonl'),
+      },
+    );
+    return { command, calls };
+  }
+
+  test('every mutating op with a remote command runs it under the per-alias lock; reads never take it', async () => {
+    for (const op of ops) {
+      const name = nameOf(op);
+      const { command, calls } = await wrappedCommand(op);
+      const locked = command?.startsWith("sh -c 'L=/tmp/sshepherd-lock-") === true;
+      const expected = op.mutating && NO_REMOTE_LOCK[name] === undefined;
+      if (calls === 0) {
+        expect({
+          op: name,
+          runsRemote: false,
+          reviewed: !op.mutating || NO_REMOTE_LOCK[name] !== undefined,
+        }).toEqual({
+          op: name,
+          runsRemote: false,
+          reviewed: true,
+        });
+        continue;
+      }
+      expect({ op: name, locked }).toEqual({ op: name, locked: expected });
+    }
+  });
+
+  test('the lock path is a hash of the alias, never the alias itself', async () => {
+    const op = ops.find((entry) => nameOf(entry) === 'services restart') as OpSpec;
+    const { command } = await wrappedCommand(op);
+    expect(command).toMatch(/L=\/tmp\/sshepherd-lock-[0-9a-f]{16} /);
+    expect(command?.split(' sshepherd-lock ')[0]).not.toContain(ALIAS);
+  });
+
+  function lockRunner(stderrFor: (runId: string) => string, code: number): SshRunner {
+    return async (args) => {
+      if (args[0] === '-G') {
+        return { code: 0, stdout: 'hostname 10.0.0.9\n', stderr: '', timedOut: false };
+      }
+      const command = args[args.length - 1] ?? '';
+      const runId = / R=([0-9a-f-]{36}) /.exec(command)?.[1];
+      if (runId === undefined) {
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      }
+      return { code, stdout: '', stderr: stderrFor(runId), timedOut: false };
+    };
+  }
+
+  test('a held lock: LOCK_HELD with the holder run_id, nothing shaped, audit row refused with this run_id', async () => {
+    const holder = '01900000-0000-7000-8000-000000000001';
+    const op = ops.find((entry) => nameOf(entry) === 'services restart') as OpSpec;
+    const auditLogPath = join(scratch, 'audit-held.jsonl');
+    const envelope = await executeOp(
+      op,
+      { alias: ALIAS, args: argsFor(op) },
+      {
+        transport: {
+          runner: lockRunner((runId) => `SSHEPHERD_LOCK_${runId} held ${holder} 4 20\n`, 75),
+        },
+        sshConfigPath: join(scratch, 'ssh_config'),
+        yes: true,
+        auditLogPath,
+      },
+    );
+    expect(envelope.error?.code).toBe('LOCK_HELD');
+    expect(envelope.error?.retryable).toBe(true);
+    expect(envelope.error?.data).toEqual({
+      holder_run_id: holder,
+      held_sec: 4,
+      holder_timeout_sec: 20,
+    });
+    expect(envelope.error?.message).toContain(holder);
+    expect(envelope.error?.stderr_tail).toBeUndefined();
+    const rows = auditRows(auditLogPath) as Array<{
+      outcome: string;
+      error_code?: string;
+      run_id?: string;
+    }>;
+    expect(rows.map((row) => [row.outcome, row.error_code])).toEqual([['refused', 'LOCK_HELD']]);
+    expect(rows[0]?.run_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(rows[0]?.run_id).not.toBe(holder);
+  });
+
+  test('a reclaimed stale lock is audited with the stale holder, and its line never reaches the envelope', async () => {
+    const stale = '01900000-0000-7000-8000-000000000002';
+    const op = ops.find((entry) => nameOf(entry) === 'services restart') as OpSpec;
+    const auditLogPath = join(scratch, 'audit-reclaim.jsonl');
+    const envelope = await executeOp(
+      op,
+      { alias: ALIAS, args: argsFor(op) },
+      {
+        transport: {
+          runner: lockRunner((runId) => `SSHEPHERD_LOCK_${runId} reclaimed ${stale}\nboom\n`, 1),
+        },
+        sshConfigPath: join(scratch, 'ssh_config'),
+        yes: true,
+        auditLogPath,
+      },
+    );
+    expect(envelope.error?.code).toBe('COMMAND_FAILED');
+    expect(envelope.error?.stderr_tail).toBe('boom');
+    const rows = auditRows(auditLogPath) as Array<{ lock_reclaimed?: string }>;
+    expect(rows.map((row) => row.lock_reclaimed)).toEqual([stale]);
+  });
+
+  test('a lock line forged by remote output (another run id) is left alone, never read as this run', async () => {
+    const op = ops.find((entry) => nameOf(entry) === 'services restart') as OpSpec;
+    const forged = 'SSHEPHERD_LOCK_01900000-0000-7000-8000-000000000003 held x 1 1';
+    const envelope = await executeOp(
+      op,
+      { alias: ALIAS, args: argsFor(op) },
+      {
+        transport: { runner: lockRunner(() => `${forged}\n`, 1) },
+        sshConfigPath: join(scratch, 'ssh_config'),
+        yes: true,
+        auditLogPath: join(scratch, 'audit-forged.jsonl'),
+      },
+    );
+    expect(envelope.error?.code).toBe('COMMAND_FAILED');
   });
 });

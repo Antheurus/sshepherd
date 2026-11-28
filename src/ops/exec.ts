@@ -12,7 +12,7 @@ import {
   EXEC_MAX_PATH_PARAMS,
   EXEC_TIMEOUT_SEC,
 } from '../limits.ts';
-import { arg, optStrOrNull, reqStr } from '../op-args.ts';
+import { arg, DRY_RUN_ARG, optStrOrNull, reqStr } from '../op-args.ts';
 import { capLines, recountLines } from '../parsers/logs-shape.ts';
 import { shellJoinExact, shq } from '../quote.ts';
 import { maskPemBodyChunks, maskPemLines } from '../scrub.ts';
@@ -1794,7 +1794,7 @@ const execChange: OpSpec<ExecResult> = {
   name: 'change',
   summary:
     'Run a declared command that changes the host (mutating = true); needs --yes, output scrubbed, audited.',
-  args: [NAME_ARG, PARAM_ARG],
+  args: [NAME_ARG, PARAM_ARG, DRY_RUN_ARG],
   mutating: true,
   exposes: 'content',
   maskEnvBlocks: true,
@@ -1807,6 +1807,10 @@ const execChange: OpSpec<ExecResult> = {
   buildRemote: (ctx) => buildExec(ctx, 'change'),
   shape: shapeExec,
   refineError: refineGuardError,
+  plan: (ctx) => ({
+    remote_command: buildExec(ctx, 'change'),
+    undo: `sshepherd keeps no state from before an exec change; the way back is a counterpart definition in exec/${ctx.alias}.toml (sshepherd exec list ${ctx.alias} shows them).`,
+  }),
 };
 
 interface ExecListEntry {
