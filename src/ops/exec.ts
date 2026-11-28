@@ -328,6 +328,7 @@ const RUNS_CODE_WITH: Record<string, (rest: readonly string[]) => boolean | stri
   scp: (rest) => rest.some((item) => !item.startsWith('--') && shortOptionIn(item, 'SoF')),
   sed: sedRunsCode,
   env: (rest) => rest.some((item) => item === '-S' || longOptionIn(item, ['split-string'])),
+  sort: (rest) => rest.some((item) => longOptionIn(item, ['compress-program'])),
 };
 
 /** Programs that start another program: per wrapper, its options that take a value and those
@@ -738,9 +739,9 @@ function readGitArgv(rest: readonly string[], mode: ParseMode): DataArgv {
   return read;
 }
 
-/** sudo as a param def may start it (decision D1): `sudo <program> ...` or `sudo -u <user>
- *  <program> ...`, the user literal, no other sudo option, no `NAME=value`, no second sudo. `lead`
- *  is how many items the prefix takes; argv that is not sudo has lead 0. */
+/** sudo as a param def may start it (decision D1): `sudo [-n] [-u <user>] <program> ...`, the
+ *  user literal, no other sudo option, no `NAME=value`, no second sudo. `lead` is how many items
+ *  the prefix takes; argv that is not sudo has lead 0. */
 const SUDO_USER = /^[A-Za-z_][A-Za-z0-9_.-]{0,31}$/;
 const SUDO_PARAM_TYPES: readonly ParamType['type'][] = ['path', 'int', 'enum'];
 function sudoLead(argv: readonly string[]): { lead: number; problem: string | null } {
@@ -748,13 +749,16 @@ function sudoLead(argv: readonly string[]): { lead: number; problem: string | nu
     return { lead: 0, problem: null };
   }
   const shapes =
-    'with a param, sudo is allowed only as `sudo <program> ...` or `sudo -u <literal user> <program> ...`';
+    'with a param, sudo is allowed only as `sudo [-n] <program> ...` or `sudo [-n] -u <literal user> <program> ...`';
   let lead = 1;
-  if (argv[1] === '-u') {
-    if (!SUDO_USER.test(argv[2] ?? '')) {
-      return { lead, problem: `runs sudo -u ${argv[2] ?? ''}: ${shapes}` };
+  if (argv[lead] === '-n') {
+    lead += 1;
+  }
+  if (argv[lead] === '-u') {
+    if (!SUDO_USER.test(argv[lead + 1] ?? '')) {
+      return { lead, problem: `runs sudo -u ${argv[lead + 1] ?? ''}: ${shapes}` };
     }
-    lead = 3;
+    lead += 2;
   }
   const next = argv[lead] ?? '';
   if (next === '' || next.startsWith('-')) {
@@ -1340,10 +1344,38 @@ function codeRunner(argv: readonly string[]): string | null {
       return verdict;
     }
   }
+  const behind = gitBehindProgram(argv);
+  if (behind !== null) {
+    return behind;
+  }
   if (argv.some((item) => SLOT.test(item))) {
     return paramProblem(argv);
   }
   return wrappedProgram(argv).problem;
+}
+
+/** A literal `git` that another program would start (`nice git`, `env GIT_DIR=... git`, `ionice
+ *  git`): sshepherd's git guardrails (`gitPrelude`) are applied only where git itself is the
+ *  program, alone or after the sudo lead, since a wrapper in between can change git's environment
+ *  (`env -i`, `env GIT_ALLOW_PROTOCOL=...`) or the repository it reads. A data-only program that
+ *  starts nothing (`grep git ...`) is not a wrapper here; docker and php are, since each may start
+ *  what it is handed. */
+function gitBehindProgram(argv: readonly string[]): string | null {
+  const sudo = sudoLead(argv);
+  const lead = sudo.problem === null ? sudo.lead : 0;
+  const program = programName(argv[lead] ?? '');
+  const startsNothing =
+    Object.hasOwn(DATA_PROGRAMS, program) &&
+    !Object.hasOwn(WRAPPERS, program) &&
+    program !== 'docker' &&
+    program !== 'php';
+  if (program === 'git' || startsNothing) {
+    return null;
+  }
+  const git = argv.slice(lead + 1).some((item) => !SLOT.test(item) && programName(item) === 'git');
+  return git
+    ? `starts git through ${program}, where sshepherd cannot apply its git guardrails (a wrapper can change git's environment or the repository it reads); write git as argv[0], or right after sudo [-n] [-u <user>]`
+    : null;
 }
 
 /** Programs whose every run writes a file or changes one's metadata (decision D2), the
@@ -1373,7 +1405,10 @@ const WRITER_PROGRAMS = new Set([
   'csplit',
   'patch',
   'wget',
+  'logrotate',
 ]);
+/** Programs whose every run changes the host without writing a file: each signals processes. */
+const SIGNAL_PROGRAMS = new Set(['kill', 'pkill', 'killall']);
 
 /** The value letters of a short-option cluster end it: a letter after one is part of the value. */
 function clusterHas(item: string, letter: string, valueLetters: string): boolean {
@@ -1461,6 +1496,24 @@ const JOURNALCTL_WRITES = [
   'update-catalog',
 ];
 
+/** `ip` options that take the next item as their value, and the commands after an object that
+ *  only read (no command lists the object). */
+const IP_VALUE_OPTIONS = ['-f', '-family', '-n', '-netns', '-l', '-loops', '-rc', '-rcvbuf'];
+const IP_READ_COMMANDS = new Set(['show', 'list', 'lst', 'ls', 'get', 'help']);
+
+/** A compressor writes its result beside each input file unless it writes to stdout (`-c`), only
+ *  tests (`-t`) or only lists (`-l`). */
+function compressorWrites(name: string): (rest: readonly string[]) => string | null {
+  return (rest) =>
+    rest.some(
+      (item) =>
+        [...'ctl'].some((letter) => clusterHas(item, letter, 'SoTDMFCB')) ||
+        ['stdout', 'to-stdout', 'test', 'list'].some((option) => abbreviates(item, option)),
+    )
+      ? null
+      : `writes the (de)compressed file beside its input (${name} without -c, -t or -l)`;
+}
+
 /** Per program, why the items after it write (decision D2), or `null`. Long options are matched
  *  as getopt_long reads them, abbreviations included, an exact spelling of another option first. */
 const WRITES_WITH: Record<string, (rest: readonly string[]) => string | null> = {
@@ -1524,8 +1577,118 @@ const WRITES_WITH: Record<string, (rest: readonly string[]) => string | null> = 
         return `runs git ${sub} in a form sshepherd cannot confirm only lists (${read.problem})`;
       }
     }
+    if (sub === 'describe') {
+      const refresh = items.find(
+        (item) => abbreviates(item, 'dirty') || abbreviates(item, 'broken'),
+      );
+      if (refresh !== undefined) {
+        return `refreshes and rewrites the index (git describe ${refresh})`;
+      }
+    }
     const output = items.find((item) => abbreviates(item, 'output'));
     return output === undefined ? null : `writes a file (git ${sub} ${output})`;
+  },
+  uniq: (rest) => {
+    let operands = 0;
+    for (let index = 0; index < rest.length; index += 1) {
+      const item = rest[index] ?? '';
+      if (item === '--') {
+        operands += rest.length - index - 1;
+        break;
+      }
+      if (item.startsWith('--')) {
+        const takesNext =
+          !item.includes('=') &&
+          ['skip-fields', 'skip-chars', 'check-chars'].some((option) => abbreviates(item, option));
+        index += takesNext ? 1 : 0;
+        continue;
+      }
+      if (item.length > 1 && item.startsWith('-')) {
+        const value = [...item.slice(1)].findIndex((char) => 'fsw'.includes(char));
+        index += value === item.length - 2 ? 1 : 0;
+        continue;
+      }
+      operands += 1;
+    }
+    return operands >= 2
+      ? 'writes its output to the file its second operand names (uniq INPUT OUTPUT)'
+      : null;
+  },
+  curl: (rest) => {
+    const item = rest.find(
+      (entry) =>
+        (!entry.startsWith('--') && shortOptionIn(entry, 'oO')) ||
+        ['output', 'remote-name', 'remote-name-all'].some((option) =>
+          abbreviates(entry, option, ['output-dir']),
+        ),
+    );
+    return item === undefined ? null : `writes the response to a file (curl ${item})`;
+  },
+  gzip: compressorWrites('gzip'),
+  gunzip: compressorWrites('gunzip'),
+  xz: compressorWrites('xz'),
+  unxz: compressorWrites('unxz'),
+  bzip2: compressorWrites('bzip2'),
+  bunzip2: compressorWrites('bunzip2'),
+  zstd: compressorWrites('zstd'),
+  unzstd: compressorWrites('unzstd'),
+  sysctl: (rest) => {
+    const item = rest.find(
+      (entry) =>
+        (!entry.startsWith('--') && shortOptionIn(entry, 'wp')) ||
+        ['write', 'load', 'system'].some((option) => abbreviates(entry, option)) ||
+        (!entry.startsWith('-') && entry.includes('=')),
+    );
+    return item === undefined ? null : `sets kernel parameters (sysctl ${item})`;
+  },
+  date: (rest) => {
+    for (let index = 0; index < rest.length; index += 1) {
+      const item = rest[index] ?? '';
+      if (item === '--') {
+        const operand = rest.slice(index + 1).find((entry) => !entry.startsWith('+'));
+        return operand === undefined ? null : `sets the clock (date -- ${operand})`;
+      }
+      if (item.startsWith('--')) {
+        if (abbreviates(item, 'set')) {
+          return `sets the clock (date ${item})`;
+        }
+        const takesNext =
+          !item.includes('=') &&
+          ['date', 'file', 'reference'].some((option) => abbreviates(item, option));
+        index += takesNext ? 1 : 0;
+        continue;
+      }
+      if (item.length > 1 && item.startsWith('-')) {
+        if (clusterHas(item, 's', 'dfrI')) {
+          return `sets the clock (date ${item})`;
+        }
+        const value = [...item.slice(1)].findIndex((char) => 'dfr'.includes(char));
+        index += value === item.length - 2 ? 1 : 0;
+        continue;
+      }
+      if (!item.startsWith('+')) {
+        return `sets the clock (date ${item}, an operand that is not a +FORMAT)`;
+      }
+    }
+    return null;
+  },
+  ip: (rest) => {
+    let at = 0;
+    while (at < rest.length) {
+      const item = rest[at] ?? '';
+      if (!item.startsWith('-')) {
+        break;
+      }
+      if (item.length >= 2 && '-batch'.startsWith(item)) {
+        return `reads the commands it runs from a file (ip ${item})`;
+      }
+      at += IP_VALUE_OPTIONS.includes(item) ? 2 : 1;
+    }
+    const object = rest[at];
+    const command = rest[at + 1];
+    return object === undefined || command === undefined || IP_READ_COMMANDS.has(command)
+      ? null
+      : `runs ip ${object} ${command}, which changes the network configuration (read commands: ${[...IP_READ_COMMANDS].join(' ')})`;
   },
   systemctl: (rest) => {
     const at = firstWord(rest, 'noptPHM', [
@@ -1582,6 +1745,9 @@ function writerProblem(argv: readonly string[]): string | null {
   if (WRITER_PROGRAMS.has(program)) {
     return `runs ${program}, which writes files`;
   }
+  if (SIGNAL_PROGRAMS.has(program)) {
+    return `runs ${program}, which signals processes`;
+  }
   const check = Object.hasOwn(WRITES_WITH, program) ? WRITES_WITH[program] : undefined;
   if (check !== undefined) {
     return check(rest);
@@ -1589,10 +1755,16 @@ function writerProblem(argv: readonly string[]): string | null {
   if (Object.hasOwn(DATA_PROGRAMS, program)) {
     return null;
   }
-  const writer = rest.find((item) => !SLOT.test(item) && WRITER_PROGRAMS.has(programName(item)));
-  return writer === undefined
-    ? null
-    : `runs ${program}, which may start the ${programName(writer)} it is handed, and ${programName(writer)} writes files`;
+  const writer = rest.find(
+    (item) =>
+      !SLOT.test(item) &&
+      (WRITER_PROGRAMS.has(programName(item)) || SIGNAL_PROGRAMS.has(programName(item))),
+  );
+  if (writer === undefined) {
+    return null;
+  }
+  const name = programName(writer);
+  return `runs ${program}, which may start the ${name} it is handed, and ${name} ${SIGNAL_PROGRAMS.has(name) ? 'signals processes' : 'writes files'}`;
 }
 
 /** Characters a remote shell (or a shell the command itself starts) gives meaning to. Quoting makes
@@ -2216,14 +2388,18 @@ END { if (bad) print "${GIT_CONFIG_MARK}" }
 
 /** The lines before a read-only git subcommand runs: no optional index lock (`git status` would
  *  rewrite the index), no pager, no system or global config, no external diff from the
- *  environment, and the repository's own drivers emptied into the positional parameters, which
- *  the `exec` line hands git as `-c` pairs. `program` and `globals` are the def's own words before
- *  the subcommand (`-C <dir>`), so the config listed is the repository's that git then reads. */
+ *  environment, no transport at all (`GIT_ALLOW_PROTOCOL` empty beats a repository's own
+ *  `protocol.<name>.allow`, which `-c protocol.allow=never` does not, so a partial clone's lazy
+ *  fetch cannot start its `uploadpack` or an `ext::` url; `GIT_NO_LAZY_FETCH` stops that fetch
+ *  before it starts on git 2.44+), and the repository's own drivers emptied into the positional
+ *  parameters, which the `exec` line hands git as `-c` pairs. `program` and `globals` are the
+ *  def's own words before the subcommand (`-C <dir>`), so the config listed is the repository's
+ *  that git then reads. */
 function gitPrelude(program: string, globals: readonly string[]): string[] {
   const fail = `{ echo ${GIT_CONFIG_MARK} >&2; exit ${GUARD_EXIT}; }`;
   return [
     'set -f',
-    'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null',
+    'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL= GIT_NO_LAZY_FETCH=1',
     'unset GIT_EXTERNAL_DIFF GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT',
     `names=$(${[program, ...GIT_FIXED, ...globals].join(' ')} config --list --name-only 2>/dev/null) || ${fail}`,
     `ov=$(printf '%s\n' "$names" | awk ${shq(GIT_DRIVER_AWK)})`,
@@ -2244,7 +2420,11 @@ function gitPrelude(program: string, globals: readonly string[]): string[] {
  *  is still under the root, and hands the command `/proc/self/fd/<n>/<name>`: a directory swapped
  *  for a link after the check cannot redirect the command, because the command reaches the one
  *  already opened. Elsewhere the command gets the resolved path itself. Every value and root is
- *  absolute (checked locally), so `realpath` needs no `--`, which busybox would read as a path. */
+ *  absolute (checked locally), so `realpath` needs no `--`, which busybox would read as a path.
+ *  Behind the sudo lead (not git) the shell runs as the login user instead: the value and its root
+ *  are resolved by `sudo [-n] [-u <user>] realpath -e --` and the program, started by the same
+ *  sudo, gets the resolved path, so a sudoers needs that program and `realpath`, never `sh`; sudo
+ *  closes descriptors above 2, so the opened-directory step does not apply there. */
 function execRemote(def: ExecDef, values: Map<string, string>): string {
   const prefix = def.container === null ? [] : ['docker', 'exec', def.container];
   const pathParams = def.params.filter((param) => param.spec.type === 'path');
@@ -2267,6 +2447,28 @@ function execRemote(def: ExecDef, values: Map<string, string>): string {
   const fail = (marker: string, param: ParamDef): string =>
     `{ echo ${marker} ${shq(param.name)} >&2; exit ${GUARD_EXIT}; }`;
   const lines: string[] = [];
+  if (lead > 0 && !git) {
+    const asUser = [...prefix, ...def.argv.slice(0, lead)].map(shq).join(' ');
+    pathParams.forEach((param, index) => {
+      const under = param.spec.type === 'path' ? param.spec.under : '';
+      const value = values.get(param.name) ?? '';
+      lines.push(
+        `u${index}=$(${asUser} realpath -e -- ${shq(under)}) || ${fail(PATH_MISSING, param)}`,
+        `r${index}=$(${asUser} realpath -e -- ${shq(value)}) || ${fail(PATH_MISSING, param)}`,
+        `case "$r${index}" in "$u${index}"|"$u${index}"/*) ;; *) ${fail(PATH_ESCAPE, param)} ;; esac`,
+      );
+    });
+    const words = command.map((item) => {
+      const slot = SLOT.exec(item)?.[1];
+      if (slot === undefined) {
+        return shq(item);
+      }
+      const index = pathParams.findIndex((param) => param.name === slot);
+      return index < 0 ? shq(values.get(slot) ?? '') : `"$r${index}"`;
+    });
+    lines.push(`exec ${asUser} ${words.join(' ')}`);
+    return shellJoinExact(['sh', '-c', lines.join('\n')]);
+  }
   pathParams.forEach((param, index) => {
     const under = param.spec.type === 'path' ? param.spec.under : '';
     lines.push(`u${index}=$(realpath ${shq(under)}) || ${fail(PATH_MISSING, param)}`);
@@ -2366,7 +2568,9 @@ function refineGuardError(commandStderr: string, error: ErrorInfo): ErrorInfo | 
     return describeError(
       'VALIDATION_ERROR',
       `--param ${missing}: the path (or its root) does not exist on the host; the command did not run`,
-      { hint: 'Pass a path that exists; list the directory with files ls if it is allowlisted.' },
+      {
+        hint: "Pass a path that exists; list the directory with files ls if it is allowlisted. Under sudo, the host's sudoers must allow realpath for that user beside the program.",
+      },
     );
   }
   return undefined;

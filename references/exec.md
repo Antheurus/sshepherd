@@ -108,6 +108,8 @@ as well as `perl -e ...`.
 | | `rsync` with `-e`/`--rsh` or `--rsync-path`; `scp` with `-S`, `-o` or `-F` |
 | | GNU `sed` whose script holds the `e` command or an `s///e` flag, or whose script (or `-f` file) is a param, or whose options are not all spelled exactly as in the `sed` row of the [data-only table](#a-param-follows-only-a-data-only-program-rule-a7) (an abbreviation such as `--expr`, `--line`, `--li`). The options are read by the same reader rule A7 uses, so a value-taking letter at the end of a cluster (`-nl 5`, `-sl 5`) consumes the next item and that item is never taken for the script. The script is found both ways sed can parse: GNU moving options past operands, and option parsing stopping at the first operand (under `POSIXLY_CORRECT`, from an `env` prefix or the host's login environment), so `["env", "POSIXLY_CORRECT=1", "sed", "-n", "1e id", "/etc/hostname", "-e", "p"]` is refused |
 | | `env -S`/`--split-string` |
+| | `sort --compress-program` (any unambiguous abbreviation): sort starts that program on its temporary files |
+| | a literal `git` that another program would start (`nice git ...`, `timeout 30 git ...`, `nohup git ...`, `stdbuf -oL git ...`, `env GIT_DIR=... git ...`, `ionice git ...`): the git guardrails below are applied only where `git` itself is argv[0] or follows the sudo lead (`sudo [-n] [-u <user>] git ...`), since a wrapper in between can change git's environment (`env -i`, `env GIT_ALLOW_PROTOCOL=...`) or the repository it reads. A data-only program naming `git` as data (`grep git ...`) is not affected |
 
 In a definition with no param, wrappers are followed to the program they start: `env` (options,
 `-a`/`--argv0` included, and `NAME=value`), `nice`,
@@ -181,7 +183,11 @@ rule: `["git", "log", "-n", "1"]` and `["nice", "-n", "10", "du", "-sh", "/srv"]
 Whenever a definition runs one of the read-only git subcommands above (with or without a param),
 sshepherd, never the definition, wraps it in one `sh -c` that sets `GIT_PAGER=cat`,
 `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_OPTIONAL_LOCKS=0` (so `git status` does
-not rewrite the index) and `GIT_TERMINAL_PROMPT=0`, unsets `GIT_EXTERNAL_DIFF`,
+not rewrite the index), `GIT_TERMINAL_PROMPT=0`, `GIT_ALLOW_PROTOCOL=` (empty: no transport at all,
+which a repository's own `protocol.<name>.allow` cannot widen the way it widens `-c
+protocol.allow=never`, so a partial clone's lazy fetch of a missing object cannot start the
+`remote.<name>.uploadpack` or `ext::` url its config names) and `GIT_NO_LAZY_FETCH=1` (git 2.44+
+does not even try that fetch; older git ignores it), unsets `GIT_EXTERNAL_DIFF`,
 `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT`, and runs git with `--no-pager -c core.fsmonitor=false
 -c core.hooksPath=/dev/null -c core.pager=cat -c log.showSignature=false -c diff.external= -c
 credential.helper= -c core.askPass= -c core.sshCommand= -c core.alternateRefsCommand= -c
@@ -199,19 +205,28 @@ the path guard hands git `/proc/self/fd/<n>/<name>`, which is outside the reposi
 
 ### sudo (decision D1)
 
-A definition with a param may start with `sudo` in exactly one of two shapes, written literally:
-`["sudo", "<program>", ...]` or `["sudo", "-u", "<user>", "<program>", ...]`. No other sudo option
-(`-E`, `--preserve-env`, `-i`, `-s`, `-g`, `-C`, `-D`, `-R`, `-T`, `-h`, `-n`, `--`), no
+A definition with a param may start with `sudo` in exactly one shape, written literally:
+`["sudo", "<program>", ...]`, `["sudo", "-u", "<user>", "<program>", ...]`, each optionally with
+`-n` right after `sudo` (`["sudo", "-n", "-u", "<user>", "<program>", ...]`). No other sudo option
+(`-E`, `--preserve-env`, `-i`, `-s`, `-g`, `-C`, `-D`, `-R`, `-T`, `-h`, `--`), no
 `NAME=value`, no param as the user, and no second wrapper (`sudo env ...`, `sudo timeout ...`,
 `sudo sudo ...`) after it. The program after it must itself be data-only, and every rule above
 applies to it. Every param of such a definition must be typed `path` (with its `under`), `int` or
 `enum`; a `regex` or `container` param is refused (`VALIDATION_ERROR` naming the allowed types).
-With a `path` param the guard runs inside sudo (`sudo [-u <user>] sh -c '<guard>; exec <program> ...'`):
-the path and its root are resolved by `realpath` as the user the program runs as, and the
-descriptor the program reads through is opened by that user, so a symbolic link under `under` that
-leads out of it is refused. (Running the guard as the login user and only the program under sudo
-would not work: sudo closes every descriptor above 2.) The host's sudoers must therefore allow
-`sh` for that user. Other wrappers, and every sudo shape other than these two, still need
+With a `path` param the login user's shell runs `sudo [-n] [-u <user>] realpath -e -- <value>` and
+`sudo [-n] [-u <user>] realpath -e -- <under>`, requires the first result to lie under the second
+(`VALIDATION_ERROR`, the program does not start, when it does not or when either cannot be
+resolved), then runs `sudo [-n] [-u <user>] <program> ...` with the RESOLVED path in place of the
+value. Both `realpath` calls run as the user the program runs as, so they see what it sees, and a
+symbolic link under `under` that leads out of it is refused. The host's sudoers needs exactly the
+program and `realpath` for that user, never `sh` (e.g. `limited ALL=(root) NOPASSWD:
+/usr/bin/tail, /usr/bin/cat, /usr/bin/realpath`); a definition run with `-n` fails at once instead
+of waiting for a password when the sudoers asks for one. sudo closes every descriptor above 2, so
+the opened-directory step of [How a `path` value reaches the command](#how-a-path-value-reaches-the-command)
+does not apply: the gap between the check and the program's own open remains only for a path under
+`under` that someone other than the target user can rewrite. A `git` behind sudo keeps the earlier
+shape (`sudo [-n] [-u <user>] sh -c '<git guardrails>; exec git ...'`), since sudo resets the
+environment those guardrails set, so a host running one needs `sh` in its sudoers. Other wrappers, and every sudo shape other than these two, still need
 `allow_shell = true` with a param; a definition with no param keeps the wrapper walk of
 [Code runners](#code-runners-need-allow_shell).
 
@@ -221,6 +236,16 @@ started, and any option of a data-only program passed. Now a definition with a p
 option before the script, with a docker global option, with `systemctl --user` before the verb, or
 with an abbreviated or unlisted option needs `allow_shell = true` (or the value written into the
 definition).
+
+**Behaviour change (fix L).** A literal `git` behind a wrapper (`["nice", "-n", "5", "git", ...]`,
+`["timeout", "30", "git", ...]`, `["env", "GIT_DIR=...", "git", ...]`) now needs `allow_shell =
+true`; `sudo [-n] [-u <user>] git ...` keeps running with the git guardrails. A literal `sort
+--compress-program=...` needs `allow_shell = true`. With `mutating = false`, `git describe
+--dirty`/`--broken`, `uniq IN OUT`, `curl -o`/`-O`, `gzip` (and the other compressors) without
+`-c`/`-t`/`-l`, `kill`/`pkill`/`killall`, `sysctl -w`, `date -s`, `ip addr add`/`ip link set` and
+`logrotate` are refused. A sudo definition with a `path` param no longer runs `sudo sh -c`: the
+host's sudoers needs `realpath` beside the program (and no longer needs `sh`), and `-n` is accepted
+right after `sudo`. Every exec git run sets `GIT_ALLOW_PROTOCOL=` and `GIT_NO_LAZY_FETCH=1`.
 
 **Behaviour change (fix K).** Decision D1: `git` and `sudo` take a param inside the rules above
 without `allow_shell` (`["git", "-C", "/opt/app", "log", "-n", "{n}", "{ref}"]`,
@@ -242,12 +267,15 @@ refused as well.
 
 A definition with `mutating = false` whose argv writes a file or changes the host is refused
 (`VALIDATION_ERROR`, no ssh call) with "mark it mutating (then it needs --yes and is audited)", with
-a param or without, `allow_shell` or not. The program checked is the one argv's wrappers start
+a param or without. An `allow_shell = true` definition's script is not read for writers: `["sh",
+"-c", "touch /srv/x"]` passes this check, so a human who sets `allow_shell` on a read-only
+definition vouches for what its script does. The program checked is the one argv's wrappers start
 (`nice rm ...`, `sudo rm ...`); behind a program that is neither data-only nor one of those below
 (`ionice`, `flock`, a site's script), any item naming a writer program counts. Writers:
 
 - the programs `rm` `rmdir` `unlink` `mv` `cp` `ln` `link` `tee` `dd` `sponge` `truncate` `touch`
-  `mkdir` `mknod` `mkfifo` `chmod` `chown` `chgrp` `install` `shred` `split` `csplit` `patch` `wget`;
+  `mkdir` `mknod` `mkfifo` `chmod` `chown` `chgrp` `install` `shred` `split` `csplit` `patch` `wget`
+  `logrotate`, and `kill` `pkill` `killall` (each signals processes);
 - `sed -i`/`-iSUFFIX`/`--in-place[=SUFFIX]` (any abbreviation), or a script with `w`, `W` or
   `s///w`; `sort -o`/`--output`; `find -delete`/`-fprint`/`-fprint0`/`-fprintf`/`-fls`; `tar` in
   `x`/`c`/`r`/`u`/`A` mode or with `--delete`; `crontab` in any form but `crontab -l [-u <user>]`;
@@ -255,7 +283,15 @@ a param or without, `allow_shell` or not. The program checked is the one argv's 
   `--flush`, `--sync`, `--relinquish-var`, `--smart-relinquish-var`, `--setup-keys`,
   `--update-catalog` (getopt abbreviations included; `--cursor` itself reads);
 - `git` with a subcommand not in the read-only list above, a `branch`/`tag` that does more than
-  list, or `--output`;
+  list, `describe --dirty`/`--broken` (each refreshes and rewrites the index), or `--output`;
+- `uniq` with two operands (the second is its output file); `curl -o`/`--output`/`-O`/
+  `--remote-name`/`--remote-name-all` (`o`/`O` anywhere in a short-option cluster);
+  `gzip` `gunzip` `xz` `unxz` `bzip2` `bunzip2` `zstd` `unzstd` without `-c`/`--stdout`,
+  `-t`/`--test` or `-l`/`--list` (each otherwise writes its result beside the input);
+  `sysctl -w`/`--write`, `-p`/`--load`, `--system` or a `name=value` operand; `date -s`/`--set`
+  or an operand that is not a `+FORMAT`; `ip` with `-batch` or a command after its object other
+  than `show` `list` `lst` `ls` `get` `help` (`ip addr show` and a bare `ip link` read, `ip addr
+  add` and `ip link set` change the network configuration);
 - `systemctl` with a verb other than `status` `show` `cat` `is-active` `is-enabled` `is-failed`
   `is-system-running` `list-units` `list-unit-files` `list-timers` `list-sockets`
   `list-dependencies` `list-jobs` (no verb lists units);

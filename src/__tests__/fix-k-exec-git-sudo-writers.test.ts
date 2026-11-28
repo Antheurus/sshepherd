@@ -230,7 +230,7 @@ describe('fix K: git and sudo inside guardrails, mutating = false never writes',
   });
 
   describe('D1 sudo', () => {
-    test('runs: sudo tail -n {n} {log}, the path guard inside sudo', async () => {
+    test('runs: sudo tail -n {n} {log}, the path resolved by sudo realpath, never sudo sh', async () => {
       const outcome = await drive(
         defToml(
           ['sudo', 'tail', '-n', '{n}', '{log}'],
@@ -240,11 +240,15 @@ describe('fix K: git and sudo inside guardrails, mutating = false never writes',
         ['n=100', 'log=/var/log/syslog'],
       );
       expectRuns(outcome);
-      expect(outcome.remote.startsWith("'sudo' 'sh' '-c' ")).toBe(true);
-      expect(outcome.remote).toContain('realpath');
+      expect(outcome.remote.startsWith("'sh' '-c' ")).toBe(true);
+      expect(outcome.remote).toContain(`sudo'\\'' realpath -e -- '\\''/var/log'\\''`);
+      expect(outcome.remote).toContain(
+        `exec '\\''sudo'\\'' '\\''tail'\\'' '\\''-n'\\'' '\\''100'\\'' "$r0"`,
+      );
+      expect(outcome.remote).not.toContain(`sudo'\\'' '\\''sh`);
     });
 
-    test('runs: sudo -u postgres cat {f}, the path guard run as that user', async () => {
+    test('runs: sudo -u postgres cat {f}, realpath and cat both run as that user', async () => {
       const outcome = await drive(
         defToml(
           ['sudo', '-u', 'postgres', 'cat', '{f}'],
@@ -254,7 +258,11 @@ describe('fix K: git and sudo inside guardrails, mutating = false never writes',
         ['f=/var/lib/postgresql/data/PG_VERSION'],
       );
       expectRuns(outcome);
-      expect(outcome.remote.startsWith("'sudo' '-u' 'postgres' 'sh' '-c' ")).toBe(true);
+      expect(outcome.remote.startsWith("'sh' '-c' ")).toBe(true);
+      expect(outcome.remote).toContain(`postgres'\\'' realpath -e --`);
+      expect(outcome.remote).toContain(
+        `exec '\\''sudo'\\'' '\\''-u'\\'' '\\''postgres'\\'' '\\''cat'\\'' "$r0"`,
+      );
     });
 
     test('refused: sudo cat {s} with a free regex param, naming the allowed types', async () => {
@@ -465,6 +473,12 @@ describe('fix K: git and sudo inside guardrails, mutating = false never writes',
         '#!/bin/sh\nif [ "$1" = -u ]; then shift 2; fi\nexec "$@"\n',
       );
       chmodSync(join(bin, 'sudo'), 0o755);
+      // BSD realpath (macOS) has no -e; the shim drops `-e --` and resolves like GNU realpath -e.
+      writeFileSync(
+        join(bin, 'realpath'),
+        '#!/bin/sh\n[ "$1" = -e ] && [ "$2" = -- ] && shift 2 && [ -e "$1" ] || exit 1\nfor r in /usr/bin/realpath /bin/realpath; do [ -x "$r" ] && exec "$r" "$1"; done\nexit 1\n',
+      );
+      chmodSync(join(bin, 'realpath'), 0o755);
       writeFileSync(join(root, 'app.log'), 'line-under-root\n');
       writeFileSync(join(scratch, 'outside.txt'), 'outside-secret\n');
       symlinkSync(join(scratch, 'outside.txt'), join(root, 'escape'));
