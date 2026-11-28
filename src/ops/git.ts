@@ -58,7 +58,10 @@ function gitPrelude(path: string): string[] {
     `[ -d "$p" ] || { echo ${NOT_FOUND}; exit 0; }`,
     'command -v git >/dev/null 2>&1 || exit 127',
     'set -f',
-    'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat',
+    // An empty GIT_ALLOW_PROTOCOL outranks every protocol.<name>.allow a repository sets, so a
+    // partial clone's lazy fetch of a missing blob (which would run the repository's uploadpack or
+    // an ext:: URL) fails instead; GIT_NO_LAZY_FETCH stops it earlier on git 2.44 and newer.
+    'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat GIT_ALLOW_PROTOCOL= GIT_NO_LAZY_FETCH=1',
     `gb() { git --no-pager ${FIXED_OVERRIDES.map((entry) => `-c ${shq(entry)}`).join(' ')} -C "$p" "$@"; }`,
     `top=$(gb rev-parse --show-toplevel 2>&1) || { case "$top" in *"dubious ownership"*) echo ${UNSAFE_OWNER} ;; *) echo ${NOT_A_REPO} ;; esac; exit 0; }`,
     `[ "$top" = "$(cd "$p" && pwd -P)" ] || { echo ${NOT_REPO_ROOT}; exit 0; }`,
@@ -325,18 +328,41 @@ const NOT_FF = '__NOT_FF__';
 const DIRTY = '__DIRTY__';
 const DETACHED = '__DETACHED__';
 const NO_UPSTREAM = '__NO_UPSTREAM__';
+const LOCAL_COMMAND_KEY = '__LOCAL_COMMAND_KEY__';
+const LOCAL_CONFIG_UNREADABLE = '__LOCAL_CONFIG_UNREADABLE__';
+
+/** Keys of the repository's own config (local and worktree scope, includes followed) whose value
+ *  `git pull` would run as a command or that would re-open a transport the pull closes; the
+ *  machine's global and system config stay trusted. Matched by `git config --get-regexp`, which
+ *  lowercases section and key names. */
+const PULL_COMMAND_KEYS =
+  '^(remote\\..+\\.(uploadpack|receivepack)|core\\.(sshcommand|gitproxy)|filter\\..+\\.(smudge|clean|process)|protocol\\.(.+\\.)?allow)$';
+/** Remote URLs and their rewrites, read with their values: an `ext::` or `fd::` URL runs a command. */
+const PULL_URL_KEYS = '^(remote\\..+\\.(url|pushurl)|url\\..+\\.(insteadof|pushinsteadof))$';
 
 /** The change `git pull` makes, after `gitPrelude`'s checks: fetch and fast-forward only, never a
- *  rebase or a merge commit, never into submodules. It runs as a plain `git` with hooks and the
- *  fsmonitor switched off; the fetch needs the host's own credential helper, ssh command and
- *  transports, so `gb`'s offline overrides are not applied to it. git's own output is captured with
+ *  rebase or a merge commit, never into submodules. It refuses a repository whose own config names
+ *  a command (`PULL_COMMAND_KEYS`, an `ext::`/`fd::` URL), then runs as a plain `git` with hooks, the
+ *  fsmonitor, the ext and fd transports switched off and `GIT_ALLOW_PROTOCOL` set to the transports
+ *  the upstream needs; the fetch needs the host's own credential helper and ssh command (global and
+ *  system config), so `gb`'s offline overrides are not applied to it. git's own output is captured with
  *  every `user:password@` cut out of URLs on the host, and reaches stderr only on a failure that is
  *  not one of the refusals below. */
 function gitPullBody(): string[] {
   return [
-    'gp() { git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -C "$p" "$@"; }',
+    'gp() { git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= -c protocol.ext.allow=never -c protocol.fd.allow=never -C "$p" "$@"; }',
     `b=$(gb symbolic-ref --short -q HEAD) || { echo ${DETACHED}; exit 0; }`,
     `u=$(gb rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || { echo ${NO_UPSTREAM}; exit 0; }`,
+    'lk() { s=$1; shift; gb config "$s" --includes "$@"; c=$?; [ "$c" -le 1 ] || [ "$s" = --worktree ]; }',
+    `keys=$(lk --local --name-only --get-regexp ${shq(PULL_COMMAND_KEYS)} && lk --worktree --name-only --get-regexp ${shq(PULL_COMMAND_KEYS)} 2>/dev/null) || { echo ${LOCAL_CONFIG_UNREADABLE}; exit 0; }`,
+    `urls=$(lk --local --get-regexp ${shq(PULL_URL_KEYS)} && lk --worktree --get-regexp ${shq(PULL_URL_KEYS)} 2>/dev/null) || { echo ${LOCAL_CONFIG_UNREADABLE}; exit 0; }`,
+    `bad=$(printf '%s\n' "$urls" | grep -E '(^|[ .])(ext|fd)::' | cut -d' ' -f1)`,
+    `if [ -n "$keys$bad" ]; then printf '%s\n%s\n' "$keys" "$bad" | sed '/^$/d' | sort -u | sed 's/^/${LOCAL_COMMAND_KEY}\t/'; exit 0; fi`,
+    // The transports the pull may use: the network ones, and file only when the upstream remote's
+    // own URL is a local path.
+    'rn=$(gb config --get "branch.$b.remote" 2>/dev/null); ru=$(gb config --get "remote.$rn.url" 2>/dev/null)',
+    'case $ru in /*|./*|../*|file://*) GIT_ALLOW_PROTOCOL=https:ssh:git:file ;; *) GIT_ALLOW_PROTOCOL=https:ssh:git ;; esac',
+    'export GIT_ALLOW_PROTOCOL',
     'before=$(gb rev-parse HEAD)',
     'out=$(gp pull --ff-only --no-rebase --no-recurse-submodules -q 2>&1); rc=$?',
     `out=$(printf '%s\n' "$out" | sed 's#://[^/@]*@#://#g')`,
@@ -375,7 +401,25 @@ function refusePull(text: string, ctx: OpContext): void {
       `the current branch of '${path}' has no upstream to pull from; nothing changed`,
       'A human sets one on the host (git branch --set-upstream-to=<remote>/<branch>).',
     ],
+    [LOCAL_CONFIG_UNREADABLE]: [
+      `the repository config of '${path}' cannot be read, so sshepherd cannot rule out a command it names; nothing changed`,
+      'Check it on the host with git config --local --list; a human repairs the file.',
+    ],
   };
+  const keys = text
+    .split('\n')
+    .filter((line) => line.startsWith(`${LOCAL_COMMAND_KEY}\t`))
+    .map((line) => line.slice(LOCAL_COMMAND_KEY.length + 1));
+  if (keys.length > 0) {
+    throw new OpError(
+      'VALIDATION_ERROR',
+      `git pull: the repository's own config sets ${keys.join(', ')}, which git would run as a command (or a transport that runs one) during a pull; nothing changed`,
+      {
+        hint: `If that config is intended, run git pull by hand on the host; otherwise a human removes it there (git -C ${path} config --local --unset <key>). sshepherd never pulls through a command the repository's config names.`,
+        data: { keys },
+      },
+    );
+  }
   const refusal = messages[text.trim()];
   if (refusal !== undefined) {
     throw new OpError('VALIDATION_ERROR', `git pull: ${refusal[0]}`, {

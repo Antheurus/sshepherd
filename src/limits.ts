@@ -432,6 +432,12 @@ export const FILES_SYNC_MAX_ENTRIES = 10_000;
 /** Raw bytes one `files sync` staging call carries: 64 KiB is 87,384 bytes of base64, inside the
  *  128 KiB one-argument limit of the login shell with room for the staging script around it. */
 export const FILES_SYNC_CHUNK_BYTES = 65_536;
+/** Whole command bytes of one `files sync` staging call, script around every piece included (each
+ *  file is one `printf | base64 -d` line of ~70 bytes beside its payload): 96 KiB stays under the
+ *  131,072-byte one-argument limit (MAX_ARG_STRLEN) of the login shell's `-c` with 32 KiB for the
+ *  ssh `timeout` wrapper and quoting. Measured: 2,500 one-byte files stage in 5 calls and 10,000 in
+ *  19 (the manifest's own calls included), the largest 98,579 bytes of ssh argv. */
+export const FILES_SYNC_CALL_MAX_BYTES = 98_304;
 /** ssh budget of one `files sync` staging or compare call: one chunk written, or one hash pass. */
 export const FILES_SYNC_STEP_TIMEOUT_SEC = 60;
 /** ssh budget of the `files sync` apply call (it holds the remote lock): every staged file hashed,

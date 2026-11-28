@@ -15,6 +15,7 @@ import {
   DOWNLOAD_MAX_BYTES,
   DOWNLOAD_MAX_STDOUT_BYTES,
   FILES_SYNC_APPLY_TIMEOUT_SEC,
+  FILES_SYNC_CALL_MAX_BYTES,
   FILES_SYNC_CHUNK_BYTES,
   FILES_SYNC_DEFAULT_MAX_BYTES,
   FILES_SYNC_MAX_BYTES_CEILING,
@@ -46,7 +47,7 @@ import { parseLs } from '../parsers/ls.ts';
 import { shellJoin, shq } from '../quote.ts';
 import { niced } from '../remote-nice.ts';
 import { isEnvFile, MASK, maskEnvContent, scrubText } from '../scrub.ts';
-import { run, type TransportDeps } from '../transport.ts';
+import { run, type TransportDeps, type TransportResult } from '../transport.ts';
 import {
   maskedPayload,
   type OpContext,
@@ -995,12 +996,35 @@ const filesDiskUsage: OpSpec<FilesDiskUsageResult> = {
 
 // files (mutating)
 
+const DOT_GIT = '__DOT_GIT__';
+const DOT_GIT_HINT =
+  "A repository's .git holds the config git runs commands from, so no files op writes inside it; change a repository with the git ops, or have a human edit it on the host.";
+
+/** Every files write refuses a destination with a `.git` segment at any depth, in any case. */
+function refuseDotGit(op: string, path: string): void {
+  if (path.split('/').some((segment) => segment.toLowerCase() === '.git')) {
+    throw new OpError(
+      'VALIDATION_ERROR',
+      `${op}: '${path}' is inside a .git directory; nothing was sent`,
+      { hint: DOT_GIT_HINT },
+    );
+  }
+}
+
+/** The same refusal on the host, for a destination that reaches a `.git` directory through a
+ *  symlink: `$1` is the resolved path. */
+const DOT_GIT_CASE = `case "$1/" in */.[Gg][Ii][Tt]/*) echo ${DOT_GIT}; exit 0 ;; esac`;
+
 /** No `.bak` (this is a general upload, not an in-place config overwrite — unlike `config put`). */
 function buildFilesUploadScript(remotePath: string, contentBase64: string): string {
+  refuseDotGit('files upload', remotePath);
   const script = [
     `p=${shq(remotePath)}`,
+    'q=$(realpath -- "$(dirname -- "$p")" 2>/dev/null) || q=$(dirname -- "$p")',
+    `if [ -L "$p" ]; then t=$(realpath -- "$p" 2>/dev/null) || { echo __LINK_UNRESOLVED__; exit 0; }; else t="$q/\${p##*/}"; fi`,
+    `set -- "$t"; ${DOT_GIT_CASE}`,
     `printf '%s' ${shq(contentBase64)} | base64 -d > "$p"`,
-  ].join('; ');
+  ].join('\n');
   return shellJoin(['sh', '-c', script]);
 }
 
@@ -1045,7 +1069,24 @@ const filesUpload: OpSpec<FilesUploadResult> = {
       reqStr(ctx, 'remote_path'),
       readUploadSource(reqStr(ctx, 'local_path')).toString('base64'),
     ),
-  shape: (_parsed, ctx) => ({ written: true, remote_path: reqStr(ctx, 'remote_path') }),
+  shape: (parsed, ctx) => {
+    const marker = (parsed as string).trim();
+    if (marker === DOT_GIT) {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `files upload: '${reqStr(ctx, 'remote_path')}' resolves into a .git directory on the host; nothing was written`,
+        { hint: DOT_GIT_HINT },
+      );
+    }
+    if (marker === '__LINK_UNRESOLVED__') {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `files upload: '${reqStr(ctx, 'remote_path')}' is a symlink the host cannot resolve; nothing was written`,
+        { hint: 'Upload to the real path, or have a human remove the dangling link.' },
+      );
+    }
+    return { written: true, remote_path: reqStr(ctx, 'remote_path') };
+  },
   plan: (ctx) => {
     const remotePath = reqStr(ctx, 'remote_path');
     return {
@@ -1064,7 +1105,8 @@ interface SyncFile {
   rel: string;
   abs: string;
   size: number;
-  mode: '644' | '755';
+  /** Octal permission bits of the source file (mode & 0777): setuid, setgid and sticky never travel. */
+  mode: string;
 }
 
 interface SyncSource {
@@ -1137,6 +1179,12 @@ function walkSyncSource(localPath: string, maxBytes: number): SyncSource {
           'Rename it: control characters and blanks at either end of a path are refused.',
         );
       }
+      if (name.toLowerCase() === '.git') {
+        throw syncRefusal(
+          `the source holds a .git directory ('${rel}')`,
+          `${DOT_GIT_HINT} Sync a tree without it.`,
+        );
+      }
       const path = join(dir, name);
       let real = path;
       if (lstatSync(path).isSymbolicLink()) {
@@ -1171,7 +1219,7 @@ function walkSyncSource(localPath: string, maxBytes: number): SyncSource {
           rel,
           abs: real,
           size: stat.size,
-          mode: stat.mode & 0o111 ? '755' : '644',
+          mode: (stat.mode & 0o777).toString(8),
         });
         source.bytes += stat.size;
         if (source.bytes > maxBytes) {
@@ -1236,6 +1284,11 @@ const SYNC_MARKERS: Record<string, [string, string]> = {
     'the destination resolves outside every files-allowlist.toml root for the alias (a symlink leads out of it)',
     'Sync into the real directory, and have a human declare it with setup files-allowlist scaffold.',
   ],
+  [DOT_GIT]: ['the destination resolves into a .git directory on the host', DOT_GIT_HINT],
+  __UNSAFE_UNCHECKED__: [
+    'the host could not check who else can write the directories the sync writes through (find or xargs -0 failed there), so nothing was written',
+    'Read the directories with files ls; the host needs find and xargs with -0 (GNU findutils or BusyBox).',
+  ],
   __STAGE_GONE__: [
     'the staged files vanished from the host before they were applied',
     'Run it again; something on the host cleared its /tmp.',
@@ -1253,6 +1306,7 @@ function syncDestLines(dest: string, alias: string): string[] {
     'ok=0',
     `for a in ${entries.map(shq).join(' ') || "''"}; do ra=$(realpath -- "$a" 2>/dev/null) || continue; case "$r" in "$ra"|"$ra"/*) ok=1;; esac; done`,
     '[ "$ok" = 1 ] || { echo __ESCAPE__; exit 0; }',
+    `set -- "$r"; ${DOT_GIT_CASE}`,
   ];
 }
 
@@ -1273,17 +1327,43 @@ function syncCompareScript(stage: string, dest: string, alias: string): string {
       'while IFS=" " read -r k i h m p; do',
       '[ "$k" = f ] || continue',
       't="$r/$p"',
-      'if [ -f "$t" ] && [ ! -L "$t" ]; then set -- $(sha256sum < "$t"); [ "$1" = "$h" ] && printf "same %s\\n" "$i"; fi',
+      'if [ -f "$t" ] && [ ! -L "$t" ]; then set -- $(sha256sum < "$t"); if [ "$1" = "$h" ]; then printf "same %s\\n" "$i"; fi; fi',
       'done < "$S/m"',
+      'exit 0',
     ].join('\n'),
   ]);
 }
 
-/** The change itself, run under the alias's remote lock: every staged file's sha256 checked, every
- *  destination entry checked for a symlink or a type conflict before anything is written, then each
- *  directory made and each staged file copied beside its target and renamed over it, then every
- *  destination file hashed against the manifest. Prints `add|over|fail|mismatch|conflict <rel>`,
- *  `badstage <index>` and `__DONE__`; the stage directory is removed on exit. */
+/** Directories the apply step writes through that a user other than the ssh login (or root) could
+ *  swap for a symlink mid-run: owned by another uid, or group- or other-writable without the sticky
+ *  bit. Checked over the destination's ancestors, the destination and every manifest directory that
+ *  already exists; one `find` over the list, `unsafe <path>` per hit. */
+const SYNC_UNSAFE_DIRS = [
+  'me=$(id -u)',
+  `{ if [ "$new" = 0 ]; then a=$r; else a=\${r%/*}; fi; [ -n "$a" ] || a=/`,
+  `while :; do printf "%s\\n" "$a"; [ "$a" = / ] && break; a=\${a%/*}; [ -n "$a" ] || a=/; done`,
+  'if [ "$new" = 0 ]; then while IFS=" " read -r k i h m p; do if [ "$k" = d ] && [ -d "$r/$p" ]; then printf "%s\\n" "$r/$p"; fi; done < "$S/m"; fi',
+  `} | tr '\\n' '\\000' | xargs -0 sh -c 'find "$@" -maxdepth 0 -type d \\( \\( ! -user "$0" ! -user 0 \\) -o \\( -perm -0002 ! -perm -1000 \\) -o \\( -perm -0020 ! -perm -1000 \\) \\) -print' "$me" > "$S/u" || { echo __UNSAFE_UNCHECKED__; exit 0; }`,
+  'if [ -s "$S/u" ]; then sed "s/^/unsafe /" "$S/u"; exit 0; fi',
+];
+
+/** Resolves `$t`'s directory physically (`cd -P`, a builtin) into `$x`, the path to write or read,
+ *  and prints `outside <rel>` (status 1) when it is not under the destination's real path. */
+const SYNC_PHYSICAL = [
+  `phys() { cd -P "\${t%/*}" 2>/dev/null || return 2; x="$PWD/\${t##*/}"; cd /`,
+  'case "$x" in "$rp"*) [ ! -L "$x" ] && return 0 ;; esac; printf "outside %s\\n" "$p"; return 1; }',
+];
+
+/** The change itself, run under the alias's remote lock: every staged file's sha256 checked (one
+ *  `sha256sum` over the stage), every destination entry checked for a symlink or a type conflict,
+ *  every directory it writes through checked for another writer (`SYNC_UNSAFE_DIRS`), all before
+ *  anything is written. Then each directory made (under the login's umask) and each staged file
+ *  copied, under umask 077, beside its target and renamed over it: a new file takes the source's
+ *  permission bits, an overwritten one keeps its owner, group and permission bits (read with
+ *  `stat`, set on the copy with chown + chmod before the rename). Every write and the final sha256
+ *  pass go through the physical path and refuse one outside the destination's real path. Prints
+ *  `add|over|fail|mismatch|conflict|unsafe|outside <rel>`, `badstage <index>` and `__DONE__`; the
+ *  stage directory is removed on exit. */
 function syncApplyScript(stage: string, dest: string, alias: string, runId: string): string {
   return shellJoin([
     'sh',
@@ -1293,12 +1373,12 @@ function syncApplyScript(stage: string, dest: string, alias: string, runId: stri
       `trap 'rm -rf "$S"' EXIT`,
       '[ -f "$S/m" ] || { echo __STAGE_GONE__; exit 0; }',
       ...syncDestLines(dest, alias),
+      'cd / || exit 70',
+      'u0=$(umask); umask 077',
+      `rp=\${r%/}/`,
       'bad=0',
-      'while IFS=" " read -r k i h m p; do',
-      '[ "$k" = f ] && [ -f "$S/$i" ] || continue',
-      'set -- $(sha256sum < "$S/$i"); [ "$1" = "$h" ] || { printf "badstage %s\\n" "$i"; bad=1; }',
-      'done < "$S/m"',
-      '[ "$bad" = 0 ] || exit 0',
+      'hs=$(cd "$S" && sha256sum -- [0-9]* 2>/dev/null)',
+      `printf '%s\\n' "$hs" | awk 'NR == FNR { got[$2] = $1; next } $1 == "f" && ($2 in got) && got[$2] != $3 { print "badstage " $2; bad = 1 } END { exit bad }' - "$S/m" || exit 0`,
       'if [ "$new" = 0 ]; then',
       'while IFS=" " read -r k i h m p; do',
       't="$r/$p"',
@@ -1308,22 +1388,41 @@ function syncApplyScript(stage: string, dest: string, alias: string, runId: stri
       'done < "$S/m"',
       'fi',
       '[ "$bad" = 0 ] || exit 0',
-      '[ "$new" = 0 ] || mkdir "$r" || { printf "fail %s\\n" .; exit 0; }',
+      ...SYNC_UNSAFE_DIRS,
+      ...SYNC_PHYSICAL,
+      '[ "$new" = 0 ] || { umask "$u0"; mkdir "$r" || { printf "fail %s\\n" .; exit 0; }; umask 077; }',
       'while IFS=" " read -r k i h m p; do',
       't="$r/$p"',
-      'if [ "$k" = d ]; then [ -d "$t" ] || mkdir "$t" || printf "fail %s\\n" "$p"; continue; fi',
+      'if [ "$k" = d ]; then [ -d "$t" ] || { umask "$u0"; mkdir "$t" || printf "fail %s\\n" "$p"; umask 077; }; continue; fi',
       '[ -f "$S/$i" ] || continue',
-      'w=add; [ -e "$t" ] && w=over',
-      `n="$t.sshepherd-${runId}"`,
-      'if cp "$S/$i" "$n" && chmod "$m" "$n" && mv -f "$n" "$t"; then printf "%s %s\\n" "$w" "$p"; else rm -f "$n"; printf "fail %s\\n" "$p"; fi',
+      'phys; c=$?; [ "$c" = 1 ] && continue; [ "$c" = 0 ] || { printf "fail %s\\n" "$p"; continue; }',
+      '[ -d "$x" ] && { printf "fail %s\\n" "$p"; continue; }',
+      `n="$x.sshepherd-${runId}"`,
+      'if [ -e "$x" ]; then',
+      `w=over; set -- $(stat -c "%a %u %g" -- "$x"); a=00$1; a=\${a#\${a%???}}`,
+      'cp -- "$S/$i" "$n" && chown -- "$2:$3" "$n" && chmod -- "$a" "$n" && mv -f -- "$n" "$x"',
+      'else',
+      'w=add; cp -- "$S/$i" "$n" && chmod -- "$m" "$n" && mv -f -- "$n" "$x"',
+      'fi',
+      'if [ $? -eq 0 ]; then printf "%s %s\\n" "$w" "$p"; else rm -f -- "$n"; printf "fail %s\\n" "$p"; fi',
       'done < "$S/m"',
       'while IFS=" " read -r k i h m p; do',
       '[ "$k" = f ] || continue',
-      'set -- $(sha256sum < "$r/$p" 2>/dev/null) -; [ "$1" = "$h" ] || printf "mismatch %s\\n" "$p"',
+      't="$r/$p"',
+      'phys; c=$?; [ "$c" = 1 ] && continue; [ "$c" = 0 ] || { printf "mismatch %s\\n" "$p"; continue; }',
+      'set -- $(sha256sum < "$x" 2>/dev/null) -; [ "$1" = "$h" ] || printf "mismatch %s\\n" "$p"',
       'done < "$S/m"',
       'echo __DONE__',
     ].join('\n'),
   ]);
+}
+
+function syncStageHeader(stage: string, first: boolean): string[] {
+  return [`S=${shq(stage)}`, first ? 'umask 077; mkdir "$S" || exit 70' : '[ -d "$S" ] || exit 70'];
+}
+
+function syncStageLine(name: string, base64: string): string {
+  return `printf '%s' ${shq(base64)} | base64 -d >> "$S/${name}" || exit 70`;
 }
 
 /** One staging call: its pieces appended, base64 on the command line, to the stage's files. */
@@ -1332,14 +1431,15 @@ function syncStageScript(stage: string, first: boolean, pieces: Array<[string, B
     'sh',
     '-c',
     [
-      `S=${shq(stage)}`,
-      first ? 'umask 077; mkdir "$S" || exit 70' : '[ -d "$S" ] || exit 70',
-      ...pieces.map(
-        ([name, bytes]) =>
-          `printf '%s' ${shq(bytes.toString('base64'))} | base64 -d >> "$S/${name}" || exit 70`,
-      ),
+      ...syncStageHeader(stage, first),
+      ...pieces.map(([name, bytes]) => syncStageLine(name, bytes.toString('base64'))),
     ].join('\n'),
   ]);
+}
+
+/** Bytes a script line costs inside `shellJoin`'s quoting (each `'` becomes `'\\''`), newline included. */
+function quotedBytes(line: string): number {
+  return line.length + 3 * line.split("'").length - 2;
 }
 
 interface SyncStream {
@@ -1365,24 +1465,37 @@ function fileStream(name: string, file: SyncFile): SyncStream {
   };
 }
 
-/** Packs the streams into calls of at most `FILES_SYNC_CHUNK_BYTES` raw bytes, a big file across
- *  several calls and many small ones into one; an empty file still gets its (empty) piece. */
-function syncCalls(streams: SyncStream[]): Array<Array<[string, Buffer]>> {
+/** Packs the streams into calls of at most `FILES_SYNC_CALL_MAX_BYTES` of command, the script
+ *  around every piece counted, and at most `FILES_SYNC_CHUNK_BYTES` raw bytes per piece: a big file
+ *  across several calls and many small ones into one; an empty file still gets its (empty) piece. */
+function syncCalls(stage: string, streams: SyncStream[]): Array<Array<[string, Buffer]>> {
+  const budget =
+    FILES_SYNC_CALL_MAX_BYTES -
+    quotedBytes(syncStageHeader(stage, true).join('\n')) -
+    quotedBytes("sh -c ''");
   const calls: Array<Array<[string, Buffer]>> = [];
   let current: Array<[string, Buffer]> = [];
-  let room = FILES_SYNC_CHUNK_BYTES;
+  let room = budget;
   for (const stream of streams) {
+    const overhead = quotedBytes(syncStageLine(stream.name, ''));
     let offset = 0;
     do {
-      if (room === 0) {
+      const left = stream.size - offset;
+      if (room - overhead < (left === 0 ? 0 : 4)) {
+        if (current.length === 0) {
+          throw new Error(
+            `files sync: one staging piece of '${stream.name}' exceeds the call budget`,
+          );
+        }
         calls.push(current);
         current = [];
-        room = FILES_SYNC_CHUNK_BYTES;
+        room = budget;
       }
-      const length = Math.min(room, stream.size - offset);
+      const fits = Math.floor((room - overhead) / 4) * 3;
+      const length = Math.min(left, fits, FILES_SYNC_CHUNK_BYTES);
       current.push([stream.name, stream.read(offset, length)]);
       offset += length;
-      room -= length;
+      room -= overhead + Math.ceil(length / 3) * 4;
     } while (offset < stream.size);
   }
   if (current.length > 0) {
@@ -1417,6 +1530,63 @@ function listed(paths: string[]): string[] {
   return paths.slice(0, FILES_SYNC_MAX_LISTED_PATHS);
 }
 
+/** The last 20 whole lines of a failed step's stderr, at most 2 KiB; a single longer line is
+ *  withheld rather than cut, so the envelope's scrub pass never sees half of a `KEY=value` pair. */
+function syncStderrTail(stderr: string): string {
+  const lines = stderr.trimEnd().split('\n').slice(-20);
+  while (lines.length > 1 && Buffer.byteLength(lines.join('\n'), 'utf8') > 2_048) {
+    lines.shift();
+  }
+  const tail = lines.join('\n');
+  return Buffer.byteLength(tail, 'utf8') > 2_048
+    ? `[one stderr line of ${Buffer.byteLength(tail, 'utf8')} bytes withheld]`
+    : tail;
+}
+
+/** A failed step with the remote exit and stderr tail it ended with (in `error.data`, scrubbed with
+ *  the rest of the envelope). A non-zero exit well inside the budget is a kill or a lost connection,
+ *  not a timeout, whatever its exit code (137 reads as one to the transport). */
+function syncStepError(
+  step: string,
+  result: TransportResult,
+  elapsedMs: number,
+  budgetSec: number,
+  hint: string | undefined,
+): OpError {
+  const error = result.error;
+  if (error === null) {
+    throw new Error('syncStepError: the step did not fail');
+  }
+  const raw = result.raw;
+  const data = {
+    remote_exit: error.remote_exit ?? raw.code,
+    stderr_tail: syncStderrTail(raw.commandStderr),
+  };
+  const cutShort =
+    error.code === 'COMMAND_TIMEOUT' &&
+    !raw.timedOut &&
+    raw.code !== 124 &&
+    elapsedMs < budgetSec * 1_000;
+  if (cutShort || (error.code === 'SSH_TRANSPORT_ERROR' && step === 'apply')) {
+    return new OpError(
+      cutShort ? 'COMMAND_FAILED' : 'SSH_TRANSPORT_ERROR',
+      `files sync: the ${step} step ended after ${elapsedMs} ms with exit ${raw.code}, inside its ${budgetSec} s budget, before it reported back: the ssh connection was lost or the remote session was killed (not a timeout); files up to that point may be in place`,
+      {
+        hint:
+          hint ??
+          'Run it again once the host is reachable; nothing past the staging area was written.',
+        data,
+      },
+    );
+  }
+  return new OpError(error.code, `files sync: the ${step} step failed: ${error.message}`, {
+    hint:
+      hint ??
+      'The step exited non-zero: read error.data.remote_exit and error.data.stderr_tail, fix the cause, and run it again.',
+    data,
+  });
+}
+
 async function syncCall(
   step: string,
   alias: string,
@@ -1424,15 +1594,10 @@ async function syncCall(
   timeoutSec: number,
   transport: TransportDeps | undefined,
 ): Promise<string> {
+  const startedAtMs = Date.now();
   const result = await run(alias, command, timeoutSec, transport);
   if (result.error !== null) {
-    throw new OpError(
-      result.error.code,
-      `files sync: the ${step} step failed: ${result.error.message}`,
-      {
-        hint: result.error.hint,
-      },
-    );
+    throw syncStepError(step, result, Date.now() - startedAtMs, timeoutSec, undefined);
   }
   return result.raw.stdout;
 }
@@ -1463,13 +1628,14 @@ async function runFilesSync(
   }
   const localPath = reqStr(ctx, 'local_path');
   const dest = reqStr(ctx, 'remote_path');
+  refuseDotGit('files sync', dest);
   const source = walkSyncSource(localPath, syncMaxBytes(ctx));
   const hashes = source.files.map((file) => sha256File(file.abs));
   const manifest = Buffer.from(syncManifest(source, hashes), 'utf8');
   const transport = transportDeps && { ...transportDeps, sshConfigPath };
   const stage = syncStageDir(lock.runId);
   const stageStreams = async (streams: SyncStream[], first: boolean): Promise<void> => {
-    for (const [index, pieces] of syncCalls(streams).entries()) {
+    for (const [index, pieces] of syncCalls(stage, streams).entries()) {
       await syncCall(
         'staging',
         ctx.alias,
@@ -1505,6 +1671,7 @@ async function runFilesSync(
       same.has(index) ? [] : [fileStream(String(index), file)],
     );
     await stageStreams(changed, false);
+    const applyStartedAtMs = Date.now();
     const result = await run(
       ctx.alias,
       lock.wrap(syncApplyScript(stage, dest, ctx.alias, lock.runId), FILES_SYNC_APPLY_TIMEOUT_SEC),
@@ -1520,12 +1687,12 @@ async function runFilesSync(
       });
     }
     if (result.error !== null) {
-      throw new OpError(
-        result.error.code,
-        `files sync: the apply step failed: ${result.error.message}`,
-        {
-          hint: 'Some files may already be in place; run it again (unchanged files are skipped), and read the host with files ls.',
-        },
+      throw syncStepError(
+        'apply',
+        result,
+        Date.now() - applyStartedAtMs,
+        FILES_SYNC_APPLY_TIMEOUT_SEC,
+        'Some files may already be in place; read error.data.remote_exit and error.data.stderr_tail, run it again (unchanged files are skipped), and read the host with files ls.',
       );
     }
     const stdout = result.raw.stdout;
@@ -1551,19 +1718,38 @@ async function runFilesSync(
         },
       );
     }
+    const unsafe = linesOf(stdout, 'unsafe');
+    if (unsafe.length > 0) {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `files sync: ${unsafe.length} directory(ies) the sync writes through can be changed by a user other than the ssh login (owned by another user, or group- or other-writable without the sticky bit), so one could be swapped for a symlink mid-run (first: ${unsafe[0]}); nothing was written`,
+        {
+          hint: "Sync as that directory's owner (an alias that logs in as it), or have a human tighten its owner or permissions on the host.",
+          data: { unsafe_directories: listed(unsafe) },
+        },
+      );
+    }
     const added = linesOf(stdout, 'add');
     const overwritten = linesOf(stdout, 'over');
     const failed = linesOf(stdout, 'fail');
     const mismatched = linesOf(stdout, 'mismatch');
+    const outside = [...new Set(linesOf(stdout, 'outside'))];
     const undo = syncUndo(added.length, overwritten.length);
-    if (!stdout.includes('__DONE__') || failed.length > 0 || mismatched.length > 0) {
+    if (
+      !stdout.includes('__DONE__') ||
+      failed.length > 0 ||
+      mismatched.length > 0 ||
+      outside.length > 0
+    ) {
       throw new OpError(
         'VALIDATION_ERROR',
-        `files sync: ${failed.length} path(s) could not be written and ${mismatched.length} file(s) on the host do not match the sha256 manifest after the transfer`,
+        `files sync: ${failed.length} path(s) could not be written, ${outside.length} resolve outside the destination's real path, and ${mismatched.length} file(s) on the host do not match the sha256 manifest after the transfer`,
         {
-          hint: 'The listed paths differ from the source; check permissions on the host and run it again. What was already added or overwritten is listed too.',
+          hint: 'The listed paths differ from the source; a path listed in outside was redirected by a symlink on the host and is not trusted. Check the host and run it again. What was already added or overwritten is listed too.',
           data: {
+            verified: false,
             failed: listed(failed),
+            outside: listed(outside),
             mismatched: listed(mismatched),
             added_paths: listed(added),
             overwritten_paths: listed(overwritten),
@@ -1632,6 +1818,7 @@ const filesSync: OpSpec<FilesSyncResult> = {
   shape: (parsed) => parsed as FilesSyncResult,
   runLocal: runFilesSync,
   plan: (ctx) => {
+    refuseDotGit('files sync', reqStr(ctx, 'remote_path'));
     const source = walkSyncSource(reqStr(ctx, 'local_path'), syncMaxBytes(ctx));
     return {
       remote_command: syncApplyScript(
