@@ -211,7 +211,7 @@ const AUDIT_PATH_WHAT: Record<AuditPathRole, string> = {
 /** Disk-full errors, whose fix is space rather than permissions. */
 const NO_SPACE_ERRNOS = new Set(['ENOSPC', 'EDQUOT']);
 
-/** The warning a mutating op carries when it ran but its audit line was not written: the op is
+/** The warning a mutating op carries when it ended (a dry run included) but its audit line was not written: the op is
  *  never undone or blocked for it (the user chose run-and-warn over fail-closed). Names the part
  *  of the audit log that refused and the filesystem code, never the path. */
 export function auditUnwritableWarning(
@@ -224,7 +224,7 @@ export function auditUnwritableWarning(
       : 'Make the audit log directory writable by this user (default ~/.local/state/sshepherd), or point SSHEPHERD_STATE_DIR or SSHEPHERD_AUDIT_PATH at a writable directory';
   const warning: EnvelopeWarning = {
     code: 'AUDIT_UNWRITABLE',
-    message: `The op ran, but its audit line was not recorded: ${AUDIT_PATH_WHAT[role]}${errno === undefined ? '' : ` (${errno})`}`,
+    message: `The op's result stands, but its audit line was not recorded: ${AUDIT_PATH_WHAT[role]}${errno === undefined ? '' : ` (${errno})`}`,
     hint: `${fix} before the next mutating op; do not re-run this one just to record it.`,
     path_role: role,
   };

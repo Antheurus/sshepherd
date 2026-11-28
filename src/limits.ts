@@ -372,7 +372,7 @@ export const SCRUB_MAX_PERCENT_DECODE_LEVELS = 3;
  *  so five covers a loaded server, and the lock it holds is gone at most five seconds later. */
 export const DB_EXEC_CANCEL_GRACE_SEC = 5;
 /** Bytes the lock wrapper adds in front of a mutating op's remote command (its script and argv
- *  prefix, about 1.1 KiB); `DB_EXEC_MAX_COMMAND_BYTES` leaves room for it inside the one-argument
+ *  prefix, about 1.4 KiB); `DB_EXEC_MAX_COMMAND_BYTES` leaves room for it inside the one-argument
  *  limit of the login shell. */
 export const REMOTE_LOCK_WRAPPER_MAX_BYTES = 2_048;
 /** Bytes `db exec`'s remote command may take: Linux runs it as ONE argument of the login shell,
@@ -389,18 +389,33 @@ export const DB_EXEC_MAX_COMMAND_BYTES = 130_048 - REMOTE_LOCK_WRAPPER_MAX_BYTES
  *  not seen; it runs again once the holder is done. */
 export const REMOTE_LOCK_WAIT_SEC = 0;
 /** A lock older than its holder's own timeout plus this many seconds is stale and the next run
- *  reclaims it (and audits the reclaim): the remote `timeout` kills a holder `KILL_AFTER_SEC` after
- *  its budget, so 60 s past the budget no live run can still be inside it, with room for clock steps. */
+ *  reclaims it (and audits the reclaim): GNU `timeout` signals the holder's whole process group and
+ *  KILLs it `KILL_AFTER_SEC` after its budget, so there no live run is still inside it 60 s past
+ *  the budget, with room for clock steps. busybox `timeout` signals only the lock's own shell: a
+ *  timed-out op's command can outlive the KILL, its EXIT trap never runs, and the lock stays held
+ *  (naming that run) until this margin passes, when it is reclaimed even if the orphan still runs.
+ *  POSIX sh has no process group of its own for a background job without job control, so the
+ *  wrapper cannot reach that orphan's children to make the release safe. */
 export const REMOTE_LOCK_STALE_MARGIN_SEC = 60;
 /** A lock this young with no holder record yet belongs to a run that has just taken it and is
  *  writing the record (microseconds after its `mkdir`): the next run waits this long for the record,
  *  so its `LOCK_HELD` names the holder's run_id instead of `unknown`. */
 export const REMOTE_LOCK_RECORD_WAIT_SEC = 2;
 /** The timeout a lock is judged by when its holder record is missing or unreadable (a run that
- *  crashed between taking the lock and writing the record): the longest any run can hold it
- *  (`MAX_TIMEOUT_SEC` plus the kill grace), so such a lock is never taken from a live run and is
- *  still reclaimed once that much time and the stale margin have passed. */
+ *  crashed between taking the lock and writing the record), and the most any record's own timeout
+ *  is believed: the longest any run can hold it (`MAX_TIMEOUT_SEC` plus the kill grace), so such a
+ *  lock is never taken from a live run and is still reclaimed once that much time and the stale
+ *  margin have passed. */
 export const REMOTE_LOCK_TIMEOUT_SEC = MAX_TIMEOUT_SEC + KILL_AFTER_SEC;
+/** Digits a holder record's start or timeout may have before it counts as missing: epoch seconds
+ *  stay at 10 digits until the year 2286 and a timeout is at most 4, while a longer number overflows
+ *  the remote shell's arithmetic (dash stops with `Illegal number`, busybox wraps it). */
+export const REMOTE_LOCK_RECORD_MAX_DIGITS = 10;
+/** Seconds a holder record's start may lie ahead of the host's clock before the lock is judged by
+ *  its directory's mtime instead (and by now when that is ahead too): none, because the record is
+ *  written by that same clock right after the lock is taken, so a start in the future is a clock
+ *  step back or a forged record, and trusting it would hold the lock until the clock catches up. */
+export const REMOTE_LOCK_START_AHEAD_MAX_SEC = 0;
 
 /** `files sync` total when `--max-size` is absent: 500 MiB is a built site or an asset tree many
  *  times over, while a home directory or a dataset synced by mistake is refused before anything

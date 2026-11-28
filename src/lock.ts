@@ -1,7 +1,9 @@
 import { describeError } from './errors.ts';
 import {
+  REMOTE_LOCK_RECORD_MAX_DIGITS,
   REMOTE_LOCK_RECORD_WAIT_SEC,
   REMOTE_LOCK_STALE_MARGIN_SEC,
+  REMOTE_LOCK_START_AHEAD_MAX_SEC,
   REMOTE_LOCK_TIMEOUT_SEC,
   REMOTE_LOCK_WAIT_SEC,
 } from './limits.ts';
@@ -14,6 +16,8 @@ const LOCK_NAME_HEX_CHARS = 16;
 const LOCK_HELD_EXIT = 75;
 const RUN_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const WHOLE_NUMBER = /^\d{1,10}$/;
+/** `case` pattern of a record field longer than `REMOTE_LOCK_RECORD_MAX_DIGITS`. */
+const TOO_MANY_DIGITS = `${'?'.repeat(REMOTE_LOCK_RECORD_MAX_DIGITS + 1)}*`;
 
 /** One lock per alias on the host it names, so two machines or sessions changing that host through
  *  the same alias take turns. */
@@ -32,32 +36,43 @@ export function remoteLockPath(alias: string): string {
  * timeout plus the stale margin (or, with no readable record, `REMOTE_LOCK_TIMEOUT_SEC` by the
  * directory's mtime) is reclaimed; a lock too young to have its record yet is waited on for it under a second `mkdir` guard that re-reads the record, so two
  * waiters never both reclaim, and a guard left by a crash is itself broken after the margin.
+ * The record is untrusted: a field that is not a plain number of at most
+ * `REMOTE_LOCK_RECORD_MAX_DIGITS` digits counts as missing, its timeout is capped at
+ * `REMOTE_LOCK_TIMEOUT_SEC`, and a start ahead of the host's clock is replaced by the directory's
+ * mtime (then by now). A stale lock this user cannot remove, and the wait for a missing record,
+ * both end at the wait deadline as held.
  * No single quote appears in the script, so `shq` wraps it without growing it.
  */
 function lockScript(path: string, runId: string, timeoutSec: number): string {
   return [
-    `L=${path} R=${runId} T=${timeoutSec} M=${REMOTE_LOCK_STALE_MARGIN_SEC} U=${REMOTE_LOCK_TIMEOUT_SEC} W=${REMOTE_LOCK_WAIT_SEC} Y=${REMOTE_LOCK_RECORD_WAIT_SEC}`,
+    `L=${path} R=${runId} T=${timeoutSec} M=${REMOTE_LOCK_STALE_MARGIN_SEC} U=${REMOTE_LOCK_TIMEOUT_SEC} W=${REMOTE_LOCK_WAIT_SEC} Y=${REMOTE_LOCK_RECORD_WAIT_SEC} F=${REMOTE_LOCK_START_AHEAD_MAX_SEC}`,
     'e=$(($(date +%s)+W))',
+    `q() { echo "SSHEPHERD_LOCK_$R held $h $((n-s)) $t" >&2; exit ${LOCK_HELD_EXIT}; }`,
     'while ! mkdir "$L" 2>/dev/null; do',
     'h=unknown s= t=',
     'read -r h s t 2>/dev/null <"$L/holder"',
     '[ -n "$h" ] || h=unknown',
-    'case $s in ""|*[!0-9]*) s=$(stat -c %Y "$L" 2>/dev/null) || continue;; esac',
-    'case $t in ""|*[!0-9]*) t=$U;; esac',
+    `case $s in ""|0?*|*[!0-9]*|${TOO_MANY_DIGITS}) s=$(stat -c %Y "$L" 2>/dev/null) || continue;; esac`,
+    `case $t in ""|0?*|*[!0-9]*|${TOO_MANY_DIGITS}) t=$U;; esac`,
+    '[ "$t" -gt "$U" ] && t=$U',
     'n=$(date +%s)',
+    '[ "$s" -gt $((n+F)) ] && { s=$(stat -c %Y "$L" 2>/dev/null) || continue; }',
+    '[ "$s" -gt "$n" ] && s=$n',
     'if [ $((n-s)) -gt $((t+M)) ]; then',
     'if mkdir "$L.r" 2>/dev/null; then',
     'g=unknown; read -r g _ 2>/dev/null <"$L/holder"; [ -n "$g" ] || g=unknown',
-    '[ "$g" = "$h" ] && rm -rf "$L" && echo "SSHEPHERD_LOCK_$R reclaimed $h" >&2',
+    '[ "$g" = "$h" ] && rm -rf "$L" 2>/dev/null && echo "SSHEPHERD_LOCK_$R reclaimed $h" >&2',
     'rmdir "$L.r"',
     'else',
     'g=$(stat -c %Y "$L.r" 2>/dev/null) && [ $((n-g)) -gt $M ] && rmdir "$L.r" 2>/dev/null',
     'fi',
-    '[ -d "$L" ] && sleep 1',
+    '[ -e "$L" ] || continue',
+    '[ "$n" -ge "$e" ] && q',
+    'sleep 1',
     'continue',
     'fi',
-    'if [ "$h" = unknown ] && [ $((n-s)) -lt $Y ]; then sleep 1; continue; fi',
-    `[ "$n" -ge "$e" ] && { echo "SSHEPHERD_LOCK_$R held $h $((n-s)) $t" >&2; exit ${LOCK_HELD_EXIT}; }`,
+    'if [ "$h" = unknown ] && [ $((n-s)) -lt $Y ] && [ "$n" -lt $((e+Y)) ]; then sleep 1; continue; fi',
+    '[ "$n" -ge "$e" ] && q',
     'sleep 1',
     'done',
     'printf "%s %s %s\\n" "$R" "$(date +%s)" "$T" >"$L/holder"',
