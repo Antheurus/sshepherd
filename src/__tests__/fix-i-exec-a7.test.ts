@@ -82,7 +82,6 @@ const REFUSED: [string, string, string[]][] = [
   ['find -delete', '"find", "{p}", "-name", "x", "-delete"', ['p=/etc']],
   ['find param in expression', '"find", "/etc", "-name", "x", "{p}"', ['p=hostname']],
   ['php option before the script', '"php", "-n", "/srv/a.php", "{p}"', ['p=x']],
-  ['git log with a param', '"git", "log", "{p}"', ['p=main']],
   ['git -C with a param', '"git", "-C", "{p}", "log"', ['p=/srv/app']],
   ['nice before a data program', '"nice", "cat", "{p}"', ['p=/etc/hostname']],
   ['sudo before a data program', '"sudo", "-n", "cat", "{p}"', ['p=/etc/hostname']],
@@ -91,20 +90,23 @@ const REFUSED: [string, string, string[]][] = [
   ['docker logs unknown option', '"docker", "logs", "--tai", "5", "{p}"', ['p=app']],
   ['systemctl option before the verb', '"systemctl", "--user", "status", "{p}"', ['p=cron']],
   ['systemctl -H', '"systemctl", "status", "-H", "x", "{p}"', ['p=cron']],
+  // decision D2 (fix K): a def that writes must be declared mutating
+  ['sed -i.bak s/a/b/ {p}', '"sed", "-i.bak", "s/a/b/", "{p}"', ['p=/srv/app/x']],
+  ['docker restart {p}', '"docker", "restart", "{p}"', ['p=app']],
 ];
 
 const ALLOWED: [string, string, string[]][] = [
+  // decision D1 (fix K): git takes a param inside its own grammar
+  ['git log with a param', '"git", "log", "{p}"', ['p=main']],
   ['cat {p}', '"cat", "{p}"', ['p=/etc/hostname']],
   ['du -sh {p}', '"du", "-sh", "{p}"', ['p=/srv/app']],
   ['du --max-depth=1 {p}', '"du", "--max-depth=1", "{p}"', ['p=/srv/app']],
   ['sed -n 1,5p {p}', '"sed", "-n", "1,5p", "{p}"', ['p=/etc/hostname']],
   ['sed --expression=p {p}', '"sed", "-n", "--expression=p", "{p}"', ['p=/etc/hostname']],
-  ['sed -i.bak s/a/b/ {p}', '"sed", "-i.bak", "s/a/b/", "{p}"', ['p=/srv/app/x']],
   ['tail -n {p} file', '"tail", "-n", "{p}", "/var/log/syslog"', ['p=20']],
   ['grep -e x -r {p}', '"grep", "-e", "x", "-r", "{p}"', ['p=/srv/app']],
   ['find {p} -name {q} -print', '"find", "{p}", "-name", "{q}", "-print"', ['p=/etc', 'q=host']],
   ['docker logs --tail 5 {p}', '"docker", "logs", "--tail", "5", "{p}"', ['p=app']],
-  ['docker restart {p}', '"docker", "restart", "{p}"', ['p=app']],
   ['systemctl status --no-pager {p}', '"systemctl", "status", "--no-pager", "{p}"', ['p=cron']],
   ['php artisan {p}', '"php", "artisan", "{p}"', ['p=migrate:status']],
   ['php /srv/a.php {p}', '"php", "/srv/a.php", "{p}"', ['p=x']],

@@ -152,13 +152,29 @@ describe('fix J: one parse under every argument-parsing mode', () => {
     rmSync(scratch, { recursive: true, force: true });
   });
 
+  /** Decision D2 (fix K): a def that writes must be declared mutating, so these rows keep their
+   *  parse but are refused by exec run with mutating = false. */
+  const WRITES = new Set(['touch', 'mkdir', 'rmdir', 'rm', 'cp', 'mv', 'ln', 'chmod', 'chown']);
+  const writes = (argv: string[]): boolean =>
+    WRITES.has(argv[0] ?? '') ||
+    argv.includes('-i.bak') ||
+    (argv[0] === 'docker' && argv[1] === 'restart');
   for (const [argv, params, split] of ALLOWED) {
     test(`same split both ways, and runs: ${argv.join(' ')}`, async () => {
       const permuted = readDataArgv(argv, 'permute');
       const stopped = readDataArgv(argv, 'stop');
       expect(permuted).toEqual({ problem: null, ...split });
       expect(stopped).toEqual({ problem: null, ...split });
-      expect(await drive(argv, params)).toEqual({ code: 'OK', runs: 1, message: '' });
+      const result = await drive(argv, params);
+      if (writes(argv)) {
+        expect({ code: result.code, runs: result.runs }).toEqual({
+          code: 'VALIDATION_ERROR',
+          runs: 0,
+        });
+        expect(result.message).toContain('mark it mutating');
+      } else {
+        expect(result).toEqual({ code: 'OK', runs: 1, message: '' });
+      }
     });
   }
 

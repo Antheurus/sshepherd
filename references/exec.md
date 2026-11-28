@@ -23,9 +23,10 @@ fail closed.
 Each audit row of `exec run` and `exec change` names the definition (`exec_def`), as a `deploy`
 row names its recipe; param values appear only in the args hash.
 
-A read-only definition runs at the `read` profile on purpose: the human who wrote `mutating = false`
-in a 0600 file is the one vouching that it only reads, and a `read` session is exactly what named exec
-is meant to replace raw `docker exec` reads for.
+A read-only definition runs at the `read` profile on purpose: a `read` session is exactly what named
+exec is meant to replace raw `docker exec` reads for. `mutating = false` is not taken on the author's
+word: a definition declared so whose argv writes is refused when it is checked (see
+[A read-only definition must not write](#a-read-only-definition-must-not-write-decision-d2)).
 
 ## The definition file
 
@@ -102,10 +103,10 @@ as well as `perl -e ...`.
 | always | interpreters: `perl` `python` (`python2`, `python3`, `python3.x`) `pypy` (`pypy3`) `ruby` `irb` `node` `nodejs` `deno` `bun` `lua` `tclsh` `wish` `expect` `awk` `gawk` `mawk` `nawk` `pwsh` `powershell` `Rscript`; `script` and `watch` (each runs its command through `sh -c`); and `ssh` (its command runs in the remote shell) |
 | with a code option | `php -r`/`-B`/`-R`/`-E` (and `--run`, `--process-begin`, `--process-code`, `--process-end`) before the script; `php artisan ...` runs |
 | | `find` with `-exec`, `-execdir`, `-ok`, `-okdir` or `-delete` |
-| | `git` with `-c` or `--exec-path`/`--config-env` before the subcommand, `--upload-pack`/`--receive-pack`, or any `core.*` argument |
+| | `git` with `-c` or `--exec-path`/`--config-env` before the subcommand, `--upload-pack`/`--receive-pack`/`--exec`/`--open-files-in-pager`, `grep -O`, or any `core.*` argument |
 | | `tar` with `--to-command`, `--use-compress-program`, `--checkpoint-action`, `--info-script`, `--new-volume-script`, `--rsh-command`, `--rmt-command` (any unambiguous abbreviation), or `I`/`F` in a short-option cluster (`-I`, `-xIf`, old-style `xIf`) |
 | | `rsync` with `-e`/`--rsh` or `--rsync-path`; `scp` with `-S`, `-o` or `-F` |
-| | GNU `sed` whose script holds the `e` command or an `s///e` flag, or whose script (or `-f` file) is a param; `--expression`/`--file` are matched in any abbreviation (`--expr`, `--e`, `--fi`). The script is found both ways sed can parse: GNU moving options past operands, and option parsing stopping at the first operand (under `POSIXLY_CORRECT`, from an `env` prefix or the host's login environment), so `["env", "POSIXLY_CORRECT=1", "sed", "-n", "1e id", "/etc/hostname", "-e", "p"]` is refused |
+| | GNU `sed` whose script holds the `e` command or an `s///e` flag, or whose script (or `-f` file) is a param, or whose options are not all spelled exactly as in the `sed` row of the [data-only table](#a-param-follows-only-a-data-only-program-rule-a7) (an abbreviation such as `--expr`, `--line`, `--li`). The options are read by the same reader rule A7 uses, so a value-taking letter at the end of a cluster (`-nl 5`, `-sl 5`) consumes the next item and that item is never taken for the script. The script is found both ways sed can parse: GNU moving options past operands, and option parsing stopping at the first operand (under `POSIXLY_CORRECT`, from an `env` prefix or the host's login environment), so `["env", "POSIXLY_CORRECT=1", "sed", "-n", "1e id", "/etc/hostname", "-e", "p"]` is refused |
 | | `env -S`/`--split-string` |
 
 In a definition with no param, wrappers are followed to the program they start: `env` (options,
@@ -130,9 +131,9 @@ abbreviations). So a definition with a param, and without `allow_shell = true`, 
 (`VALIDATION_ERROR`, no ssh call) unless all of this holds:
 
 1. **argv[0] is a data-only program** (by basename, version suffix dropped), with no wrapper before
-   it. `nice`, `sudo`, `timeout`, `xargs`, `stdbuf`, `nohup`, `setsid`, `doas`, `chroot`, `ionice`,
-   `flock`, `docker exec` and every program not in the table below need `allow_shell = true` as
-   soon as the definition has a param. `env` is a wrapper like the others, `NAME=value` items
+   it, except `sudo` in one of two literal shapes ([sudo](#sudo-decision-d1)). `nice`, `timeout`,
+   `xargs`, `stdbuf`, `nohup`, `setsid`, `doas`, `chroot`, `ionice`, `flock`, `docker exec` and every
+   program not in the table below need `allow_shell = true` as soon as the definition has a param. `env` is a wrapper like the others, `NAME=value` items
    included: `env POSIXLY_CORRECT=1` changes how the next program parses its arguments, so
    `["env", "LC_ALL=C", "grep", "-r", "x", "{dir}"]` needs `allow_shell = true` too.
 2. **Every literal option is spelled exactly as one the program has.** Each program below has a
@@ -149,8 +150,8 @@ abbreviations). So a definition with a param, and without `allow_shell = true`, 
    and BSD tools option parsing stops at the first operand, so `["sed", "-n", "{s}", "{f}", "-e",
    "p"]` would hand `{s}` to sed as its script there. Every option, and `--`, comes before the first
    operand (`["sed", "-n", "-e", "p", "{f}"]`, `["cat", "-n", "{f}"]`); for `docker` and
-   `systemctl`, before the first operand after the subcommand. `find` (its expression is not
-   options) and `php` (everything after the script is the script's) keep their own rules.
+   `systemctl` and `git`, before the first operand after the subcommand. `find` (its expression is
+   not options) and `php` (everything after the script is the script's) keep their own rules.
 
 | Data-only program | Options (exact spellings, `-x` short, `--name` long) and constraints |
 |---|---|
@@ -160,7 +161,7 @@ abbreviations). So a definition with a param, and without `allow_shell = true`, 
 | `tail` | `-f` `-F` `-q` `-v` `-z` `-c V` `-n V` `-s V`; `--retry` `--quiet` `--silent` `--verbose` `--zero-terminated` `--bytes V` `--lines V` `--max-unchanged-stats V` `--pid V` `--sleep-interval V` `--follow[=V]` |
 | `ls` | `-aAbBcCdDfFgGhHiklLmnNopqQrRsStuUvxXZ1` `-I V` `-T V` `-w V`; the GNU long names (`--all`, `--human-readable`, `--sort V`, `--color[=V]`, ...; see `DATA_PROGRAMS` in `src/ops/exec.ts`) |
 | `du` | `-0abcDHhklLmPSsx` `-B V` `-d V` `-t V` `-X V`; `--null` `--all` `--apparent-size` `--bytes` `--total` `--dereference-args` `--human-readable` `--inodes` `--count-links` `--dereference` `--no-dereference` `--separate-dirs` `--si` `--summarize` `--one-file-system` `--block-size V` `--max-depth V` `--files0-from V` `--threshold V` `--time-style V` `--exclude-from V` `--exclude V` `--time[=V]` |
-| `df` `stat` `wc` `zcat` `md5sum` `sha1sum` `sha256sum` `readlink` `realpath` `id` `uname` `uptime` `free` `ps` `touch` `mkdir` `rmdir` `rm` `cp` `mv` `ln` `chmod` `chown` `journalctl` | each its GNU coreutils / procps / systemd options, exact spellings only (the table per program is `DATA_PROGRAMS` in `src/ops/exec.ts`). Left out on purpose: `journalctl --vacuum-*`/`--rotate`/`--flush`/`-M`, mode-style `chmod -w` (write `chmod a-w`) |
+| `df` `stat` `wc` `zcat` `md5sum` `sha1sum` `sha256sum` `readlink` `realpath` `id` `uname` `uptime` `free` `ps` `touch` `mkdir` `rmdir` `rm` `cp` `mv` `ln` `chmod` `chown` `journalctl` | each its GNU coreutils / procps / systemd options, exact spellings only (the table per program is `DATA_PROGRAMS` in `src/ops/exec.ts`). Left out on purpose: `journalctl --vacuum-*`/`--rotate`/`--flush`/`-M`, mode-style `chmod -w` (write `chmod a-w`). `journalctl --cursor-file V` writes the cursor to V when it exits, so it is accepted only in a `mutating = true` definition. A `ps` param may only be the value of one of its data options (`-p`, `-o`, `-u`, `-C`, `--pid`, ...): procps reads a bare word as BSD options, and `["ps", "{x}"]` with `x=axeww` would print every process's environment. The writers here (`touch` ... `chown`, `sed -i`) need `mutating = true` (decision D2) |
 | `grep` `egrep` `fgrep` | `-EFGPiywxzsvcLloqbHhnTZUarR` `-e V` `-f V` `-m V` `-A V` `-B V` `-C V` `-d V` `-D V`, the GNU long names, `--color[=V]`; `-e`/`-f` are data here (a pattern) |
 | `echo` | `-n` `-e` `-E` |
 | `sed` | `-n` `-E` `-r` `-s` `-u` `-z` `-b` `-l V` `-i[SUFFIX]`; `--quiet` `--silent` `--debug` `--posix` `--regexp-extended` `--separate` `--sandbox` `--unbuffered` `--null-data` `--follow-symlinks` `--binary` `--line-length V` `--in-place[=SUFFIX]`; `-e`/`--expression` and `-f`/`--file` read code, so their value must be literal. The script (every `-e`, or the first operand when there is none) must be literal and must not run a command or touch a file: no `e`, `r`, `R`, `w`, `W`, `s///e`, `s///w` |
@@ -169,11 +170,50 @@ abbreviations). So a definition with a param, and without `allow_shell = true`, 
 | `docker` | argv[1] is one of `logs` `inspect` `ps` `stats` `top` `port` `diff` `history` `images` `restart` `start` `stop` `kill` `pause` `unpause` `wait`, written literally (no global option such as `-H`/`--context` before it); after it only that subcommand's options: `logs` `-f` `-t` `-n V` `--details` `--follow` `--timestamps` `--since V` `--tail V` `--until V`; `inspect` `-s` `-f V` `--size` `--format V` `--type V`; `ps` `-a` `-l` `-q` `-s` `-f V` `-n V` `--all` `--latest` `--no-trunc` `--quiet` `--size` `--filter V` `--format V` `--last V`; `stats` `-a` `--all` `--no-stream` `--no-trunc` `--format V`; `history` `-H` `-q` `--human` `--no-trunc` `--quiet` `--format V`; `images` `-a` `-q` `-f V` `--all` `--digests` `--no-trunc` `--quiet` `--filter V` `--format V`; `restart`/`stop` `-s V` `-t V` `--signal V` `--time V`; `start` `-a` `-i` `--attach` `--interactive` `--detach-keys V`; `kill` `-s V` `--signal V`; `top` `port` `diff` `pause` `unpause` `wait` none |
 | `systemctl` | argv[1] is one of `status` `show` `cat` `is-active` `is-enabled` `is-failed` `list-units` `list-timers` `start` `stop` `restart` `try-restart` `reload` `reload-or-restart`, written literally (so `--user` comes after the verb); then `-a` `-q` `-l` `-n V` `-o V` `-p V` `-t V` `-P V` `--all` `--quiet` `--full` `--no-pager` `--no-legend` `--plain` `--value` `--now` `--no-block` `--no-ask-password` `--system` `--user` `--failed` `--show-types` `--lines V` `--output V` `--property V` `--type V` `--state V` `--job-mode V`. `-H`/`--host` and `-M`/`--machine` are refused |
 
-`git` is not on the list: its aliases, `-c`, pager and textconv settings, and the repository's own
-config can each run a program, so a `git` definition with a param needs `allow_shell = true`.
+| `git` | only `-C <literal directory>` (repeatable) before the subcommand: no `-c`, `--git-dir`, `--work-tree`, `--exec-path`, `--config-env`, no param there. The subcommand is written literally and is one of `log` `show` `diff` `status` `rev-parse` `ls-files` `ls-tree` `cat-file` `blame` `branch` `tag` `describe` `shortlog`; after it only that subcommand's options by exact spelling (`GIT_SUBCOMMANDS` in `src/ops/exec.ts`, each read in its git 2.39 manual), e.g. `log`/`show` `-n V` `--max-count V` `--since V` `--author V` `--grep V` `--format V` `-p` `--stat[=V]` `--name-only` `--oneline`. Refused there: `--output`, `--ext-diff`, `--textconv`, `-O<file>`, `--show-signature`, `--no-index`, `cat-file --filters`/`--batch*`, `describe --dirty`/`--broken`, `--recurse-submodules`, and every `branch`/`tag` option that deletes, moves, copies, creates, signs or verifies; a `branch`/`tag` operand is accepted only with `-l`/`--list`, since otherwise it names one to create. A param is an operand (a ref, a `ref:path` object, a path) or the value of a data option. `["git", "{sub}"]` is refused |
+
 A command inside a container is declared with `container = "<name>"` and the program itself as
 `argv[0]`, never as `docker exec <c> ...`. A definition with no param is not affected by this
 rule: `["git", "log", "-n", "1"]` and `["nice", "-n", "10", "du", "-sh", "/srv"]` run.
+
+### git runs with its config's commands switched off
+
+Whenever a definition runs one of the read-only git subcommands above (with or without a param),
+sshepherd, never the definition, wraps it in one `sh -c` that sets `GIT_PAGER=cat`,
+`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_OPTIONAL_LOCKS=0` (so `git status` does
+not rewrite the index) and `GIT_TERMINAL_PROMPT=0`, unsets `GIT_EXTERNAL_DIFF`,
+`GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT`, and runs git with `--no-pager -c core.fsmonitor=false
+-c core.hooksPath=/dev/null -c core.pager=cat -c log.showSignature=false -c diff.external= -c
+credential.helper= -c core.askPass= -c core.sshCommand= -c core.alternateRefsCommand= -c
+protocol.allow=never -c gpg.program=false` (and the `gpg.openpgp`, `gpg.x509`, `gpg.ssh` programs),
+the same set the git ops use. A repository's `.git/config` can also name drivers of its own
+(`filter.<name>.clean|smudge|process`, run on worktree files by `status`, `diff` and `blame`;
+`diff.<name>.textconv|command`, run by `log -p`, `show` and `diff`), so the script lists
+`git config --list --name-only` first and empties each of those keys with one more `-c`, then adds
+`--no-ext-diff --no-textconv` after `log`, `show` and `diff`, `--no-textconv` after `blame`, and
+`--ignore-submodules=all` after `status` and `diff` (a submodule's config names drivers of its
+own). A config that cannot be listed, or a driver whose name holds `=` (a `-c` cannot name it), is
+refused (`VALIDATION_ERROR`, git does not run). A `git -C <dir>` path param is not useful on Linux:
+the path guard hands git `/proc/self/fd/<n>/<name>`, which is outside the repository; use an
+`enum` or `regex` param for a git path.
+
+### sudo (decision D1)
+
+A definition with a param may start with `sudo` in exactly one of two shapes, written literally:
+`["sudo", "<program>", ...]` or `["sudo", "-u", "<user>", "<program>", ...]`. No other sudo option
+(`-E`, `--preserve-env`, `-i`, `-s`, `-g`, `-C`, `-D`, `-R`, `-T`, `-h`, `-n`, `--`), no
+`NAME=value`, no param as the user, and no second wrapper (`sudo env ...`, `sudo timeout ...`,
+`sudo sudo ...`) after it. The program after it must itself be data-only, and every rule above
+applies to it. Every param of such a definition must be typed `path` (with its `under`), `int` or
+`enum`; a `regex` or `container` param is refused (`VALIDATION_ERROR` naming the allowed types).
+With a `path` param the guard runs inside sudo (`sudo [-u <user>] sh -c '<guard>; exec <program> ...'`):
+the path and its root are resolved by `realpath` as the user the program runs as, and the
+descriptor the program reads through is opened by that user, so a symbolic link under `under` that
+leads out of it is refused. (Running the guard as the login user and only the program under sudo
+would not work: sudo closes every descriptor above 2.) The host's sudoers must therefore allow
+`sh` for that user. Other wrappers, and every sudo shape other than these two, still need
+`allow_shell = true` with a param; a definition with no param keeps the wrapper walk of
+[Code runners](#code-runners-need-allow_shell).
 
 **Behaviour change (fix I).** Before rule A7 a param could follow a program the wrappers above
 started, and any option of a data-only program passed. Now a definition with a param behind
@@ -181,6 +221,13 @@ started, and any option of a data-only program passed. Now a definition with a p
 option before the script, with a docker global option, with `systemctl --user` before the verb, or
 with an abbreviated or unlisted option needs `allow_shell = true` (or the value written into the
 definition).
+
+**Behaviour change (fix K).** Decision D1: `git` and `sudo` take a param inside the rules above
+without `allow_shell` (`["git", "-C", "/opt/app", "log", "-n", "{n}", "{ref}"]`,
+`["sudo", "tail", "-n", "{n}", "{log}"]`); before, either needed `allow_shell = true`. Decision D2:
+a definition declared `mutating = false` whose argv writes is refused (below). A literal `sed`
+whose options are not spelled exactly (`--expr`, `--line`, `--li`) is now refused rather than
+read by a second, looser reader, and `ps` takes a param only as an option's value.
 
 **Behaviour change (fix J).** A definition with a param behind `env` now needs `allow_shell = true`,
 `NAME=value` items alone included (`["env", "LC_ALL=C", "cat", "{file}"]`). An option written after
@@ -190,6 +237,33 @@ operand each tries to set the clock or the host name: `["date", "{fmt}"]` and `[
 need `allow_shell = true`, while `["date", "+%F"]` and `["hostname"]` with no param still run. A
 literal `sed` script that runs a command when sed stops parsing options at the first operand is
 refused as well.
+
+## A read-only definition must not write (decision D2)
+
+A definition with `mutating = false` whose argv writes a file or changes the host is refused
+(`VALIDATION_ERROR`, no ssh call) with "mark it mutating (then it needs --yes and is audited)", with
+a param or without, `allow_shell` or not. The program checked is the one argv's wrappers start
+(`nice rm ...`, `sudo rm ...`); behind a program that is neither data-only nor one of those below
+(`ionice`, `flock`, a site's script), any item naming a writer program counts. Writers:
+
+- the programs `rm` `rmdir` `unlink` `mv` `cp` `ln` `link` `tee` `dd` `sponge` `truncate` `touch`
+  `mkdir` `mknod` `mkfifo` `chmod` `chown` `chgrp` `install` `shred` `split` `csplit` `patch` `wget`;
+- `sed -i`/`-iSUFFIX`/`--in-place[=SUFFIX]` (any abbreviation), or a script with `w`, `W` or
+  `s///w`; `sort -o`/`--output`; `find -delete`/`-fprint`/`-fprint0`/`-fprintf`/`-fls`; `tar` in
+  `x`/`c`/`r`/`u`/`A` mode or with `--delete`; `crontab` in any form but `crontab -l [-u <user>]`;
+- `journalctl --cursor-file`, `--vacuum-size`/`--vacuum-time`/`--vacuum-files`, `--rotate`,
+  `--flush`, `--sync`, `--relinquish-var`, `--smart-relinquish-var`, `--setup-keys`,
+  `--update-catalog` (getopt abbreviations included; `--cursor` itself reads);
+- `git` with a subcommand not in the read-only list above, a `branch`/`tag` that does more than
+  list, or `--output`;
+- `systemctl` with a verb other than `status` `show` `cat` `is-active` `is-enabled` `is-failed`
+  `is-system-running` `list-units` `list-unit-files` `list-timers` `list-sockets`
+  `list-dependencies` `list-jobs` (no verb lists units);
+- `docker` with a verb other than `logs` `inspect` `ps` `stats` `top` `port` `diff` `history`
+  `images` `version` `info`, or their `container`/`image`/`network`/`volume` and `compose` read
+  forms (`docker compose ps`, `docker container ls`); `docker exec` is a writer.
+
+The same definitions with `mutating = true` pass this check and run through `exec change --yes`.
 
 ## What every value passes first
 
@@ -235,7 +309,7 @@ is 120 s, or the definition's own `timeout`; `--timeout <sec>` overrides either 
 
 | Code | When |
 |---|---|
-| `VALIDATION_ERROR` | no file for the alias, a symlinked / foreign-owned / group- or other-readable file, an undeclared name (`did_you_mean`, `next: exec list`), a shell or other code runner without `allow_shell`, an undeclared `container`, a mutating definition through `exec run` (`next: exec change ... --yes`), a path outside `under` (locally or after `realpath`) or missing on the host |
+| `VALIDATION_ERROR` | no file for the alias, a symlinked / foreign-owned / group- or other-readable file, an undeclared name (`did_you_mean`, `next: exec list`), a shell or other code runner without `allow_shell`, an undeclared `container`, a mutating definition through `exec run` (`next: exec change ... --yes`), a `mutating = false` definition that writes, a sudo definition with a `regex` or `container` param, a path outside `under` (locally or after `realpath`) or missing on the host, a git config whose commands cannot be switched off |
 | `CONFIG_PARSE_ERROR` | the file is not valid TOML, or a definition is malformed (unknown field, wrong type, more than 16 params or 7 `path` params, a `timeout` outside 1-1800, a regex that does not compile on its own, a spliced or undeclared `{param}`, a refused default) |
 | `INVALID_ARGS` | a value failed a gate or its type, an unknown or repeated param, a missing required one, more than 16 `--param` |
 | `CONFIRMATION_REQUIRED` | `exec change` without `--yes` |

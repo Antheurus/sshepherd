@@ -154,10 +154,23 @@ function shortOptionIn(item: string, letters: string): boolean {
   return /^-[A-Za-z]/.test(item) && [...item.slice(1)].some((char) => letters.includes(char));
 }
 
-/** A GNU sed script runs a command when it holds the `e` command or an `s///e` flag; with
- *  `fileCommands` a script that reads or writes a file (`r` `R` `w` `W`, `s///w`) counts too. Read
- *  command by command so a `;` inside an `s` expression is not mistaken for a separator. */
-function sedScriptRunsCode(script: string, fileCommands = false): boolean {
+/** `--name[=v]` as GNU getopt_long reads it: `option` itself, or a prefix of it unless that prefix
+ *  is spelled exactly as another of the program's options (`exacts`), which getopt prefers. */
+function abbreviates(item: string, option: string, exacts: readonly string[] = []): boolean {
+  if (!item.startsWith('--') || item.length < 3) {
+    return false;
+  }
+  const name = item.slice(2).split('=')[0] ?? '';
+  return (
+    name.length > 0 && (name === option || (option.startsWith(name) && !exacts.includes(name)))
+  );
+}
+
+/** What a GNU sed script does beyond editing its input: `e` runs a command (the `e` command or an
+ *  `s///e` flag), `r` reads a file (`r` `R`), `w` writes one (`w` `W`, `s///w`). Read command by
+ *  command so a `;` inside an `s` expression is not mistaken for a separator. */
+function sedScriptCommands(script: string): Set<'e' | 'r' | 'w'> {
+  const found = new Set<'e' | 'r' | 'w'>();
   let at = 0;
   const skipDelimited = (delimiter: string): void => {
     while (at < script.length && script[at] !== delimiter) {
@@ -182,84 +195,71 @@ function sedScriptRunsCode(script: string, fileCommands = false): boolean {
       skipDelimited(char === '\\' ? (script[at - 1] ?? '') : '/');
       continue;
     }
-    if (char === 'e' || (fileCommands && 'rRwW'.includes(char))) {
-      return true;
-    }
     at += 1;
+    if (char === 'e') {
+      found.add('e');
+    } else if ('rR'.includes(char)) {
+      found.add('r');
+    } else if ('wW'.includes(char)) {
+      found.add('w');
+    }
     if (char === 's' || char === 'y') {
       const delimiter = script[at] ?? '';
       at += 1;
       skipDelimited(delimiter);
       skipDelimited(delimiter);
       const flags = /^[A-Za-z0-9]*/.exec(script.slice(at))?.[0] ?? '';
-      if (char === 's' && (flags.includes('e') || (fileCommands && flags.includes('w')))) {
-        return true;
-      }
       at += flags.length;
-    } else if ('aicbtT:rRwW'.includes(char)) {
+      if (char === 's' && flags.includes('e')) {
+        found.add('e');
+      }
+      if (char === 's' && flags.includes('w')) {
+        found.add('w');
+        while (at < script.length && script[at] !== '\n') {
+          at += 1;
+        }
+      }
+    } else if ('aicebtT:rRwW'.includes(char)) {
       while (
         at < script.length &&
         script[at] !== '\n' &&
-        !(char !== 'a' && char !== 'i' && char !== 'c' && script[at] === ';')
+        !(!'aice'.includes(char) && script[at] === ';')
       ) {
         at += 1;
       }
     }
   }
-  return false;
+  return found;
+}
+
+/** sed's scripts in `mode`, read by the same exact-spelling option reader rule A7 uses: every
+ *  `-e`/`--expression` value, or the first operand when there is none (a `-f` file counts as an
+ *  empty script, its content being out of reach). `problem` is set when the options cannot be read
+ *  exactly, so the scripts cannot be found. */
+function sedScripts(rest: readonly string[], mode: ParseMode): DataArgv {
+  const read = readOptions('sed', rest, SED_OPTIONS, mode);
+  return { ...read, code: read.code.length > 0 ? read.code : read.operands.slice(0, 1) };
 }
 
 /** Whether sed, followed by `rest`, runs code: a script that is a param (the caller would write
- *  the sed program), a literal one holding `e`, or a script file that is a param. The scripts are
- *  every `-e`/`--expression` argument, or the first operand when there is none, read both ways
- *  sed parses: GNU getopt moving options past operands, and option parsing stopping at the first
- *  operand (POSIXLY_CORRECT from an `env` prefix or the host's login environment, busybox, BSD). */
-function sedRunsCode(rest: readonly string[]): boolean {
-  return [false, true].some((stopAtOperand) => sedScriptsRunCode(rest, stopAtOperand));
-}
-
-function sedScriptsRunCode(rest: readonly string[], stopAtOperand: boolean): boolean {
-  const scripts: string[] = [];
-  const files: string[] = [];
-  const operands: string[] = [];
-  for (let index = 0; index < rest.length; index += 1) {
-    const item = rest[index] ?? '';
-    if (stopAtOperand && operands.length > 0) {
-      operands.push(item);
-      continue;
+ *  the sed program), a literal one holding `e`, a script or script file filled by a param, or
+ *  options sshepherd cannot read by exact spelling (it could then not say which item is the
+ *  script). Read both ways sed parses: GNU getopt moving options past operands, and option parsing
+ *  stopping at the first operand (POSIXLY_CORRECT from an `env` prefix or the host's login
+ *  environment, busybox, BSD). */
+function sedRunsCode(rest: readonly string[]): boolean | string {
+  for (const mode of ['permute', 'stop'] as const) {
+    const read = sedScripts(rest, mode);
+    if (read.problem !== null) {
+      return read.problem.includes('reads code')
+        ? true
+        : `runs sed with options sshepherd cannot read by exact spelling, so it cannot tell which item is the script (${read.problem})`;
     }
-    const short = /^-[A-Za-z]*?([ef])(.*)$/.exec(item);
-    const long = item.startsWith('--') ? (item.slice(2).split('=')[0] ?? '') : '';
-    const longInto =
-      long === ''
-        ? null
-        : 'expression'.startsWith(long)
-          ? scripts
-          : 'file'.startsWith(long)
-            ? files
-            : null;
-    if (longInto !== null) {
-      const eq = item.indexOf('=');
-      longInto.push(eq < 0 ? (rest[index + 1] ?? '') : item.slice(eq + 1));
-      index += eq < 0 ? 1 : 0;
-    } else if (short !== null && !item.startsWith('--')) {
-      const glued = short[2] ?? '';
-      const value = glued.length > 0 ? glued : (rest[index + 1] ?? '');
-      index += glued.length > 0 ? 0 : 1;
-      (short[1] === 'f' ? files : scripts).push(value);
-    } else if (item === '-l' || item === '--line-length') {
-      index += 1;
-    } else if (!item.startsWith('-')) {
-      operands.push(item);
+    if (read.code.some((script) => SLOT.test(script) || sedScriptCommands(script).has('e'))) {
+      return true;
     }
   }
-  if (scripts.length === 0 && files.length === 0 && operands[0] !== undefined) {
-    scripts.push(operands[0]);
-  }
-  return (
-    files.some((file) => SLOT.test(file)) ||
-    scripts.some((script) => SLOT.test(script) || sedScriptRunsCode(script))
-  );
+  return false;
 }
 
 /** The options before a program's first operand (its script, or a git subcommand), skipping the
@@ -285,7 +285,7 @@ function leadingOptions(rest: readonly string[], valueShort: string, stopShort =
 
 /** Programs that run code only through certain options: each names, for the items after it,
  *  whether they make it a code runner. */
-const RUNS_CODE_WITH: Record<string, (rest: readonly string[]) => boolean> = {
+const RUNS_CODE_WITH: Record<string, (rest: readonly string[]) => boolean | string> = {
   php: (rest) =>
     leadingOptions(rest, 'cdzfrBRFE', 'f').some(
       (item) =>
@@ -299,7 +299,10 @@ const RUNS_CODE_WITH: Record<string, (rest: readonly string[]) => boolean> = {
       (item) => item === '-c' || longOptionIn(item, ['exec-path', 'config-env']),
     ) ||
     rest.some(
-      (item) => item.startsWith('core.') || longOptionIn(item, ['upload-pack', 'receive-pack']),
+      (item) =>
+        item.startsWith('core.') ||
+        longOptionIn(item, ['upload-pack', 'receive-pack', 'exec', 'open-files-in-pager']) ||
+        (rest[gitSubcommandAt(rest)] === 'grep' && /^-O/.test(item)),
     ),
   tar: (rest) =>
     rest.some(
@@ -452,9 +455,12 @@ function wrappedProgram(argv: readonly string[]): { at: number; problem: string 
 }
 
 /** How a data-only program reads one of its options: `flag` takes no value, `value` takes the
- *  next item or a glued one, `optional` only a glued one (`sed -i.bak`, `tail --follow=name`), and
- *  `code` a value the program runs or reads as a script, which a param may never fill. */
-type OptionKind = 'flag' | 'value' | 'optional' | 'code';
+ *  next item or a glued one, `optional` only a glued one (`sed -i.bak`, `tail --follow=name`),
+ *  `code` a value the program runs or reads as a script, which a param may never fill, `write` a
+ *  value naming a file the program writes (a param may fill it; the def must then be mutating,
+ *  `writerProblem`), and `refused` an option the program's table names only to refuse it: it runs a
+ *  program or writes a file (`git log --output`, `git diff --ext-diff`). */
+type OptionKind = 'flag' | 'value' | 'optional' | 'code' | 'write' | 'refused';
 
 interface OptionTable {
   short: Record<string, OptionKind>;
@@ -468,10 +474,14 @@ function options(spec: {
   values?: string;
   optional?: string;
   code?: string;
+  write?: string;
+  refused?: string;
   long?: string;
   longValues?: string;
   longOptional?: string;
   longCode?: string;
+  longWrite?: string;
+  longRefused?: string;
 }): OptionTable {
   const short: Record<string, OptionKind> = {};
   const long: Record<string, OptionKind> = {};
@@ -480,6 +490,8 @@ function options(spec: {
     [spec.values, 'value'],
     [spec.optional, 'optional'],
     [spec.code, 'code'],
+    [spec.write, 'write'],
+    [spec.refused, 'refused'],
   ];
   for (const [letters, kind] of shortKinds) {
     for (const letter of letters ?? '') {
@@ -491,6 +503,8 @@ function options(spec: {
     [spec.longValues, 'value'],
     [spec.longOptional, 'optional'],
     [spec.longCode, 'code'],
+    [spec.longWrite, 'write'],
+    [spec.longRefused, 'refused'],
   ];
   for (const [names, kind] of longKinds) {
     for (const name of (names ?? '').split(' ').filter((word) => word.length > 0)) {
@@ -514,6 +528,16 @@ const SUM_OPTIONS = options({
 });
 const DOCKER_STOP_OPTIONS = options({ values: 'st', longValues: 'signal time' });
 const NO_OPTIONS = options({});
+const SED_OPTIONS = options({
+  flags: 'nErsuzb',
+  values: 'l',
+  optional: 'i',
+  code: 'ef',
+  long: 'quiet silent debug posix regexp-extended separate sandbox unbuffered null-data follow-symlinks binary',
+  longValues: 'line-length',
+  longOptional: 'in-place',
+  longCode: 'expression file',
+});
 const SYSTEMCTL_OPTIONS = options({
   flags: 'aql',
   values: 'noptP',
@@ -521,14 +545,238 @@ const SYSTEMCTL_OPTIONS = options({
   longValues: 'lines output property type state job-mode',
 });
 
+/** git's read-only subcommands and, per subcommand, its options by exact spelling (each one read
+ *  in that subcommand's manual for git 2.39). Left out on purpose, so refused: anything that runs a
+ *  program or writes (`--output`, `--ext-diff`, `--textconv`, `-O<orderfile>`, `--show-signature`,
+ *  `cat-file --filters`, `--no-index`), reads stdin (`cat-file --batch*`), enters submodules
+ *  (`--recurse-submodules`) or refreshes the index (`describe --dirty`/`--broken`, `ls-files -m`),
+ *  and every branch or tag option that creates, moves, copies, deletes, signs or verifies. */
+const GIT_LOG_OPTIONS = options({
+  long: 'all branches tags remotes reverse no-merges merges first-parent date-order topo-order author-date-order oneline graph no-decorate abbrev-commit no-abbrev-commit shortstat numstat name-only name-status summary raw patch no-patch full-diff follow no-renames full-history simplify-merges ancestry-path left-right cherry-pick cherry-mark boundary source use-mailmap no-color minimal patience histogram ignore-all-space ignore-space-change ignore-blank-lines function-context regexp-ignore-case extended-regexp fixed-strings perl-regexp basic-regexp all-match invert-grep relative-date parents children no-notes',
+  longValues:
+    'max-count skip since after until before author committer grep format date encoding diff-filter max-parents min-parents unified',
+  longOptional: 'abbrev decorate color pretty find-renames stat word-diff relative',
+  longRefused: 'output ext-diff textconv show-signature no-index',
+  flags: 'psuziEFPw',
+  values: 'nGS',
+  optional: 'UMC',
+  refused: 'O',
+});
+const GIT_SUBCOMMANDS: Record<string, OptionTable> = {
+  log: GIT_LOG_OPTIONS,
+  show: GIT_LOG_OPTIONS,
+  diff: options({
+    flags: 'psuzaRwbq',
+    optional: 'UMC',
+    refused: 'O',
+    long: 'cached staged numstat shortstat name-only name-status raw patch no-patch summary minimal patience histogram ignore-all-space ignore-space-change ignore-blank-lines function-context no-renames no-color exit-code quiet text',
+    longValues: 'diff-filter unified',
+    longOptional: 'stat find-renames word-diff relative abbrev color',
+    longRefused: 'output ext-diff textconv no-index',
+  }),
+  status: options({
+    flags: 'sbz',
+    optional: 'u',
+    long: 'short branch long null show-stash ahead-behind no-ahead-behind no-renames',
+    longOptional: 'porcelain untracked-files ignored',
+  }),
+  'rev-parse': options({
+    flags: 'q',
+    long: 'verify quiet symbolic symbolic-full-name show-toplevel show-prefix show-cdup git-dir absolute-git-dir git-common-dir is-inside-work-tree is-inside-git-dir is-bare-repository is-shallow-repository all',
+    longOptional: 'short abbrev-ref branches tags remotes',
+  }),
+  'ls-files': options({
+    flags: 'ztvcdoisu',
+    values: 'x',
+    long: 'cached deleted others ignored stage unmerged directory no-empty-directory exclude-standard full-name error-unmatch deduplicate',
+    longValues: 'exclude format',
+    longOptional: 'abbrev',
+  }),
+  'ls-tree': options({
+    flags: 'drtzl',
+    long: 'long name-only name-status object-only full-name full-tree',
+    longValues: 'format',
+    longOptional: 'abbrev',
+  }),
+  'cat-file': options({
+    flags: 'epts',
+    long: 'allow-unknown-type use-mailmap mailmap',
+    longRefused: 'textconv filters',
+  }),
+  blame: options({
+    flags: 'bfnpctlsew',
+    values: 'LS',
+    optional: 'CM',
+    long: 'incremental root show-stats show-name show-number porcelain line-porcelain show-email minimal',
+    longValues: 'ignore-rev ignore-revs-file contents',
+    longOptional: 'abbrev',
+    longRefused: 'textconv',
+  }),
+  branch: options({
+    flags: 'vqrali',
+    refused: 'dDmMcCfut',
+    long: 'verbose quiet remotes all list show-current ignore-case',
+    longValues: 'contains no-contains merged no-merged sort points-at format',
+    longOptional: 'abbrev color column',
+    longRefused:
+      'delete move copy force set-upstream-to unset-upstream edit-description track no-track create-reflog recurse-submodules',
+  }),
+  tag: options({
+    flags: 'li',
+    optional: 'n',
+    refused: 'dvamFesuf',
+    long: 'list ignore-case',
+    longValues: 'contains no-contains merged no-merged sort points-at format',
+    longOptional: 'column color',
+    longRefused:
+      'delete verify annotate message file edit sign local-user force create-reflog cleanup',
+  }),
+  describe: options({
+    long: 'all tags long first-parent exact-match always contains debug',
+    longValues: 'candidates match exclude',
+    longOptional: 'abbrev',
+    longRefused: 'dirty broken',
+  }),
+  shortlog: options({
+    flags: 'cnse',
+    optional: 'w',
+    long: 'committer numbered summary email all branches tags remotes no-merges merges first-parent',
+    longValues: 'group since after until before author committer grep max-count skip format',
+  }),
+};
+
+/** git's global options that take the next item as their value when not written `--name=value`. */
+const GIT_GLOBAL_VALUES = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--config-env',
+  '--list-cmds',
+]);
+
+/** The index in `rest` (git's items) of its subcommand, past its global options. */
+function gitSubcommandAt(rest: readonly string[]): number {
+  let at = 0;
+  while (at < rest.length) {
+    const item = rest[at] ?? '';
+    if (!item.startsWith('-')) {
+      break;
+    }
+    at += GIT_GLOBAL_VALUES.has(item) ? 2 : 1;
+  }
+  return at;
+}
+
+/** A `git branch`/`git tag` whose options name `-l`/`--list` (alone or in a short cluster): only
+ *  then are its operands patterns to list, not the name of one to create. */
+function gitListsOnly(items: readonly string[], table: OptionTable): boolean {
+  for (const item of items) {
+    if (item === '--' || !item.startsWith('-')) {
+      return false;
+    }
+    if (item === '--list') {
+      return true;
+    }
+    if (item.startsWith('--')) {
+      continue;
+    }
+    for (const letter of item.slice(1)) {
+      if (letter === 'l') {
+        return true;
+      }
+      if (table.short[letter] !== 'flag') {
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+/** git as a data-only program (decision D1): only `-C <literal directory>` before the subcommand,
+ *  which is one of GIT_SUBCOMMANDS written literally, then that subcommand's options by exact
+ *  spelling; a branch or tag only lists. The run itself switches off every command git's config
+ *  can name (`gitPrelude`). */
+function readGitArgv(rest: readonly string[], mode: ParseMode): DataArgv {
+  const refuse = (problem: string): DataArgv => ({ problem, operands: [], code: [] });
+  let at = 0;
+  while (rest[at] === '-C') {
+    const dir = rest[at + 1] ?? '';
+    if (dir === '' || SLOT.test(dir) || dir.startsWith('-')) {
+      return refuse(
+        'hands git -C a param or no directory; with a param, git -C takes only a literal directory',
+      );
+    }
+    at += 2;
+  }
+  const sub = rest[at] ?? '';
+  if (sub.startsWith('-')) {
+    return refuse(
+      `puts git ${sub} before the subcommand; with a param only -C <literal directory> may come before it (no -c, --git-dir, --work-tree, --exec-path or --config-env)`,
+    );
+  }
+  const table = Object.hasOwn(GIT_SUBCOMMANDS, sub) ? GIT_SUBCOMMANDS[sub] : undefined;
+  if (table === undefined || SLOT.test(sub)) {
+    return refuse(
+      `hands a param to git ${sub}, which is not one of git's read-only subcommands (${Object.keys(GIT_SUBCOMMANDS).join(' ')}), written literally`,
+    );
+  }
+  const items = rest.slice(at + 1);
+  const read = readOptions(`git ${sub}`, items, table, mode);
+  if (
+    read.problem === null &&
+    (sub === 'branch' || sub === 'tag') &&
+    read.operands.length > 0 &&
+    !gitListsOnly(items, table)
+  ) {
+    return refuse(
+      `runs git ${sub} with an operand and no -l/--list, which creates a ${sub}; write --list before the pattern`,
+    );
+  }
+  return read;
+}
+
+/** sudo as a param def may start it (decision D1): `sudo <program> ...` or `sudo -u <user>
+ *  <program> ...`, the user literal, no other sudo option, no `NAME=value`, no second sudo. `lead`
+ *  is how many items the prefix takes; argv that is not sudo has lead 0. */
+const SUDO_USER = /^[A-Za-z_][A-Za-z0-9_.-]{0,31}$/;
+const SUDO_PARAM_TYPES: readonly ParamType['type'][] = ['path', 'int', 'enum'];
+function sudoLead(argv: readonly string[]): { lead: number; problem: string | null } {
+  if (programName(argv[0] ?? '') !== 'sudo') {
+    return { lead: 0, problem: null };
+  }
+  const shapes =
+    'with a param, sudo is allowed only as `sudo <program> ...` or `sudo -u <literal user> <program> ...`';
+  let lead = 1;
+  if (argv[1] === '-u') {
+    if (!SUDO_USER.test(argv[2] ?? '')) {
+      return { lead, problem: `runs sudo -u ${argv[2] ?? ''}: ${shapes}` };
+    }
+    lead = 3;
+  }
+  const next = argv[lead] ?? '';
+  if (next === '' || next.startsWith('-')) {
+    return { lead, problem: `runs sudo ${next || 'with no program'}: ${shapes}` };
+  }
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(next)) {
+    return { lead, problem: `sets ${next.split('=')[0]} through sudo: ${shapes}` };
+  }
+  if (programName(next) === 'sudo') {
+    return { lead, problem: `runs sudo behind sudo: ${shapes}` };
+  }
+  return { lead, problem: null };
+}
+
 /** The data-only programs (rule A7): a param may appear in argv only when argv[0] is one of these,
  *  each a program that reads its arguments as data and never starts a program one of them names.
  *  `date` and `hostname` are not here: given one operand, each tries to set the clock or the host
  *  name. Every literal option is checked against the program's table by exact spelling. No option
  *  may follow the first operand (`paramProblem`). `subcommands`: the first item after the
  *  program is one of these, written literally, and the options after it are that subcommand's.
- *  `find`, `sed` and `php` are read by their own rules in `paramProblem`. `git` is not here: its
- *  aliases, `-c`, pager and textconv settings, and a repository's own config can run a program. */
+ *  `find`, `sed` and `php` are read by their own rules in `paramProblem`, and `git` by its own
+ *  grammar (`readGitArgv`). */
 const DATA_PROGRAMS: Record<
   string,
   { options: OptionTable; subcommands?: Record<string, OptionTable> }
@@ -721,24 +969,15 @@ const DATA_PROGRAMS: Record<
       optional: 'b',
       long: 'all pager-end follow dmesg full merge no-full no-pager no-tail quiet reverse catalog utc system user list-boots show-cursor no-hostname header disk-usage',
       longValues:
-        'cursor after-cursor cursor-file directory field file grep output output-fields priority since until identifier exclude-identifier unit user-unit facility root namespace',
+        'cursor after-cursor directory field file grep output output-fields priority since until identifier exclude-identifier unit user-unit facility root namespace',
       longOptional: 'boot lines case-sensitive',
+      longWrite: 'cursor-file',
     }),
   },
-  sed: {
-    options: options({
-      flags: 'nErsuzb',
-      values: 'l',
-      optional: 'i',
-      code: 'ef',
-      long: 'quiet silent debug posix regexp-extended separate sandbox unbuffered null-data follow-symlinks binary',
-      longValues: 'line-length',
-      longOptional: 'in-place',
-      longCode: 'expression file',
-    }),
-  },
+  sed: { options: SED_OPTIONS },
   find: { options: NO_OPTIONS },
   php: { options: NO_OPTIONS },
+  git: { options: NO_OPTIONS },
   docker: {
     options: NO_OPTIONS,
     subcommands: {
@@ -927,12 +1166,15 @@ function readOptions(
           `${program} ${spelled} is not an option sshepherd knows by that exact spelling`,
         );
       }
+      if (kind === 'refused') {
+        return refuse(`${program} ${spelled} runs a program or writes a file`);
+      }
       if (eq >= 0) {
         if (kind === 'flag') {
           return refuse(`${program} ${spelled} takes no value`);
         }
         value = item.slice(eq + 1);
-      } else if (kind === 'value' || kind === 'code') {
+      } else if (kind === 'value' || kind === 'code' || kind === 'write') {
         value = items[index + 1];
         index += 1;
       }
@@ -943,6 +1185,9 @@ function readOptions(
         kind = Object.hasOwn(table.short, letter) ? table.short[letter] : undefined;
         if (kind === undefined) {
           return refuse(`${program} ${spelled} is not an option sshepherd knows for ${program}`);
+        }
+        if (kind === 'refused') {
+          return refuse(`${program} ${spelled} runs a program or writes a file`);
         }
         if (kind === 'flag') {
           continue;
@@ -1007,6 +1252,9 @@ export function readDataArgv(argv: readonly string[], mode: ParseMode): DataArgv
     };
   }
   const rest = argv.slice(1);
+  if (program === 'git') {
+    return readGitArgv(rest, mode);
+  }
   if (known.subcommands === undefined) {
     return readOptions(program, rest, known.options, mode);
   }
@@ -1031,6 +1279,10 @@ export function readDataArgv(argv: readonly string[], mode: ParseMode): DataArgv
 function paramProblem(argv: readonly string[]): string | null {
   const program = programName(argv[0] ?? '');
   const rest = argv.slice(1);
+  if (program === 'sudo') {
+    const sudo = sudoLead(argv);
+    return sudo.problem ?? paramProblem(argv.slice(sudo.lead));
+  }
   if (program === 'find') {
     return findProblem(rest);
   }
@@ -1054,9 +1306,13 @@ function paramProblem(argv: readonly string[]): string | null {
     if (read.code.length === 0 && SLOT.test(scripts[0] ?? '')) {
       return 'hands sed a param as its script (the first operand, with no -e or -f)';
     }
-    if (scripts.some((script) => sedScriptRunsCode(script, true))) {
+    if (scripts.some((script) => sedScriptCommands(script).size > 0)) {
       return 'runs a sed script that executes a command or reads or writes a file (e, r, R, w, W, s///e, s///w)';
     }
+  }
+  const bare = program === 'ps' ? read.operands.find((item) => SLOT.test(item)) : undefined;
+  if (bare !== undefined) {
+    return `hands ${bare} to ps as an operand, which procps reads as BSD options (\`e\` prints every process's environment); a ps param may only be the value of a data option (-p, -o, -u, -C, --pid, ...)`;
   }
   return null;
 }
@@ -1076,14 +1332,267 @@ function codeRunner(argv: readonly string[]): string | null {
     }
     const program = programName(item);
     const check = Object.hasOwn(RUNS_CODE_WITH, program) ? RUNS_CODE_WITH[program] : undefined;
-    if (check?.(argv.slice(index + 1)) === true) {
+    const verdict = check?.(argv.slice(index + 1));
+    if (verdict === true) {
       return `runs ${programName(item)} with an option that executes code`;
+    }
+    if (typeof verdict === 'string') {
+      return verdict;
     }
   }
   if (argv.some((item) => SLOT.test(item))) {
     return paramProblem(argv);
   }
   return wrappedProgram(argv).problem;
+}
+
+/** Programs whose every run writes a file or changes one's metadata (decision D2), the
+ *  redirection-like `tee`, `dd` and `sponge` among them. */
+const WRITER_PROGRAMS = new Set([
+  'rm',
+  'rmdir',
+  'unlink',
+  'mv',
+  'cp',
+  'ln',
+  'link',
+  'tee',
+  'dd',
+  'sponge',
+  'truncate',
+  'touch',
+  'mkdir',
+  'mknod',
+  'mkfifo',
+  'chmod',
+  'chown',
+  'chgrp',
+  'install',
+  'shred',
+  'split',
+  'csplit',
+  'patch',
+  'wget',
+]);
+
+/** The value letters of a short-option cluster end it: a letter after one is part of the value. */
+function clusterHas(item: string, letter: string, valueLetters: string): boolean {
+  if (!/^-[A-Za-z]/.test(item) || item.startsWith('--')) {
+    return false;
+  }
+  for (const char of item.slice(1)) {
+    if (char === letter) {
+      return true;
+    }
+    if (valueLetters.includes(char)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** The first item of `rest` that is not an option or an option's value: a subcommand or verb. */
+function firstWord(
+  rest: readonly string[],
+  valueShort: string,
+  valueLong: readonly string[],
+): number {
+  let at = 0;
+  while (at < rest.length) {
+    const item = rest[at] ?? '';
+    if (!item.startsWith('-') || item === '-') {
+      break;
+    }
+    const takesNext = item.startsWith('--')
+      ? !item.includes('=') && valueLong.includes(item.slice(2))
+      : item.length === 2 && valueShort.includes(item[1] ?? '');
+    at += takesNext ? 2 : 1;
+  }
+  return at;
+}
+
+const SYSTEMCTL_READ_VERBS = new Set([
+  'status',
+  'show',
+  'cat',
+  'is-active',
+  'is-enabled',
+  'is-failed',
+  'is-system-running',
+  'list-units',
+  'list-unit-files',
+  'list-timers',
+  'list-sockets',
+  'list-dependencies',
+  'list-jobs',
+]);
+const DOCKER_READ_VERBS = new Set([
+  'logs',
+  'inspect',
+  'ps',
+  'stats',
+  'top',
+  'port',
+  'diff',
+  'history',
+  'images',
+  'version',
+  'info',
+]);
+/** `docker <object> <verb>` and `docker compose <verb>` forms that only read. */
+const DOCKER_READ_OBJECT_VERBS: Record<string, Set<string>> = {
+  container: new Set(['ls', 'list', 'inspect', 'logs', 'top', 'port', 'diff', 'stats']),
+  image: new Set(['ls', 'list', 'inspect', 'history']),
+  network: new Set(['ls', 'list', 'inspect']),
+  volume: new Set(['ls', 'list', 'inspect']),
+  compose: new Set(['ps', 'logs', 'config', 'images', 'top', 'ls', 'version']),
+};
+const JOURNALCTL_WRITES = [
+  'cursor-file',
+  'vacuum-size',
+  'vacuum-time',
+  'vacuum-files',
+  'rotate',
+  'flush',
+  'sync',
+  'relinquish-var',
+  'smart-relinquish-var',
+  'setup-keys',
+  'update-catalog',
+];
+
+/** Per program, why the items after it write (decision D2), or `null`. Long options are matched
+ *  as getopt_long reads them, abbreviations included, an exact spelling of another option first. */
+const WRITES_WITH: Record<string, (rest: readonly string[]) => string | null> = {
+  sed: (rest) => {
+    if (rest.some((item) => clusterHas(item, 'i', 'lef') || abbreviates(item, 'in-place'))) {
+      return 'edits a file in place (sed -i / --in-place)';
+    }
+    const writes = (['permute', 'stop'] as const).some((mode) =>
+      sedScripts(rest, mode).code.some((script) => sedScriptCommands(script).has('w')),
+    );
+    return writes ? 'runs a sed script that writes a file (w, W, s///w)' : null;
+  },
+  sort: (rest) =>
+    rest.some((item) => clusterHas(item, 'o', 'ktST') || abbreviates(item, 'output'))
+      ? 'writes its output to a file (sort -o / --output)'
+      : null,
+  journalctl: (rest) => {
+    const exacts = Object.keys(DATA_PROGRAMS.journalctl?.options.long ?? {}).filter(
+      (name) => !JOURNALCTL_WRITES.includes(name),
+    );
+    const item = rest.find((entry) =>
+      JOURNALCTL_WRITES.some((option) => abbreviates(entry, option, exacts)),
+    );
+    return item === undefined ? null : `writes journal state or a file (journalctl ${item})`;
+  },
+  find: (rest) => {
+    const item = rest.find((entry) =>
+      ['-delete', '-fprint', '-fprint0', '-fprintf', '-fls'].includes(entry),
+    );
+    return item === undefined ? null : `writes or deletes files (find ${item})`;
+  },
+  tar: (rest) =>
+    rest.some(
+      (item, index) =>
+        (index === 0 && /^[A-Za-z]+$/.test(item) && /[xcruA]/.test(item)) ||
+        [...'xcruA'].some((letter) => clusterHas(item, letter, 'fbCgHKLNTVX')) ||
+        ['extract', 'get', 'create', 'append', 'update', 'delete', 'catenate', 'concatenate'].some(
+          (option) => abbreviates(item, option),
+        ),
+    )
+      ? 'creates, extracts or changes an archive (tar x/c/r/u/A or --delete)'
+      : null,
+  crontab: (rest) =>
+    rest.includes('-l') &&
+    rest.every((item, index) => item === '-l' || item === '-u' || rest[index - 1] === '-u')
+      ? null
+      : 'installs, edits or removes a crontab (only crontab -l [-u <user>] reads)',
+  git: (rest) => {
+    const at = gitSubcommandAt(rest);
+    const sub = rest[at];
+    if (sub === undefined) {
+      return null;
+    }
+    if (!Object.hasOwn(GIT_SUBCOMMANDS, sub)) {
+      return `runs git ${sub}, which is not one of git's read-only subcommands (${Object.keys(GIT_SUBCOMMANDS).join(' ')})`;
+    }
+    const items = rest.slice(at + 1);
+    if (sub === 'branch' || sub === 'tag') {
+      const read = readGitArgv(rest, 'permute');
+      if (read.problem !== null) {
+        return `runs git ${sub} in a form sshepherd cannot confirm only lists (${read.problem})`;
+      }
+    }
+    const output = items.find((item) => abbreviates(item, 'output'));
+    return output === undefined ? null : `writes a file (git ${sub} ${output})`;
+  },
+  systemctl: (rest) => {
+    const at = firstWord(rest, 'noptPHM', [
+      'lines',
+      'output',
+      'property',
+      'type',
+      'state',
+      'job-mode',
+      'host',
+      'machine',
+      'root',
+      'signal',
+      'kill-whom',
+    ]);
+    const verb = rest[at];
+    return verb === undefined || SYSTEMCTL_READ_VERBS.has(verb)
+      ? null
+      : `runs systemctl ${verb}, which changes the system (read verbs: ${[...SYSTEMCTL_READ_VERBS].join(' ')})`;
+  },
+  docker: (rest) => {
+    const at = firstWord(rest, 'Hcl', [
+      'host',
+      'context',
+      'config',
+      'log-level',
+      'tlscacert',
+      'tlscert',
+      'tlskey',
+    ]);
+    const verb = rest[at];
+    if (verb === undefined || DOCKER_READ_VERBS.has(verb)) {
+      return null;
+    }
+    const objectVerbs = Object.hasOwn(DOCKER_READ_OBJECT_VERBS, verb)
+      ? DOCKER_READ_OBJECT_VERBS[verb]
+      : undefined;
+    const next = rest.slice(at + 1).find((item) => !item.startsWith('-'));
+    if (objectVerbs !== undefined && next !== undefined && objectVerbs.has(next)) {
+      return null;
+    }
+    return `runs docker ${verb}${objectVerbs === undefined ? '' : ` ${next ?? ''}`}, which changes a container, an image or the daemon (read verbs: ${[...DOCKER_READ_VERBS].join(' ')})`;
+  },
+};
+
+/** Why `argv` writes a file or changes the host (decision D2), or `null`: the program its
+ *  wrappers start is a known writer, or one with a writing option, verb or subcommand. When that
+ *  program is neither data-only nor one WRITES_WITH reads, any of its items naming a writer counts,
+ *  since it may start the program it is handed (`ionice -c3 rm ...`, `flock /tmp/l rm ...`). */
+function writerProblem(argv: readonly string[]): string | null {
+  const at = Math.min(wrappedProgram(argv).at, argv.length - 1);
+  const program = programName(argv[at] ?? '');
+  const rest = argv.slice(at + 1);
+  if (WRITER_PROGRAMS.has(program)) {
+    return `runs ${program}, which writes files`;
+  }
+  const check = Object.hasOwn(WRITES_WITH, program) ? WRITES_WITH[program] : undefined;
+  if (check !== undefined) {
+    return check(rest);
+  }
+  if (Object.hasOwn(DATA_PROGRAMS, program)) {
+    return null;
+  }
+  const writer = rest.find((item) => !SLOT.test(item) && WRITER_PROGRAMS.has(programName(item)));
+  return writer === undefined
+    ? null
+    : `runs ${program}, which may start the ${programName(writer)} it is handed, and ${programName(writer)} writes files`;
 }
 
 /** Characters a remote shell (or a shell the command itself starts) gives meaning to. Quoting makes
@@ -1103,6 +1612,7 @@ function hasControlChar(value: string): boolean {
 const GUARD_EXIT = 97;
 const PATH_MISSING = '__SSHEPHERD_EXEC_PATH_MISSING__';
 const PATH_ESCAPE = '__SSHEPHERD_EXEC_PATH_ESCAPE__';
+const GIT_CONFIG_MARK = '__SSHEPHERD_EXEC_GIT_CONFIG__';
 
 /** Overridable via `SSHEPHERD_EXEC_DIR` for tests — mirrors targets.ts's SSHEPHERD_TARGETS_PATH. */
 export function defaultExecDir(): string {
@@ -1622,6 +2132,31 @@ function checkPolicy(def: ExecDef, alias: string): void {
         },
       );
     }
+    const untyped =
+      sudoLead(def.argv).lead > 0
+        ? def.params.filter((param) => !SUDO_PARAM_TYPES.includes(param.spec.type))
+        : [];
+    if (untyped.length > 0) {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `'${def.name}' runs sudo with param(s) ${untyped.map((param) => `${param.name} (${param.spec.type})`).join(', ')}; under sudo every param must be typed ${SUDO_PARAM_TYPES.join(', ')} (a path with its under)`,
+        {
+          hint: `A human retypes each param in [${def.name}.params] in ${fileLabel(alias)} as path (with under), int or enum, or sets allow_shell = true after reading what it runs as root.`,
+        },
+      );
+    }
+  }
+  if (!def.mutating) {
+    const writes = writerProblem(def.argv);
+    if (writes !== null) {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `'${def.name}' ${writes}, but it is declared mutating = false; mark it mutating (then it needs --yes and is audited)`,
+        {
+          hint: `A human sets mutating = true on [${def.name}] in ${fileLabel(alias)}; it then runs through sshepherd exec change ${alias} ${def.name} --yes (profile deploy).`,
+        },
+      );
+    }
   }
   if (def.container !== null && !declaredContainers(alias).includes(def.container)) {
     throw new OpError(
@@ -1632,6 +2167,73 @@ function checkPolicy(def: ExecDef, alias: string): void {
       },
     );
   }
+}
+
+/** Command-valued git config keys with a fixed name, each switched off on every read-only git
+ *  subcommand a def runs: the same set the git ops use (`FIXED_OVERRIDES` in git.ts), plus every
+ *  signature verifier's program, which `--format=%G?` would start. */
+const GIT_FIXED = [
+  '--no-pager',
+  ...[
+    'core.fsmonitor=false',
+    'core.hooksPath=/dev/null',
+    'core.pager=cat',
+    'log.showSignature=false',
+    'diff.external=',
+    'credential.helper=',
+    'core.askPass=',
+    'core.sshCommand=',
+    'core.alternateRefsCommand=',
+    'protocol.allow=never',
+    'gpg.program=false',
+    'gpg.openpgp.program=false',
+    'gpg.x509.program=false',
+    'gpg.ssh.program=false',
+  ].flatMap((entry) => ['-c', shq(entry)]),
+];
+
+/** Options sshepherd adds right after a git subcommand that diffs or reads the worktree: no
+ *  external diff or textconv driver, and no submodule, whose own config names drivers of its own. */
+const GIT_INJECTED: Record<string, string[]> = {
+  log: ['--no-ext-diff', '--no-textconv'],
+  show: ['--no-ext-diff', '--no-textconv'],
+  diff: ['--no-ext-diff', '--no-textconv', '--ignore-submodules=all'],
+  status: ['--ignore-submodules=all'],
+  blame: ['--no-textconv'],
+};
+
+/** The command-valued keys whose name a repository chooses (`filter.<driver>.clean|smudge|process`,
+ *  `diff.<driver>.textconv|command`), listed from `git config --list --name-only` (every scope git
+ *  reads, includes followed) and each emptied, `filter.<driver>.required=false` beside them: the
+ *  awk program of the git ops (`DRIVER_OVERRIDES_AWK` in git.ts). A `-c` splits at the first `=`,
+ *  so a driver whose name holds one cannot be switched off and the run is refused. */
+const GIT_DRIVER_AWK = String.raw`
+/^filter\..+\.(clean|smudge|process)$/ || /^diff\..+\.(textconv|command)$/ { k = $0 "=" }
+/^filter\..+\.required$/ { k = $0 "=false" }
+k != "" { if (index($0, "=") > 0) bad = 1; else print k; k = "" }
+END { if (bad) print "${GIT_CONFIG_MARK}" }
+`;
+
+/** The lines before a read-only git subcommand runs: no optional index lock (`git status` would
+ *  rewrite the index), no pager, no system or global config, no external diff from the
+ *  environment, and the repository's own drivers emptied into the positional parameters, which
+ *  the `exec` line hands git as `-c` pairs. `program` and `globals` are the def's own words before
+ *  the subcommand (`-C <dir>`), so the config listed is the repository's that git then reads. */
+function gitPrelude(program: string, globals: readonly string[]): string[] {
+  const fail = `{ echo ${GIT_CONFIG_MARK} >&2; exit ${GUARD_EXIT}; }`;
+  return [
+    'set -f',
+    'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null',
+    'unset GIT_EXTERNAL_DIFF GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT',
+    `names=$(${[program, ...GIT_FIXED, ...globals].join(' ')} config --list --name-only 2>/dev/null) || ${fail}`,
+    `ov=$(printf '%s\n' "$names" | awk ${shq(GIT_DRIVER_AWK)})`,
+    `case "$ov" in *${GIT_CONFIG_MARK}*) ${fail} ;; esac`,
+    "nl='\n'",
+    'set --',
+    'oifs=$IFS; IFS=$nl',
+    'for o in $ov; do set -- "$@" -c "$o"; done',
+    'IFS=$oifs',
+  ];
 }
 
 /** The remote command: the declared argv (inside `docker exec <container>` when the def names one),
@@ -1646,7 +2248,14 @@ function checkPolicy(def: ExecDef, alias: string): void {
 function execRemote(def: ExecDef, values: Map<string, string>): string {
   const prefix = def.container === null ? [] : ['docker', 'exec', def.container];
   const pathParams = def.params.filter((param) => param.spec.type === 'path');
-  if (pathParams.length === 0) {
+  const sudo = sudoLead(def.argv);
+  const lead = sudo.problem === null ? sudo.lead : 0;
+  const command = def.argv.slice(lead);
+  const gitAt =
+    programName(command[0] ?? '') === 'git' ? gitSubcommandAt(command.slice(1)) + 1 : -1;
+  const gitSub = gitAt > 0 ? (command[gitAt] ?? '') : '';
+  const git = Object.hasOwn(GIT_SUBCOMMANDS, gitSub);
+  if (pathParams.length === 0 && !git) {
     return shellJoinExact([
       ...prefix,
       ...def.argv.map((item) => {
@@ -1677,7 +2286,7 @@ function execRemote(def: ExecDef, values: Map<string, string>): string {
       'fi',
     );
   });
-  const words = def.argv.map((item) => {
+  const words = command.map((item) => {
     const slot = SLOT.exec(item)?.[1];
     if (slot === undefined) {
       return shq(item);
@@ -1685,8 +2294,22 @@ function execRemote(def: ExecDef, values: Map<string, string>): string {
     const index = pathParams.findIndex((param) => param.name === slot);
     return index < 0 ? shq(values.get(slot) ?? '') : `"$a${index}"`;
   });
+  if (git) {
+    const [program = 'git', ...globals] = words.slice(0, gitAt);
+    lines.push(...gitPrelude(program, globals));
+    words.splice(
+      0,
+      gitAt + 1,
+      program,
+      ...GIT_FIXED,
+      '"$@"',
+      ...globals,
+      shq(gitSub),
+      ...(GIT_INJECTED[gitSub] ?? []),
+    );
+  }
   lines.push(`exec ${words.join(' ')}`);
-  return shellJoinExact([...prefix, 'sh', '-c', lines.join('\n')]);
+  return shellJoinExact([...prefix, ...def.argv.slice(0, lead), 'sh', '-c', lines.join('\n')]);
 }
 
 /** The call's default budget: the definition's own `timeout`, else the op's. A def that cannot be
@@ -1720,6 +2343,15 @@ function buildExec(ctx: OpContext, command: 'run' | 'change'): string {
 function refineGuardError(commandStderr: string, error: ErrorInfo): ErrorInfo | undefined {
   if (error.remote_exit !== GUARD_EXIT) {
     return undefined;
+  }
+  if (commandStderr.includes(GIT_CONFIG_MARK)) {
+    return describeError(
+      'VALIDATION_ERROR',
+      "the repository's git config could not be listed, or names a filter or diff driver with '=' in its name, so sshepherd cannot switch the commands it names off; git did not run",
+      {
+        hint: 'git config --list --name-only needs git 2.6 or newer on the host; a human renames a driver whose name holds = (filter.<name>.* / diff.<name>.*) in the repository config and its attributes.',
+      },
+    );
   }
   const missing = new RegExp(`${PATH_MISSING} (\\S+)`).exec(commandStderr)?.[1];
   const escaped = new RegExp(`${PATH_ESCAPE} (\\S+)`).exec(commandStderr)?.[1];

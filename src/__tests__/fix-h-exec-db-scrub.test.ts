@@ -161,7 +161,7 @@ describe('fix H', () => {
       ['["cat", "{p}"]', fileParam, '/etc/hostname'],
       ['["du", "-sh", "{p}"]', pathParam, '/srv/app'],
       ['["sed", "-n", "1,5p", "{p}"]', fileParam, '/etc/hostname'],
-      ['["docker", "restart", "{p}"]', cParam, 'app'],
+      ['["docker", "logs", "{p}"]', cParam, 'app'],
       ['["systemctl", "status", "{p}"]', unitParam, 'nginx'],
       ['["git", "log", "-n", "1"]', '', ''],
     ] as const) {
@@ -179,7 +179,6 @@ describe('fix H', () => {
     const v = '[run-it.params.v]\ntype = "regex"\npattern = \'[a-z0-9:]+\'\n';
     for (const argv of [
       '["/opt/app/bin/report", "{v}"]',
-      '["git", "log", "{v}"]',
       '["docker", "exec", "app", "cat", "{v}"]',
       '["docker", "{v}", "app"]',
       '["systemctl", "link", "{v}"]',
