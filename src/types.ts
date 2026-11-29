@@ -113,6 +113,8 @@ export interface ErrorExtras {
   stderr_tail?: string;
   /** Structured detail for `ErrorInfo.data` (`LOCK_HELD`: the holder's run_id). */
   data?: Record<string, unknown>;
+  /** Overrides the per-code `retryable` default (an error that needs an operator fix first sets false). */
+  retryable?: boolean;
 }
 
 /**

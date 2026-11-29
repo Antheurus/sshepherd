@@ -192,6 +192,9 @@ export function describeError(
   if (extras.data !== undefined) {
     info.data = extras.data;
   }
+  if (extras.retryable !== undefined) {
+    info.retryable = extras.retryable;
+  }
   return info;
 }
 

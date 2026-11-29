@@ -220,6 +220,32 @@ function localHost(env: Record<string, string>): SshRunner {
   };
 }
 
+describe('fix 14c N4 — a failed files sync step carries remote_exit and stderr_tail at the top of error', () => {
+  test('the apply step exits 2 with stderr: error.remote_exit is a number, error.stderr_tail a string, error.data has neither', async () => {
+    const host = syncHost({ code: 2, stdout: '', stderr: 'cp: write error', timedOut: false });
+    const envelope = await drive(
+      'files',
+      'sync',
+      { local_path: source('n4', 2), remote_path: '/srv/site/n4' },
+      host.runner,
+    );
+    const data = envelope.error?.data as Record<string, unknown> | undefined;
+    expect({
+      ok: envelope.ok,
+      remoteExit: typeof envelope.error?.remote_exit,
+      stderrTail: typeof envelope.error?.stderr_tail,
+      dataRemoteExit: data?.remote_exit,
+      dataStderrTail: data?.stderr_tail,
+    }).toEqual({
+      ok: false,
+      remoteExit: 'number',
+      stderrTail: 'string',
+      dataRemoteExit: undefined,
+      dataStderrTail: undefined,
+    });
+  });
+});
+
 describe('fix 14c N2/N3 — git pull refuses repo config that runs a helper or weakens TLS', () => {
   let server: ReturnType<typeof Bun.serve> | undefined;
   let env: Record<string, string> = {};

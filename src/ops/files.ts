@@ -1713,6 +1713,7 @@ async function runFilesSync(
     if (settled.held !== null) {
       throw new OpError('LOCK_HELD', settled.held.message, {
         hint: settled.held.hint,
+        retryable: settled.held.retryable,
         ...(settled.held.data === undefined ? {} : { data: settled.held.data }),
       });
     }

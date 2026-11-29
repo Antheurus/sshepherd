@@ -132,6 +132,7 @@ function lockUnwritableError(alias: string): ErrorInfo {
     {
       hint: `Nothing ran. Free space in ${LOCK_PARENT_DIR} on the host, or make it writable (and not read-only) for this ssh user, then run this again.`,
       data: { holder_run_id: null, held_sec: null, holder_timeout_sec: null },
+      retryable: false,
     },
   );
 }
