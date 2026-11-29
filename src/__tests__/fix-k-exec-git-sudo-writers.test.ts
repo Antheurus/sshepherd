@@ -479,6 +479,12 @@ describe('fix K: git and sudo inside guardrails, mutating = false never writes',
         '#!/bin/sh\n[ "$1" = -e ] && [ "$2" = -- ] && shift 2 && [ -e "$1" ] || exit 1\nfor r in /usr/bin/realpath /bin/realpath; do [ -x "$r" ] && exec "$r" "$1"; done\nexit 1\n',
       );
       chmodSync(join(bin, 'realpath'), 0o755);
+      // The target user is this test's own user, so the scratch dirs pass the writable walk.
+      writeFileSync(
+        join(bin, 'id'),
+        '#!/bin/sh\nif [ "$1" = -u ]; then exec /usr/bin/id -u; fi\nexec /usr/bin/id -g\n',
+      );
+      chmodSync(join(bin, 'id'), 0o755);
       writeFileSync(join(root, 'app.log'), 'line-under-root\n');
       writeFileSync(join(scratch, 'outside.txt'), 'outside-secret\n');
       symlinkSync(join(scratch, 'outside.txt'), join(root, 'escape'));

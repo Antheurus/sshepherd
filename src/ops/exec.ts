@@ -1514,6 +1514,22 @@ function compressorWrites(name: string): (rest: readonly string[]) => string | n
       : `writes the (de)compressed file beside its input (${name} without -c, -t or -l)`;
 }
 
+/** curl's long options that write the file they name (beside `-o`/`-O`), and `-T`, which writes
+ *  its file to a `file://` url. */
+const CURL_FILE_WRITERS = [
+  'dump-header',
+  'cookie-jar',
+  'trace',
+  'trace-ascii',
+  'stderr',
+  'etag-save',
+  'hsts',
+  'alt-svc',
+  'libcurl',
+  'ssl-sessions',
+  'upload-file',
+];
+
 /** Per program, why the items after it write (decision D2), or `null`. Long options are matched
  *  as getopt_long reads them, abbreviations included, an exact spelling of another option first. */
 const WRITES_WITH: Record<string, (rest: readonly string[]) => string | null> = {
@@ -1622,7 +1638,41 @@ const WRITES_WITH: Record<string, (rest: readonly string[]) => string | null> = 
           abbreviates(entry, option, ['output-dir']),
         ),
     );
-    return item === undefined ? null : `writes the response to a file (curl ${item})`;
+    if (item !== undefined) {
+      return `writes the response to a file (curl ${item})`;
+    }
+    const config = rest.find(
+      (entry) =>
+        (!entry.startsWith('--') && shortOptionIn(entry, 'K')) || abbreviates(entry, 'config'),
+    );
+    if (config !== undefined) {
+      return `reads options from a file, which can name a file to write (curl ${config})`;
+    }
+    const writer = rest.find(
+      (entry) =>
+        (!entry.startsWith('--') && shortOptionIn(entry, 'DcT')) ||
+        CURL_FILE_WRITERS.some((option) => abbreviates(entry, option, ['cookie', 'ssl'])),
+    );
+    if (writer !== undefined) {
+      return `writes a file (curl ${writer})`;
+    }
+    for (let index = 0; index < rest.length; index += 1) {
+      const entry = rest[index] ?? '';
+      const short = !entry.startsWith('--') && shortOptionIn(entry, 'w');
+      if (!short && !abbreviates(entry, 'write-out')) {
+        continue;
+      }
+      const attached = short
+        ? entry.slice(entry.indexOf('w') + 1)
+        : entry.includes('=')
+          ? entry.slice(entry.indexOf('=') + 1)
+          : '';
+      const format = attached === '' ? (rest[index + 1] ?? '') : attached;
+      if (format.startsWith('@') || format.includes('%output{')) {
+        return `writes a file or reads its format from one (curl ${entry} ${format})`;
+      }
+    }
+    return null;
   },
   gzip: compressorWrites('gzip'),
   gunzip: compressorWrites('gunzip'),
@@ -1784,6 +1834,8 @@ function hasControlChar(value: string): boolean {
 const GUARD_EXIT = 97;
 const PATH_MISSING = '__SSHEPHERD_EXEC_PATH_MISSING__';
 const PATH_ESCAPE = '__SSHEPHERD_EXEC_PATH_ESCAPE__';
+const PATH_NEWLINE = '__SSHEPHERD_EXEC_PATH_NEWLINE__';
+const PATH_WRITABLE = '__SSHEPHERD_EXEC_PATH_WRITABLE__';
 const GIT_CONFIG_MARK = '__SSHEPHERD_EXEC_GIT_CONFIG__';
 
 /** Overridable via `SSHEPHERD_EXEC_DIR` for tests — mirrors targets.ts's SSHEPHERD_TARGETS_PATH. */
@@ -2446,16 +2498,54 @@ function execRemote(def: ExecDef, values: Map<string, string>): string {
   }
   const fail = (marker: string, param: ParamDef): string =>
     `{ echo ${marker} ${shq(param.name)} >&2; exit ${GUARD_EXIT}; }`;
-  const lines: string[] = [];
+  const resolve = (name: string, call: string, param: ParamDef): string[] => [
+    `${name}=$(${call} && echo x) || ${fail(PATH_MISSING, param)}`,
+    `${name}=\${${name}%x}`,
+    `${name}=\${${name}%"$nl"}`,
+    `case "$${name}" in *"$nl"*) ${fail(PATH_NEWLINE, param)} ;; esac`,
+  ];
+  const lines: string[] = ["nl='\n'"];
   if (lead > 0 && !git) {
     const asUser = [...prefix, ...def.argv.slice(0, lead)].map(shq).join(' ');
+    const inPlace = [...prefix.map(shq), ''].join(' ');
+    const userAt = def.argv.indexOf('-u');
+    const target = shq(userAt > 0 && userAt < lead ? (def.argv[userAt + 1] ?? '') : 'root');
+    const writable = (param: ParamDef, component: string): string =>
+      `{ printf '%s %s %s\\n' ${PATH_WRITABLE} ${shq(param.name)} ${component} >&2; exit ${GUARD_EXIT}; }`;
+    lines.push(
+      'set -f',
+      `tu=$(${inPlace}id -u ${target}) && tg=$(${inPlace}id -G ${target}) || ${writable(pathParams[0] as ParamDef, "'(the target user: id failed)'")}`,
+      'sole=; case "$tg" in *\' \'*) ;; *) sole=$tg ;; esac',
+      'ck() {',
+      `  if m=$(${inPlace}ls -ldn -- "$1" 2>/dev/null); then :; else`,
+      '    [ -n "$pm" ] || return 1',
+      '    case "$pm" in ?????????[xt]*) ;; ??????[xs]*) [ -n "$sole" ] && [ "$pg" = "$sole" ] && return 2 ;; *) return 2 ;; esac',
+      `    m=$(${asUser} ls -ldn -- "$1" 2>/dev/null) || return 1`,
+      '  fi',
+      '  set -- $m',
+      '  pm=$1; pg=$4',
+      '  case "$1" in ????????w*|??????????+*) return 1 ;; esac',
+      '  [ "$3" = 0 ] || [ "$3" = "$tu" ] || return 1',
+      '  case "$1" in ?????w*) [ -n "$sole" ] && [ "$4" = "$sole" ] || return 1 ;; esac',
+      '}',
+    );
     pathParams.forEach((param, index) => {
       const under = param.spec.type === 'path' ? param.spec.under : '';
       const value = values.get(param.name) ?? '';
       lines.push(
-        `u${index}=$(${asUser} realpath -e -- ${shq(under)}) || ${fail(PATH_MISSING, param)}`,
-        `r${index}=$(${asUser} realpath -e -- ${shq(value)}) || ${fail(PATH_MISSING, param)}`,
+        ...resolve(`u${index}`, `${asUser} realpath -e -- ${shq(under)}`, param),
+        ...resolve(`r${index}`, `${asUser} realpath -e -- ${shq(value)}`, param),
         `case "$r${index}" in "$u${index}"|"$u${index}"/*) ;; *) ${fail(PATH_ESCAPE, param)} ;; esac`,
+        'pm=; pg=; k=0',
+        'ck / || k=$?',
+        `[ "$k" = 1 ] && ${writable(param, '/')}`,
+        `c=; s=\${r${index}#/}`,
+        'while [ "$k" = 0 ] && [ -n "$s" ]; do',
+        `  c=$c/\${s%%/*}`,
+        '  ck "$c" || k=$?',
+        `  [ "$k" = 1 ] && ${writable(param, '"$c"')}`,
+        `  case "$s" in */*) s=\${s#*/} ;; *) s= ;; esac`,
+        'done',
       );
     });
     const words = command.map((item) => {
@@ -2471,13 +2561,13 @@ function execRemote(def: ExecDef, values: Map<string, string>): string {
   }
   pathParams.forEach((param, index) => {
     const under = param.spec.type === 'path' ? param.spec.under : '';
-    lines.push(`u${index}=$(realpath ${shq(under)}) || ${fail(PATH_MISSING, param)}`);
+    lines.push(...resolve(`u${index}`, `realpath ${shq(under)}`, param));
   });
   pathParams.forEach((param, index) => {
     const value = shq(values.get(param.name) ?? '');
     lines.push(
       `test -e ${value} || ${fail(PATH_MISSING, param)}`,
-      `r${index}=$(realpath ${value}) || ${fail(PATH_MISSING, param)}`,
+      ...resolve(`r${index}`, `realpath ${value}`, param),
       `case "$r${index}" in "$u${index}"|"$u${index}"/*) ;; *) ${fail(PATH_ESCAPE, param)} ;; esac`,
       `a${index}=$r${index}`,
       'if [ -d /proc/self/fd ]; then',
@@ -2553,6 +2643,24 @@ function refineGuardError(commandStderr: string, error: ErrorInfo): ErrorInfo | 
       {
         hint: 'git config --list --name-only needs git 2.6 or newer on the host; a human renames a driver whose name holds = (filter.<name>.* / diff.<name>.*) in the repository config and its attributes.',
       },
+    );
+  }
+  const writable = new RegExp(`${PATH_WRITABLE} (\\S+) (.+)`).exec(commandStderr);
+  if (writable !== null) {
+    return describeError(
+      'VALIDATION_ERROR',
+      `--param ${writable[1]}: ${writable[2]} on the resolved path can be changed by a user other than the one sudo runs the program as (owner not root or that user, group- or world-writable, or an ACL), or cannot be listed; the command did not run`,
+      {
+        hint: "A human makes each directory from / to the file, and the file, owned by root or the target user and writable by no one else (group-writable only by the target user's sole group). Where the login user cannot list a directory, the host's sudoers needs ls for that user.",
+      },
+    );
+  }
+  const newline = new RegExp(`${PATH_NEWLINE} (\\S+)`).exec(commandStderr)?.[1];
+  if (newline !== undefined) {
+    return describeError(
+      'VALIDATION_ERROR',
+      `--param ${newline}: the path (or its root) resolves to a name holding a line break on the host; the command did not run`,
+      { hint: 'Pass a path whose real location has no line break in any of its names.' },
     );
   }
   const missing = new RegExp(`${PATH_MISSING} (\\S+)`).exec(commandStderr)?.[1];

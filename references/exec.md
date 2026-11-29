@@ -223,8 +223,17 @@ program and `realpath` for that user, never `sh` (e.g. `limited ALL=(root) NOPAS
 /usr/bin/tail, /usr/bin/cat, /usr/bin/realpath`); a definition run with `-n` fails at once instead
 of waiting for a password when the sudoers asks for one. sudo closes every descriptor above 2, so
 the opened-directory step of [How a `path` value reaches the command](#how-a-path-value-reaches-the-command)
-does not apply: the gap between the check and the program's own open remains only for a path under
-`under` that someone other than the target user can rewrite. A `git` behind sudo keeps the earlier
+does not apply. Instead, decision A10: after both `realpath` calls the shell lists every component
+of the resolved path (`/`, each directory down to the file's parent, and the file itself) with
+`ls -ldn` and refuses (`VALIDATION_ERROR` naming the component, the program does not start) any
+component owned by someone other than root or the target user, writable by others, group-writable
+by a group that is not the target user's sole group (`id -G`), or carrying an ACL (`+`). The login
+user lists first; a component it cannot list is listed by `sudo [-n] [-u <user>] ls -ldn`, so that
+case needs `ls` in the sudoers, and is refused when neither can list it. Since nobody but root and
+the target user can then rename or replace anything on the path, the gap between the check and the
+program's own open is closed against every other user; root and the target user themselves stay
+outside the guarantee. On hosts where a log directory is group-writable by a service group (for
+example `/var/log` as `root:syslog 0775`), a sudo path param under it is refused. A `git` behind sudo keeps the earlier
 shape (`sudo [-n] [-u <user>] sh -c '<git guardrails>; exec git ...'`), since sudo resets the
 environment those guardrails set, so a host running one needs `sh` in its sudoers. Other wrappers, and every sudo shape other than these two, still need
 `allow_shell = true` with a param; a definition with no param keeps the wrapper walk of
@@ -236,6 +245,12 @@ started, and any option of a data-only program passed. Now a definition with a p
 option before the script, with a docker global option, with `systemctl --user` before the verb, or
 with an abbreviated or unlisted option needs `allow_shell = true` (or the value written into the
 definition).
+
+**Behaviour change (fix M).** A sudo definition with a `path` param is refused when a component of
+the resolved path can be changed by someone other than root or the target user (decision A10), and
+a path whose resolved name holds a line break is refused on every path param. With `mutating =
+false`, the curl writers listed under [decision D2](#a-read-only-definition-must-not-write-decision-d2) and
+`-K`/`--config` are refused.
 
 **Behaviour change (fix L).** A literal `git` behind a wrapper (`["nice", "-n", "5", "git", ...]`,
 `["timeout", "30", "git", ...]`, `["env", "GIT_DIR=...", "git", ...]`) now needs `allow_shell =
@@ -285,7 +300,12 @@ definition vouches for what its script does. The program checked is the one argv
 - `git` with a subcommand not in the read-only list above, a `branch`/`tag` that does more than
   list, `describe --dirty`/`--broken` (each refreshes and rewrites the index), or `--output`;
 - `uniq` with two operands (the second is its output file); `curl -o`/`--output`/`-O`/
-  `--remote-name`/`--remote-name-all` (`o`/`O` anywhere in a short-option cluster);
+  `--remote-name`/`--remote-name-all` (`o`/`O` anywhere in a short-option cluster), every other
+  curl option that writes a file (`-D`/`--dump-header`, `-c`/`--cookie-jar`, `--trace`,
+  `--trace-ascii`, `--stderr`, `--etag-save`, `--hsts`, `--alt-svc`, `--libcurl`,
+  `--ssl-sessions`, `-T`/`--upload-file`; `D`/`c`/`T` anywhere in a short-option cluster),
+  `-K`/`--config` (a config file can name `output`), and `-w`/`--write-out` whose format holds
+  `%output{` or is read from a file (`@file`);
   `gzip` `gunzip` `xz` `unxz` `bzip2` `bunzip2` `zstd` `unzstd` without `-c`/`--stdout`,
   `-t`/`--test` or `-l`/`--list` (each otherwise writes its result beside the input);
   `sysctl -w`/`--write`, `-p`/`--load`, `--system` or a `name=value` operand; `date -s`/`--set`
@@ -329,6 +349,10 @@ command never starts), and then:
   and errors (`grep -r` prints file names under it);
 - elsewhere the command receives the resolved path itself, and the window between the check and
   the command's own open stays open.
+
+A resolved name is read through a sentinel, so a name ending in a line break is never handed on
+as its trimmed sibling: exactly one trailing line break (realpath's own) is dropped, and a resolved
+value or root that still holds a line break is refused (`VALIDATION_ERROR`), with or without sudo.
 
 Outside the guarantee: a concurrent writer under `under` replacing the final name itself (a file
 swapped for a link in the directory already opened), and hard links — a hard link under `under` to
