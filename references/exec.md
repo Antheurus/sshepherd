@@ -73,6 +73,7 @@ type = "container"
 | `summary` | no | shown by `exec list` |
 | `container` | no | run inside this container; it must be in the alias's `containers = [...]` in `targets.toml` |
 | `allow_shell` | no | `true` lets argv run a shell or interpreter (the list under [Code runners](#code-runners-need-allow_shell)), or take a param where [rule A7](#a-param-follows-only-a-data-only-program-rule-a7) refuses one (a wrapper or unlisted program as argv[0], an option not spelled exactly); off by default |
+| `sudo_strict_writers` | no | `true` makes [decision A10](#sudo-decision-d1) trust only root and the target user as writers of a sudo `path` component, refusing a folder a system account (syslog, www-data) can change; off by default |
 | `timeout` | no | this definition's budget in seconds, 1-1800 (default 120); `--timeout <sec>` on the call still overrides it, up to 3600 |
 | `params.<name>` | no | at most 16, at most 7 of them `path`; each one must be used in argv |
 
@@ -230,28 +231,41 @@ the opened-directory step of [How a `path` value reaches the command](#how-a-pat
 does not apply. Instead, decision A10: after both `realpath` calls the shell lists every component
 of the resolved path (`/`, each directory down to the file's parent, and the file itself) with
 `ls -ldn` and refuses (`VALIDATION_ERROR` naming the component, the program does not start) any
-component owned by someone other than root or the target user, writable by others, group-writable
-by a group anyone but the target user is in, or carrying an ACL (`+`). A group's members are read
+component owned by someone other than a trusted writer, writable by others, group-writable by a
+group anyone but a trusted writer is in, or carrying an ACL (`+`). A trusted writer is root, the
+target user, or a system account: a uid below the host's `UID_MIN` (read from `/etc/login.defs`,
+1000 when the file is missing or names none, no system account at all when its value is not a
+number) that `getent passwd` lists, and that is neither `nobody` nor uid 65534; a uid `getent
+passwd` does not list is not trusted. Service accounts are not login users, so a stock Ubuntu
+`/var/log` (`root:syslog 0775`) and `/var/log/nginx` (owned by `www-data`) read through sudo, while
+a folder a login user (uid at or above `UID_MIN`) can write stays refused. The trade-off: a
+compromised service account could still race a read in a folder it owns; `sudo_strict_writers =
+true` on the definition closes that by trusting root and the target user only (and does not read
+`/etc/login.defs`). A group's members are read
 on the host in the same shell: the member names of EVERY group entry with that gid (the line
 `getent group <gid>` returns, which proves the gid exists, and every line of `getent group` with no
 key, since `getent group <gid>` stops at the first of two lines sharing a gid), each line read by
 position as `name:password:gid:members` (musl prints `svc:!:1001` with no fourth field when the
 list is empty), and every user `getent passwd` gives that gid as its primary group (compared by
-uid); a gid getent does not know, a failing or missing `getent` (either form), or any member other
-than the target user means the group is not trusted. The
+uid); a gid getent does not know, a failing or missing `getent` (either form), or any member that
+is not a trusted writer (a member name is matched to its uid through `getent passwd`) means the
+group is not trusted. The
 login user lists first; a component it cannot list is accepted without a look only when its parent
 is searchable by its owner alone or by a trusted group, and is otherwise listed by `sudo [-n] [-u
 <user>] ls -ldn`, so that case needs `ls` in the sudoers, and is refused when neither can list it.
 A user directory whose NSS source does not enumerate (`sssd` with `enumerate = false`) is missing
-from `getent passwd`, so a primary-group member there stays unseen. Since nobody but root and
-the target user can then rename or replace anything on the path, the gap between the check and the
-program's own open is closed against every other user; root and the target user themselves stay
-outside the guarantee. On hosts where a log directory is group-writable by a service group (for
-example `/var/log` as `root:syslog 0775`), a sudo path param under it is refused. A `git` behind sudo keeps the earlier
+from `getent passwd`, so a primary-group member there stays unseen. Since nobody but a
+trusted writer can then rename or replace anything on the path, the gap between the check and the
+program's own open is closed against every login user; the trusted writers themselves stay outside
+the guarantee. A `git` behind sudo keeps the earlier
 shape (`sudo [-n] [-u <user>] sh -c '<git guardrails>; exec git ...'`), since sudo resets the
 environment those guardrails set, so a host running one needs `sh` in its sudoers. Other wrappers, and every sudo shape other than these two, still need
 `allow_shell = true` with a param; a definition with no param keeps the wrapper walk of
 [Code runners](#code-runners-need-allow_shell).
+
+**Behaviour change (fix S).** Decision A10 trusts system accounts (uid below `UID_MIN`, not
+`nobody`) as writers beside root and the target user, so a sudo `path` param under a service-owned
+log folder runs again; a definition that wants the earlier rule sets `sudo_strict_writers = true`.
 
 **Behaviour change (fix I).** Before rule A7 a param could follow a program the wrappers above
 started, and any option of a data-only program passed. Now a definition with a param behind

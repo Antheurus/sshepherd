@@ -38,30 +38,49 @@ export function insideRoot(subject: string, rootVariable: string, onEscape: stri
 }
 
 /** The shell functions `ownerWalk` calls, for a command `asUser` (a sudo lead) starts as `target`
- *  (a quoted user name): `tu` is the target's uid (`onIdFail` when `id` fails), `gt <gid>` succeeds
- *  when no one but the target is in that group (by `getent group` and `getent passwd`), and
- *  `ck <path>` returns 0 for a component only root or the target can change, 1 for one someone else
- *  can change (or that cannot be listed), and 2 where the login user cannot list it and its parent
- *  lets no one else through, which ends the walk. `inPlace` is the prefix that runs a command where
- *  the program runs (`'docker' 'exec' '<container>' `, or empty). */
+ *  (a quoted user name): `tu` is the target's uid (`onIdFail` when `id` fails), `tw <uid>` succeeds
+ *  for a trusted writer (root, the target, or unless `strictWriters` a system account: a uid below
+ *  the host's `UID_MIN` in /etc/login.defs, read once when first needed, 1000 when it names none, that `getent passwd` knows and
+ *  that is not `nobody`/65534), `gt <gid>` succeeds when everyone in that group is a trusted writer
+ *  (by `getent group` and `getent passwd`), and `ck <path>` returns 0 for a component only trusted
+ *  writers can change, 1 for one someone else can change (or that cannot be listed), and 2 where
+ *  the login user cannot list it and its parent lets no one else through, which ends the walk.
+ *  `inPlace` is the prefix that runs a command where the program runs (`'docker' 'exec'
+ *  '<container>' `, or empty). */
 export function ownerWalkHelpers(
   inPlace: string,
   asUser: string,
   target: string,
   onIdFail: string,
+  strictWriters = false,
 ): string[] {
   return [
     `tu=$(${inPlace}id -u ${target}) || ${onIdFail}`,
+    ...(strictWriters
+      ? ['um=0', 'ul() { :; }']
+      : [
+          'um=',
+          `ul() { [ -z "$um" ] || return 0; um=1000; ld=$(${inPlace}sed -n 's/^UID_MIN[[:space:]]\\{1,\\}\\([^[:space:]]*\\).*/\\1/p' /etc/login.defs 2>/dev/null) && [ -n "$ld" ] || return 0; um=\${ld##*"$nl"}; case "$um" in ''|*[!0-9]*) um=0 ;; esac; }`,
+        ]),
+    'pw=; pk=',
+    `pf() { [ -z "$pk" ] || return 0; pw=$(${inPlace}getent passwd 2>/dev/null) || return 1; pk=1; }`,
+    'tw() {',
+    '  [ "$1" = 0 ] || [ "$1" = "$tu" ] && return 0',
+    `  case "$1" in ''|*[!0-9]*) return 1 ;; esac`,
+    '  ul; [ "$1" != 65534 ] && [ "$1" -lt "$um" ] 2>/dev/null && pf || return 1',
+    `  printf '%s\\n' "$pw" | { while IFS=: read -r n x u x; do [ "$u" = "$1" ] || continue; [ "$n" != nobody ] && exit 0; exit 1; done; exit 1; }`,
+    '}',
+    `nu() { printf '%s\\n' "$pw" | { while IFS=: read -r n x u x; do [ "$n" = "$1" ] && printf '%s' "$u" && exit 0; done; exit 1; }; }`,
     'gt() {',
     `  e=$(${inPlace}getent group "$1" 2>/dev/null) && [ -n "$e" ] || return 1`,
     `  a=$(${inPlace}getent group 2>/dev/null) || return 1`,
+    '  ul; pf || return 1',
     `  printf '%s\\n%s\\n' "$e" "$a" | { while IFS= read -r l; do`,
     `    r=\${l#*:}; r=\${r#*:}; [ "\${r%%:*}" = "$1" ] || continue`,
     `    case "$r" in *:*) m=\${r#*:} ;; *) m= ;; esac`,
-    `    IFS=,; for w in $m; do [ "$w" = ${target} ] || exit 1; done`,
+    `    IFS=,; for w in $m; do [ "$w" = ${target} ] || tw "$(nu "$w")" || exit 1; done`,
     '  done; exit 0; } || return 1',
-    `  p=$(${inPlace}getent passwd 2>/dev/null) || return 1`,
-    `  printf '%s\\n' "$p" | while IFS=: read -r w x u g x; do [ "$g" != "$1" ] || [ "$u" = "$tu" ] || exit 1; done`,
+    `  printf '%s\\n' "$pw" | while IFS=: read -r w x u g x; do [ "$g" != "$1" ] || tw "$u" || exit 1; done`,
     '}',
     'ck() {',
     `  if m=$(${inPlace}ls -ldn -- "$1" 2>/dev/null); then :; else`,
@@ -72,15 +91,15 @@ export function ownerWalkHelpers(
     '  set -- $m',
     '  pm=$1; pg=$4',
     '  case "$1" in ????????w*|??????????+*) return 1 ;; esac',
-    '  [ "$3" = 0 ] || [ "$3" = "$tu" ] || return 1',
+    '  tw "$3" || return 1',
     '  case "$1" in ?????w*) gt "$4" || return 1 ;; esac',
     '}',
   ];
 }
 
 /** Walks every component of the resolved path in `variable` from `/` down with `ck`
- *  (`ownerWalkHelpers`), running `onWritable(<component word>)` at the first one a user other than
- *  root or the target could write, so no one else can swap a directory on the way. */
+ *  (`ownerWalkHelpers`), running `onWritable(<component word>)` at the first one a writer `tw`
+ *  does not trust could change, so no one else can swap a directory on the way. */
 export function ownerWalk(variable: string, onWritable: (component: string) => string): string[] {
   return [
     'pm=; pg=; k=0',

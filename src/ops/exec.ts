@@ -72,6 +72,7 @@ export interface ExecDef {
   mutating: boolean;
   container: string | null;
   allowShell: boolean;
+  sudoStrictWriters: boolean;
   timeoutSec: number | null;
   params: ParamDef[];
 }
@@ -86,6 +87,7 @@ const DEF_KEYS = new Set([
   'mutating',
   'container',
   'allow_shell',
+  'sudo_strict_writers',
   'timeout',
   'params',
 ]);
@@ -2643,6 +2645,9 @@ function readDef(alias: string, name: string, raw: unknown): ExecDef {
   if (raw.allow_shell !== undefined && typeof raw.allow_shell !== 'boolean') {
     throw defError(alias, `[${name}].allow_shell must be true or false`);
   }
+  if (raw.sudo_strict_writers !== undefined && typeof raw.sudo_strict_writers !== 'boolean') {
+    throw defError(alias, `[${name}].sudo_strict_writers must be true or false`);
+  }
   const timeout = raw.timeout;
   if (
     timeout !== undefined &&
@@ -2701,6 +2706,7 @@ function readDef(alias: string, name: string, raw: unknown): ExecDef {
     mutating,
     container: typeof container === 'string' ? container : null,
     allowShell: raw.allow_shell === true,
+    sudoStrictWriters: raw.sudo_strict_writers === true,
     timeoutSec: typeof timeout === 'number' ? timeout : null,
     params,
   };
@@ -3091,6 +3097,7 @@ function execRemote(def: ExecDef, values: Map<string, string>): string {
         asUser,
         target,
         writable(pathParams[0] as ParamDef, "'(the target user: id failed)'"),
+        def.sudoStrictWriters,
       ),
     );
     pathParams.forEach((param, index) => {
@@ -3211,9 +3218,9 @@ function refineGuardError(commandStderr: string, error: ErrorInfo): ErrorInfo | 
   if (writable !== null) {
     return describeError(
       'VALIDATION_ERROR',
-      `--param ${writable[1]}: ${writable[2]} on the resolved path can be changed by a user other than the one sudo runs the program as (owner not root or that user, group- or world-writable, or an ACL), or cannot be listed; the command did not run`,
+      `--param ${writable[1]}: ${writable[2]} on the resolved path can be changed by a user other than the one sudo runs the program as (owner not root, that user or a system account below UID_MIN, a group holding anyone else, world-writable, or an ACL), or cannot be listed; the command did not run`,
       {
-        hint: "A human makes each directory from / to the file, and the file, owned by root or the target user and writable by no one else (group-writable only by a group no one but the target user is in, by getent group and getent passwd). Where the login user cannot list a directory, the host's sudoers needs ls for that user.",
+        hint: "A human makes each directory from / to the file, and the file, owned by root, the target user or a system account (uid below UID_MIN in /etc/login.defs, not nobody) and writable by no one else (group-writable only by a group whose members are all of those, by getent group and getent passwd; sudo_strict_writers = true trusts root and the target user only). Where the login user cannot list a directory, the host's sudoers needs ls for that user.",
       },
     );
   }
