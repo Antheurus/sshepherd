@@ -168,7 +168,9 @@ function abbreviates(item: string, option: string, exacts: readonly string[] = [
 
 /** What a GNU sed script does beyond editing its input: `e` runs a command (the `e` command or an
  *  `s///e` flag), `r` reads a file (`r` `R`), `w` writes one (`w` `W`, `s///w`). Read command by
- *  command so a `;` inside an `s` expression is not mistaken for a separator. */
+ *  command so a `;` inside an `s` expression is not mistaken for a separator. A `b` `t` `T` `:`
+ *  label ends at whitespace or `;`, and in GNU sed also at `}` or `#`, so the script is read both
+ *  ways and what either reading finds counts. */
 function sedScriptCommands(script: string): Set<'e' | 'r' | 'w'> {
   const found = new Set<'e' | 'r' | 'w'>();
   let at = 0;
@@ -178,54 +180,64 @@ function sedScriptCommands(script: string): Set<'e' | 'r' | 'w'> {
     }
     at += 1;
   };
-  while (at < script.length) {
-    const char = script[at] ?? '';
-    if (/[\s;{}!,~$0-9+]/.test(char)) {
-      at += 1;
-      continue;
-    }
-    if (char === '#') {
-      while (at < script.length && script[at] !== '\n') {
+  for (const labelEnd of [/[\s;}#]/, /[\s;]/]) {
+    at = 0;
+    while (at < script.length) {
+      const char = script[at] ?? '';
+      if (/[\s;{}!,~$0-9+]/.test(char)) {
         at += 1;
+        continue;
       }
-      continue;
-    }
-    if (char === '/' || char === '\\') {
-      at += char === '\\' ? 2 : 1;
-      skipDelimited(char === '\\' ? (script[at - 1] ?? '') : '/');
-      continue;
-    }
-    at += 1;
-    if (char === 'e') {
-      found.add('e');
-    } else if ('rR'.includes(char)) {
-      found.add('r');
-    } else if ('wW'.includes(char)) {
-      found.add('w');
-    }
-    if (char === 's' || char === 'y') {
-      const delimiter = script[at] ?? '';
-      at += 1;
-      skipDelimited(delimiter);
-      skipDelimited(delimiter);
-      const flags = /^[A-Za-z0-9]*/.exec(script.slice(at))?.[0] ?? '';
-      at += flags.length;
-      if (char === 's' && flags.includes('e')) {
-        found.add('e');
-      }
-      if (char === 's' && flags.includes('w')) {
-        found.add('w');
+      if (char === '#') {
         while (at < script.length && script[at] !== '\n') {
           at += 1;
         }
+        continue;
       }
-    } else if ('aicebtT:rRwW'.includes(char)) {
-      while (
-        at < script.length &&
-        script[at] !== '\n' &&
-        !(!'aice'.includes(char) && script[at] === ';')
-      ) {
+      if (char === '/' || char === '\\') {
+        at += char === '\\' ? 2 : 1;
+        skipDelimited(char === '\\' ? (script[at - 1] ?? '') : '/');
+        continue;
+      }
+      at += 1;
+      if (char === 'e') {
+        found.add('e');
+      } else if ('rR'.includes(char)) {
+        found.add('r');
+      } else if ('wW'.includes(char)) {
+        found.add('w');
+      }
+      if (char === 's' || char === 'y') {
+        const delimiter = script[at] ?? '';
         at += 1;
+        skipDelimited(delimiter);
+        skipDelimited(delimiter);
+        const flags = /^[A-Za-z0-9]*/.exec(script.slice(at))?.[0] ?? '';
+        at += flags.length;
+        if (char === 's' && flags.includes('e')) {
+          found.add('e');
+        }
+        if (char === 's' && flags.includes('w')) {
+          found.add('w');
+          while (at < script.length && script[at] !== '\n') {
+            at += 1;
+          }
+        }
+      } else if ('btT:'.includes(char)) {
+        while (script[at] === ' ' || script[at] === '\t') {
+          at += 1;
+        }
+        while (at < script.length && !labelEnd.test(script[at] ?? '')) {
+          at += 1;
+        }
+      } else if ('aicerRwW'.includes(char)) {
+        while (
+          at < script.length &&
+          script[at] !== '\n' &&
+          !(!'aice'.includes(char) && script[at] === ';')
+        ) {
+          at += 1;
+        }
       }
     }
   }
