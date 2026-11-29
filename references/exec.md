@@ -227,9 +227,15 @@ does not apply. Instead, decision A10: after both `realpath` calls the shell lis
 of the resolved path (`/`, each directory down to the file's parent, and the file itself) with
 `ls -ldn` and refuses (`VALIDATION_ERROR` naming the component, the program does not start) any
 component owned by someone other than root or the target user, writable by others, group-writable
-by a group that is not the target user's sole group (`id -G`), or carrying an ACL (`+`). The login
-user lists first; a component it cannot list is listed by `sudo [-n] [-u <user>] ls -ldn`, so that
-case needs `ls` in the sudoers, and is refused when neither can list it. Since nobody but root and
+by a group anyone but the target user is in, or carrying an ACL (`+`). A group's members are read
+on the host in the same shell: the names `getent group <gid>` lists, and every user `getent passwd`
+gives that gid as its primary group (compared by uid); a gid getent does not know, a failing or
+missing `getent`, or any member other than the target user means the group is not trusted. The
+login user lists first; a component it cannot list is accepted without a look only when its parent
+is searchable by its owner alone or by a trusted group, and is otherwise listed by `sudo [-n] [-u
+<user>] ls -ldn`, so that case needs `ls` in the sudoers, and is refused when neither can list it.
+A user directory whose NSS source does not enumerate (`sssd` with `enumerate = false`) is missing
+from `getent passwd`, so a primary-group member there stays unseen. Since nobody but root and
 the target user can then rename or replace anything on the path, the gap between the check and the
 program's own open is closed against every other user; root and the target user themselves stay
 outside the guarantee. On hosts where a log directory is group-writable by a service group (for
@@ -245,6 +251,17 @@ started, and any option of a data-only program passed. Now a definition with a p
 option before the script, with a docker global option, with `systemctl --user` before the verb, or
 with an abbreviated or unlisted option needs `allow_shell = true` (or the value written into the
 definition).
+
+**Behaviour change (fix N).** With `mutating = false`, curl takes only the options on the
+read-only list in [decision D2](#a-read-only-definition-must-not-write-decision-d2), and sshepherd
+runs it as `curl -q ...` so `~/.curlrc` is not read. A read-only curl definition can no longer pass
+`-d`/`--data*`, `-F`, `-u`/`--user`, `-o`, `-O`, `-D`, `-c`, `-T`, `-K`, `--variable`, any
+`--expand-<option>` but `--expand-header` and `--expand-url`, `--no-<option>`, an abbreviated
+option or `--name=value`, a method other than GET/HEAD/OPTIONS, `-H @file`, or a `-w` format
+calling a `%name{}` function such as `%header{`; it no longer reads the host's `~/.curlrc`.
+Decision A10 no longer trusts a group because it is the target user's only group: a group-writable
+component (or a group-searchable parent of a component the login user cannot list) is accepted only
+when `getent` shows no member other than the target user, and refused when `getent` is missing.
 
 **Behaviour change (fix M).** A sudo definition with a `path` param is refused when a component of
 the resolved path can be changed by someone other than root or the target user (decision A10), and
@@ -299,14 +316,23 @@ definition vouches for what its script does. The program checked is the one argv
   `--update-catalog` (getopt abbreviations included; `--cursor` itself reads);
 - `git` with a subcommand not in the read-only list above, a `branch`/`tag` that does more than
   list, `describe --dirty`/`--broken` (each refreshes and rewrites the index), or `--output`;
-- `uniq` with two operands (the second is its output file); `curl -o`/`--output`/`-O`/
-  `--remote-name`/`--remote-name-all` (`o`/`O` anywhere in a short-option cluster), every other
-  curl option that writes a file (`-D`/`--dump-header`, `-c`/`--cookie-jar`, `--trace`,
-  `--trace-ascii`, `--stderr`, `--etag-save`, `--hsts`, `--alt-svc`, `--libcurl`,
-  `--ssl-sessions`, `-T`/`--upload-file`; `D`/`c`/`T` anywhere in a short-option cluster),
-  `-K`/`--config` (a config file can name `output`), and `-w`/`--write-out` whose format holds
-  `%output{` or is read from a file (`@file`);
-  `gzip` `gunzip` `xz` `unxz` `bzip2` `bunzip2` `zstd` `unzstd` without `-c`/`--stdout`,
+- `uniq` with two operands (the second is its output file);
+- `curl` with any option not on its read-only list, an allowlist because each list of curl's
+  writers missed one (curl 8.3 added an `--expand-<option>` form of every option). The list, long
+  names matched exactly (no abbreviation, no `--name=value`, no `--no-<name>`), short letters
+  alone or clustered: `-q`/`--disable`, `-s`/`--silent`, `-S`/`--show-error`, `-f`/`--fail`,
+  `--fail-with-body`, `-L`/`--location`, `--max-redirs N`, `-m`/`--max-time N`,
+  `--connect-timeout N`, `--retry N`, `-I`/`--head`, `-i`/`--include`, `-G`/`--get`,
+  `-X`/`--request` with `GET`, `HEAD` or `OPTIONS`, `-H`/`--header` and `--expand-header` with a
+  value not read from a file (`@file`), `-A`/`--user-agent`, `-e`/`--referer`, `-b`/`--cookie`,
+  `--compressed`, `-k`/`--insecure`, `-4`/`--ipv4`, `-6`/`--ipv6`, `--resolve`, `--noproxy`,
+  `-x`/`--proxy`, `--url`, `--expand-url`, `-w`/`--write-out` with a format not read from a file
+  and calling no `%name{}` function (`%{http_code}` reads, `%output{` writes a file),
+  `-v`/`--verbose`, `--trace-time`, `--ssl` and `-V`/`--version`; items after `--` are urls. The
+  `-X`, `-H` and `-w` values are written into the definition, never a param. `-u` is refused
+  (a password in argv), and `-k` and `-x` stay since neither writes. sshepherd adds `-q` right
+  after `curl`, since curl reads `~/.curlrc` (which can name `output`) unless `-q` comes first;
+- `gzip` `gunzip` `xz` `unxz` `bzip2` `bunzip2` `zstd` `unzstd` without `-c`/`--stdout`,
   `-t`/`--test` or `-l`/`--list` (each otherwise writes its result beside the input);
   `sysctl -w`/`--write`, `-p`/`--load`, `--system` or a `name=value` operand; `date -s`/`--set`
   or an operand that is not a `+FORMAT`; `ip` with `-batch` or a command after its object other

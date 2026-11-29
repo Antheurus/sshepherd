@@ -19,7 +19,9 @@ import type { Envelope, OpSpec } from '../types.ts';
  * Fix M: receipt AL (a resolved name ending in a line break, curl writers under mutating = false)
  * and decision A10 (a sudo path param is refused when anyone but the target user can change a
  * component of its resolved path). Guard rows run the recorded remote line with the local sh
- * against a real scratch tree; only sudo, realpath -e and id are shimmed.
+ * against a real scratch tree; only sudo, realpath -e, id and getent are shimmed. Fix N rows
+ * (receipt a12m) sit at the end: a group is trusted only when it holds no one but the target user,
+ * and a read-only curl takes only the options on its allowlist.
  */
 
 const ALIAS = 'web-f12m';
@@ -142,6 +144,12 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
       'id',
       'if [ "$2" = root ]; then echo 0; exit 0; fi\nif [ "$1" = -u ]; then exec /usr/bin/id -u; fi\nif [ -n "$F12M_GROUPS" ]; then echo "$F12M_GROUPS"; exit 0; fi\nexec /usr/bin/id -g',
     );
+    // F12M_GROUP / F12M_PASSWD stand in for the host's group and passwd databases; an unset
+    // F12M_GROUP is a gid getent does not know (exit 2), F12M_PASSWD_FAIL a failing passwd lookup.
+    shim(
+      'getent',
+      'if [ "$1" = group ]; then [ -n "$F12M_GROUP" ] || exit 2; printf "%s\\n" "$F12M_GROUP"; exit 0; fi\nif [ "$1" = passwd ]; then [ -z "$F12M_PASSWD_FAIL" ] || exit 2; [ -n "$F12M_PASSWD" ] && printf "%s\\n" "$F12M_PASSWD"; exit 0; fi\nexit 2',
+    );
     process.env.SSHEPHERD_EXEC_DIR = execDir;
     process.env.SSHEPHERD_TARGETS_PATH = join(scratch, 'targets.toml');
     delete process.env.SSHEPHERD_PROFILE;
@@ -239,18 +247,22 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
       }
     });
 
-    test('group-writable: fine for the sole group of the target user, refused otherwise', async () => {
+    test('group-writable: fine when the group holds only the target user, refused otherwise', async () => {
       chmodSync(join(root, 'sub'), 0o775);
       try {
         const gid = spawnSync('/usr/bin/id', ['-g'], { encoding: 'utf8' }).stdout.trim();
         const outcome = await drive(sudoCat, { f: pathUnder(root) }, [`f=${target()}`]);
-        expect(runLocally(outcome.remote, gid).stdout).toBe('line-under-root\n');
-        expect(runLocally(outcome.remote, `${gid} 4242`)).toEqual({
+        expect(runLocally(outcome.remote, gid, { F12M_GROUP: `svc:x:${gid}:svc` }).stdout).toBe(
+          'line-under-root\n',
+        );
+        expect(
+          runLocally(outcome.remote, `${gid} 4242`, { F12M_GROUP: `svc:x:${gid}:svc,mallory` }),
+        ).toEqual({
           code: 97,
           stdout: '',
           stderr: `__SSHEPHERD_EXEC_PATH_WRITABLE__ f ${join(root, 'sub')}\n`,
         });
-        expect(runLocally(outcome.remote, '4242').code).toBe(97);
+        expect(runLocally(outcome.remote, gid).code).toBe(97);
       } finally {
         chmodSync(join(root, 'sub'), 0o755);
       }
@@ -299,13 +311,20 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
         }
       });
 
-      test('its parent searchable by a group: runs for the sole group, refused for another', async () => {
+      test('its parent searchable by a group: runs when only the target is in it, refused otherwise', async () => {
         chmodSync(root, 0o750);
         try {
           const gid = spawnSync('/usr/bin/id', ['-g'], { encoding: 'utf8' }).stdout.trim();
           const outcome = await drive(sudoCat, { f: pathUnder(root) }, [`f=${target()}`]);
-          expect(runLocally(outcome.remote, gid, hide(root))).toEqual(ran);
-          expect(runLocally(outcome.remote, `${gid} 4242`, hide(root))).toEqual(
+          const only = { ...hide(root), F12M_GROUP: `svc:x:${gid}:` };
+          expect(runLocally(outcome.remote, gid, only)).toEqual(ran);
+          expect(
+            runLocally(outcome.remote, gid, {
+              ...only,
+              F12M_PASSWD: `svc:x:${process.getuid?.() ?? 0}:${gid}::/srv:/bin/sh\nmallory:x:1002:${gid}::/home/mallory:/bin/sh`,
+            }),
+          ).toEqual(refusedAt(join(root, 'sub')));
+          expect(runLocally(outcome.remote, gid, { ...only, F12M_PASSWD_FAIL: '1' })).toEqual(
             refusedAt(join(root, 'sub')),
           );
         } finally {
@@ -360,6 +379,72 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
       ['--cookie', 'session=abc'],
       ['--trace-time'],
       ['--ssl'],
+    ]) {
+      test(`curl ${option.join(' ')} still runs`, async () => {
+        const outcome = await drive(['curl', '-s', ...option, 'https://example.org/']);
+        expect({ code: outcome.code, runs: outcome.runs }).toEqual({ code: 'OK', runs: 1 });
+      });
+    }
+  });
+
+  describe('fix N: a read-only curl takes only the options on its allowlist', () => {
+    test('-q is the first item curl gets, plain and behind sudo', async () => {
+      const plain = await drive(['curl', '-s', 'https://example.org/']);
+      expect(plain.code).toBe('OK');
+      expect(plain.remote).toContain("'curl' '-q' '-s' 'https://example.org/'");
+      const sudo = await drive(['sudo', '-n', '-u', 'svc', 'curl', '-sS', 'https://example.org/']);
+      expect(sudo.remote).toContain(
+        "'sudo' '-n' '-u' 'svc' 'curl' '-q' '-sS' 'https://example.org/'",
+      );
+    });
+
+    for (const option of [
+      ['--sil'],
+      ['--silent=1'],
+      ['--no-silent'],
+      ['-X', 'POST'],
+      ['-XDELETE'],
+      ['-H', '@/etc/shadow'],
+      ['-w', '%header{date}'],
+      ['--data-urlencode', 'q=x'],
+      ['-d', 'x=1'],
+      ['-u', 'user:pass'],
+      ['-:'],
+      ['-'],
+      ['--variable', 'x@/etc/shadow'],
+    ]) {
+      test(`curl ${option.join(' ')} is refused`, async () => {
+        const outcome = await drive(['curl', '-s', ...option, 'https://example.org/']);
+        expect({ code: outcome.code, runs: outcome.runs }).toEqual({
+          code: 'VALIDATION_ERROR',
+          runs: 0,
+        });
+      });
+    }
+
+    test('the refusal names the option', async () => {
+      const outcome = await drive([
+        'curl',
+        '-s',
+        '--expand-output',
+        '/tmp/x',
+        'https://example.org/',
+      ]);
+      expect(
+        outcome.message.startsWith(
+          "'w' passes curl --expand-output, which is not one of the options a read-only curl takes (",
+        ),
+      ).toBe(true);
+    });
+
+    for (const option of [
+      ['-X', 'HEAD'],
+      ['-XGET'],
+      ['-sSfL', '--max-redirs', '3', '-m5'],
+      ['--connect-timeout', '3', '--retry', '2', '-I', '-k', '-4'],
+      ['-w', '%{http_code} %{time_total}\n'],
+      ['-q', '-v', '--compressed'],
+      ['--', '-not-an-option'],
     ]) {
       test(`curl ${option.join(' ')} still runs`, async () => {
         const outcome = await drive(['curl', '-s', ...option, 'https://example.org/']);

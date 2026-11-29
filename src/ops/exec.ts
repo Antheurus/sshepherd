@@ -1514,21 +1514,135 @@ function compressorWrites(name: string): (rest: readonly string[]) => string | n
       : `writes the (de)compressed file beside its input (${name} without -c, -t or -l)`;
 }
 
-/** curl's long options that write the file they name (beside `-o`/`-O`), and `-T`, which writes
- *  its file to a `file://` url. */
-const CURL_FILE_WRITERS = [
-  'dump-header',
-  'cookie-jar',
-  'trace',
-  'trace-ascii',
-  'stderr',
-  'etag-save',
-  'hsts',
-  'alt-svc',
-  'libcurl',
-  'ssl-sessions',
-  'upload-file',
-];
+/** How a read-only curl option reads its value: `flag` takes none, `value` the next item (a short
+ *  one also a glued one), `header` a value not read from a file (`@file`), `method` GET, HEAD or
+ *  OPTIONS, `format` a `--write-out` format with no `%name{` function (`%output{` writes a file)
+ *  and not read from a file. A `header`, `method` or `format` value is written into the def, never
+ *  a param. */
+type CurlTakes = 'flag' | 'value' | 'header' | 'method' | 'format';
+
+/** The only options curl takes in a mutating = false def (fix N): an allowlist, because each
+ *  denylist of curl's writers missed one (curl 8.3 added `--expand-<option>` for every option).
+ *  Long names as curl spells them, matched exactly: no abbreviation, no `--name=value`, no
+ *  `--no-<name>`. `-q` itself is added right after curl by `buildExec`, since curl reads
+ *  `~/.curlrc` (which can name `output`) unless `-q` is its first argument. */
+const CURL_READ_OPTIONS: Record<string, { short?: string; takes: CurlTakes }> = {
+  disable: { short: 'q', takes: 'flag' },
+  silent: { short: 's', takes: 'flag' },
+  'show-error': { short: 'S', takes: 'flag' },
+  fail: { short: 'f', takes: 'flag' },
+  'fail-with-body': { takes: 'flag' },
+  location: { short: 'L', takes: 'flag' },
+  'max-redirs': { takes: 'value' },
+  'max-time': { short: 'm', takes: 'value' },
+  'connect-timeout': { takes: 'value' },
+  retry: { takes: 'value' },
+  head: { short: 'I', takes: 'flag' },
+  include: { short: 'i', takes: 'flag' },
+  get: { short: 'G', takes: 'flag' },
+  request: { short: 'X', takes: 'method' },
+  header: { short: 'H', takes: 'header' },
+  'expand-header': { takes: 'header' },
+  'user-agent': { short: 'A', takes: 'value' },
+  referer: { short: 'e', takes: 'value' },
+  cookie: { short: 'b', takes: 'value' },
+  compressed: { takes: 'flag' },
+  insecure: { short: 'k', takes: 'flag' },
+  ipv4: { short: '4', takes: 'flag' },
+  ipv6: { short: '6', takes: 'flag' },
+  resolve: { takes: 'value' },
+  noproxy: { takes: 'value' },
+  proxy: { short: 'x', takes: 'value' },
+  url: { takes: 'value' },
+  'expand-url': { takes: 'value' },
+  'write-out': { short: 'w', takes: 'format' },
+  verbose: { short: 'v', takes: 'flag' },
+  'trace-time': { takes: 'flag' },
+  ssl: { takes: 'flag' },
+  version: { short: 'V', takes: 'flag' },
+};
+const CURL_READ_SHORT: Record<string, string> = Object.fromEntries(
+  Object.entries(CURL_READ_OPTIONS).flatMap(([long, spec]) =>
+    spec.short === undefined ? [] : [[spec.short, long]],
+  ),
+);
+const CURL_READ_METHODS = ['GET', 'HEAD', 'OPTIONS'];
+
+/** Why a read-only curl's items fall outside `CURL_READ_OPTIONS`, or `null`. Every item that is
+ *  not an operand (a url, or a param) is an option on the list, read with its value. */
+function curlReadProblem(rest: readonly string[]): string | null {
+  const listed = Object.keys(CURL_READ_OPTIONS)
+    .map((name) => `--${name}`)
+    .join(' ');
+  const off = (item: string): string =>
+    `passes curl ${item}, which is not one of the options a read-only curl takes (${listed})`;
+  const badValue = (item: string, takes: CurlTakes, value: string | undefined): string | null => {
+    if (takes === 'flag' || takes === 'value') {
+      return null;
+    }
+    if (value === undefined || SLOT.test(value)) {
+      return `passes curl ${item} with ${value === undefined ? 'no value' : 'a param as its value'}; a read-only curl's ${item} value is written into the definition`;
+    }
+    if (takes === 'header' && value.startsWith('@')) {
+      return `passes curl ${item} ${value}, which reads headers from a file`;
+    }
+    if (takes === 'method' && !CURL_READ_METHODS.includes(value)) {
+      return `passes curl ${item} ${value}; a read-only curl requests only ${CURL_READ_METHODS.join(', ')}`;
+    }
+    if (takes === 'format' && (value.startsWith('@') || /%[A-Za-z]/.test(value))) {
+      return `passes curl ${item} ${value}, a format read from a file or calling a %name{} function (%output{ writes a file)`;
+    }
+    return null;
+  };
+  for (let index = 0; index < rest.length; index += 1) {
+    const item = rest[index] ?? '';
+    if (item === '--') {
+      return null;
+    }
+    if (!item.startsWith('-')) {
+      continue;
+    }
+    if (item.startsWith('--')) {
+      const name = item.slice(2);
+      const spec = Object.hasOwn(CURL_READ_OPTIONS, name) ? CURL_READ_OPTIONS[name] : undefined;
+      if (spec === undefined) {
+        return off(item);
+      }
+      if (spec.takes !== 'flag') {
+        index += 1;
+      }
+      const problem = badValue(item, spec.takes, spec.takes === 'flag' ? '' : rest[index]);
+      if (problem !== null) {
+        return problem;
+      }
+      continue;
+    }
+    if (item.length < 2) {
+      return off(item);
+    }
+    for (let at = 1; at < item.length; at += 1) {
+      const letter = item[at] ?? '';
+      const long = Object.hasOwn(CURL_READ_SHORT, letter) ? CURL_READ_SHORT[letter] : undefined;
+      const spec = long === undefined ? undefined : CURL_READ_OPTIONS[long];
+      if (spec === undefined) {
+        return off(`-${letter}`);
+      }
+      if (spec.takes === 'flag') {
+        continue;
+      }
+      const glued = item.slice(at + 1);
+      if (glued === '') {
+        index += 1;
+      }
+      const problem = badValue(`-${letter}`, spec.takes, glued === '' ? rest[index] : glued);
+      if (problem !== null) {
+        return problem;
+      }
+      break;
+    }
+  }
+  return null;
+}
 
 /** Per program, why the items after it write (decision D2), or `null`. Long options are matched
  *  as getopt_long reads them, abbreviations included, an exact spelling of another option first. */
@@ -1630,50 +1744,7 @@ const WRITES_WITH: Record<string, (rest: readonly string[]) => string | null> = 
       ? 'writes its output to the file its second operand names (uniq INPUT OUTPUT)'
       : null;
   },
-  curl: (rest) => {
-    const item = rest.find(
-      (entry) =>
-        (!entry.startsWith('--') && shortOptionIn(entry, 'oO')) ||
-        ['output', 'remote-name', 'remote-name-all'].some((option) =>
-          abbreviates(entry, option, ['output-dir']),
-        ),
-    );
-    if (item !== undefined) {
-      return `writes the response to a file (curl ${item})`;
-    }
-    const config = rest.find(
-      (entry) =>
-        (!entry.startsWith('--') && shortOptionIn(entry, 'K')) || abbreviates(entry, 'config'),
-    );
-    if (config !== undefined) {
-      return `reads options from a file, which can name a file to write (curl ${config})`;
-    }
-    const writer = rest.find(
-      (entry) =>
-        (!entry.startsWith('--') && shortOptionIn(entry, 'DcT')) ||
-        CURL_FILE_WRITERS.some((option) => abbreviates(entry, option, ['cookie', 'ssl'])),
-    );
-    if (writer !== undefined) {
-      return `writes a file (curl ${writer})`;
-    }
-    for (let index = 0; index < rest.length; index += 1) {
-      const entry = rest[index] ?? '';
-      const short = !entry.startsWith('--') && shortOptionIn(entry, 'w');
-      if (!short && !abbreviates(entry, 'write-out')) {
-        continue;
-      }
-      const attached = short
-        ? entry.slice(entry.indexOf('w') + 1)
-        : entry.includes('=')
-          ? entry.slice(entry.indexOf('=') + 1)
-          : '';
-      const format = attached === '' ? (rest[index + 1] ?? '') : attached;
-      if (format.startsWith('@') || format.includes('%output{')) {
-        return `writes a file or reads its format from one (curl ${entry} ${format})`;
-      }
-    }
-    return null;
-  },
+  curl: curlReadProblem,
   gzip: compressorWrites('gzip'),
   gunzip: compressorWrites('gunzip'),
   xz: compressorWrites('xz'),
@@ -2514,19 +2585,26 @@ function execRemote(def: ExecDef, values: Map<string, string>): string {
       `{ printf '%s %s %s\\n' ${PATH_WRITABLE} ${shq(param.name)} ${component} >&2; exit ${GUARD_EXIT}; }`;
     lines.push(
       'set -f',
-      `tu=$(${inPlace}id -u ${target}) && tg=$(${inPlace}id -G ${target}) || ${writable(pathParams[0] as ParamDef, "'(the target user: id failed)'")}`,
-      'sole=; case "$tg" in *\' \'*) ;; *) sole=$tg ;; esac',
+      `tu=$(${inPlace}id -u ${target}) || ${writable(pathParams[0] as ParamDef, "'(the target user: id failed)'")}`,
+      'gt() {',
+      `  e=$(${inPlace}getent group "$1" 2>/dev/null) && [ -n "$e" ] || return 1`,
+      '  o=$IFS; IFS=,',
+      `  for w in \${e##*:}; do [ "$w" = ${target} ] || { IFS=$o; return 1; }; done`,
+      '  IFS=$o',
+      `  p=$(${inPlace}getent passwd 2>/dev/null) || return 1`,
+      `  printf '%s\\n' "$p" | while IFS=: read -r w x u g x; do [ "$g" != "$1" ] || [ "$u" = "$tu" ] || exit 1; done`,
+      '}',
       'ck() {',
       `  if m=$(${inPlace}ls -ldn -- "$1" 2>/dev/null); then :; else`,
       '    [ -n "$pm" ] || return 1',
-      '    case "$pm" in ?????????[xt]*) ;; ??????[xs]*) [ -n "$sole" ] && [ "$pg" = "$sole" ] && return 2 ;; *) return 2 ;; esac',
+      '    case "$pm" in ?????????[xt]*) ;; ??????[xs]*) gt "$pg" && return 2 ;; *) return 2 ;; esac',
       `    m=$(${asUser} ls -ldn -- "$1" 2>/dev/null) || return 1`,
       '  fi',
       '  set -- $m',
       '  pm=$1; pg=$4',
       '  case "$1" in ????????w*|??????????+*) return 1 ;; esac',
       '  [ "$3" = 0 ] || [ "$3" = "$tu" ] || return 1',
-      '  case "$1" in ?????w*) [ -n "$sole" ] && [ "$4" = "$sole" ] || return 1 ;; esac',
+      '  case "$1" in ?????w*) gt "$4" || return 1 ;; esac',
       '}',
     );
     pathParams.forEach((param, index) => {
@@ -2628,7 +2706,12 @@ function buildExec(ctx: OpContext, command: 'run' | 'change'): string {
     );
   }
   checkPolicy(def, ctx.alias);
-  return execRemote(def, readParamValues(ctx, def, ctx.alias));
+  const at = wrappedProgram(def.argv).at;
+  const argv =
+    !def.mutating && programName(def.argv[at] ?? '') === 'curl'
+      ? [...def.argv.slice(0, at + 1), '-q', ...def.argv.slice(at + 1)]
+      : def.argv;
+  return execRemote({ ...def, argv }, readParamValues(ctx, def, ctx.alias));
 }
 
 /** The guard's refusal, read off its marker: the path never reached the declared command. */
@@ -2651,7 +2734,7 @@ function refineGuardError(commandStderr: string, error: ErrorInfo): ErrorInfo | 
       'VALIDATION_ERROR',
       `--param ${writable[1]}: ${writable[2]} on the resolved path can be changed by a user other than the one sudo runs the program as (owner not root or that user, group- or world-writable, or an ACL), or cannot be listed; the command did not run`,
       {
-        hint: "A human makes each directory from / to the file, and the file, owned by root or the target user and writable by no one else (group-writable only by the target user's sole group). Where the login user cannot list a directory, the host's sudoers needs ls for that user.",
+        hint: "A human makes each directory from / to the file, and the file, owned by root or the target user and writable by no one else (group-writable only by a group no one but the target user is in, by getent group and getent passwd). Where the login user cannot list a directory, the host's sudoers needs ls for that user.",
       },
     );
   }
