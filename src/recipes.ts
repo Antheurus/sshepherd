@@ -1806,9 +1806,12 @@ const COMMAND_LEAD_WORDS = new Set([
 interface CommandRunner {
   valueOptions: string[];
   leadingWords: number;
+  programOptions?: string[];
+  dropsLeadingWords?: string[];
 }
 
 const NO_OPTION_VALUES: CommandRunner = { valueOptions: [], leadingWords: 0 };
+const SU_VALUE_OPTIONS = ['-g', '--group', '-G', '--supp-group', '-w', '--whitelist-environment'];
 const COMMAND_RUNNERS = new Map<string, CommandRunner>(
   Object.entries({
     '.': NO_OPTION_VALUES,
@@ -1839,30 +1842,347 @@ const COMMAND_RUNNERS = new Map<string, CommandRunner>(
     },
     stdbuf: { valueOptions: ['-i', '--input', '-o', '--output', '-e', '--error'], leadingWords: 0 },
     env: {
-      valueOptions: ['-u', '--unset', '-C', '--chdir', '-S', '--split-string'],
+      valueOptions: ['-u', '--unset', '-C', '--chdir'],
+      leadingWords: 0,
+      programOptions: ['-S', '--split-string'],
+    },
+    flock: {
+      valueOptions: ['-w', '--wait', '--timeout', '-E', '--conflict-exit-code'],
+      leadingWords: 1,
+    },
+    chroot: { valueOptions: ['--userspec', '--groups'], leadingWords: 1 },
+    doas: { valueOptions: ['-a', '-C', '-u'], leadingWords: 0 },
+    ionice: {
+      valueOptions: [
+        '-c',
+        '--class',
+        '-n',
+        '--classdata',
+        '-p',
+        '--pid',
+        '-P',
+        '--pgid',
+        '-u',
+        '--uid',
+      ],
+      leadingWords: 0,
+    },
+    unshare: {
+      valueOptions: [
+        '-S',
+        '--setuid',
+        '-G',
+        '--setgid',
+        '-R',
+        '--root',
+        '-w',
+        '--wd',
+        '--map-user',
+        '--map-group',
+        '--map-users',
+        '--map-groups',
+        '--propagation',
+        '--setgroups',
+        '--monotonic',
+        '--boottime',
+      ],
+      leadingWords: 0,
+    },
+    nsenter: {
+      valueOptions: ['-t', '--target', '-S', '--setuid', '-G', '--setgid'],
+      leadingWords: 0,
+    },
+    taskset: { valueOptions: [], leadingWords: 1 },
+    chrt: {
+      valueOptions: ['-T', '--sched-runtime', '-P', '--sched-period', '-D', '--sched-deadline'],
+      leadingWords: 1,
+    },
+    su: { valueOptions: SU_VALUE_OPTIONS, leadingWords: 1, programOptions: ['-s', '--shell'] },
+    runuser: {
+      valueOptions: [...SU_VALUE_OPTIONS, '-u', '--user'],
+      leadingWords: 1,
+      programOptions: ['-s', '--shell'],
+      dropsLeadingWords: ['-u', '--user'],
+    },
+    setpriv: {
+      valueOptions: [
+        '--reuid',
+        '--regid',
+        '--ruid',
+        '--rgid',
+        '--euid',
+        '--egid',
+        '--groups',
+        '--inh-caps',
+        '--ambient-caps',
+        '--bounding-set',
+        '--securebits',
+        '--pdeathsig',
+        '--selinux-label',
+        '--apparmor-profile',
+        '--landlock-access',
+        '--landlock-rule',
+        '--seccomp-filter',
+      ],
       leadingWords: 0,
     },
   }),
 );
+/** `docker exec|run` and `docker compose exec|run`: the word after the container, image or
+ *  service is the program. Option lists are the value-taking options of docker 29's `--help`. */
+const DOCKER_GLOBAL_VALUE_OPTIONS = [
+  '--config',
+  '-c',
+  '--context',
+  '-H',
+  '--host',
+  '-l',
+  '--log-level',
+  '--tlscacert',
+  '--tlscert',
+  '--tlskey',
+];
+const COMPOSE_GLOBAL_VALUE_OPTIONS = [
+  '--ansi',
+  '--env-file',
+  '-f',
+  '--file',
+  '--parallel',
+  '--profile',
+  '--progress',
+  '--project-directory',
+  '-p',
+  '--project-name',
+];
+const CONTAINER_RUNNERS = new Map<string, CommandRunner>(
+  Object.entries({
+    'docker exec': {
+      valueOptions: [
+        '--detach-keys',
+        '-e',
+        '--env',
+        '--env-file',
+        '-u',
+        '--user',
+        '-w',
+        '--workdir',
+      ],
+      leadingWords: 1,
+    },
+    'docker run': {
+      valueOptions: [
+        '--add-host',
+        '--annotation',
+        '-a',
+        '--attach',
+        '--blkio-weight',
+        '--blkio-weight-device',
+        '--cap-add',
+        '--cap-drop',
+        '--cgroup-parent',
+        '--cgroupns',
+        '--cidfile',
+        '--cpu-period',
+        '--cpu-quota',
+        '--cpu-rt-period',
+        '--cpu-rt-runtime',
+        '-c',
+        '--cpu-shares',
+        '--cpus',
+        '--cpuset-cpus',
+        '--cpuset-mems',
+        '--detach-keys',
+        '--device',
+        '--device-cgroup-rule',
+        '--device-read-bps',
+        '--device-read-iops',
+        '--device-write-bps',
+        '--device-write-iops',
+        '--dns',
+        '--dns-option',
+        '--dns-search',
+        '--domainname',
+        '-e',
+        '--env',
+        '--env-file',
+        '--expose',
+        '--group-add',
+        '--health-cmd',
+        '--health-interval',
+        '--health-retries',
+        '--health-start-interval',
+        '--health-start-period',
+        '--health-timeout',
+        '-h',
+        '--hostname',
+        '--ip',
+        '--ip6',
+        '--ipc',
+        '--isolation',
+        '-l',
+        '--label',
+        '--label-file',
+        '--link',
+        '--link-local-ip',
+        '--log-driver',
+        '--log-opt',
+        '--mac-address',
+        '-m',
+        '--memory',
+        '--memory-reservation',
+        '--memory-swap',
+        '--memory-swappiness',
+        '--mount',
+        '--name',
+        '--network',
+        '--network-alias',
+        '--oom-score-adj',
+        '--pid',
+        '--pids-limit',
+        '--platform',
+        '-p',
+        '--publish',
+        '--pull',
+        '--restart',
+        '--runtime',
+        '--security-opt',
+        '--shm-size',
+        '--stop-signal',
+        '--stop-timeout',
+        '--storage-opt',
+        '--sysctl',
+        '--tmpfs',
+        '--ulimit',
+        '-u',
+        '--user',
+        '--userns',
+        '--uts',
+        '-v',
+        '--volume',
+        '--volume-driver',
+        '--volumes-from',
+        '-w',
+        '--workdir',
+      ],
+      leadingWords: 1,
+      programOptions: ['--entrypoint'],
+    },
+    'compose exec': {
+      valueOptions: ['-e', '--env', '--index', '-u', '--user', '-w', '--workdir'],
+      leadingWords: 1,
+    },
+    'compose run': {
+      valueOptions: [
+        '--cap-add',
+        '--cap-drop',
+        '-e',
+        '--env',
+        '--env-from-file',
+        '-l',
+        '--label',
+        '--name',
+        '-p',
+        '--publish',
+        '--pull',
+        '-u',
+        '--user',
+        '-v',
+        '--volume',
+        '-w',
+        '--workdir',
+      ],
+      leadingWords: 1,
+      programOptions: ['--entrypoint'],
+    },
+  }),
+);
+const FIND_EXEC_ACTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
-/** The param standing where a simple command's program name is read (its first word, or the one
- *  after a `COMMAND_RUNNERS` command and its options), or null. */
+/** The `exec`/`run` runner a `docker` or `docker-compose` command reaches past its global
+ *  options and `compose`/`container` words, and the index of the word after it. */
+function containerRunner(
+  name: string,
+  words: string[],
+  start: number,
+): { runner: CommandRunner; next: number } | null {
+  let compose = name === 'docker-compose';
+  let grouped = false;
+  for (let at = start; at < words.length; at += 1) {
+    const word = words[at] as string;
+    if (word.startsWith('-')) {
+      const globals = compose ? COMPOSE_GLOBAL_VALUE_OPTIONS : DOCKER_GLOBAL_VALUE_OPTIONS;
+      at += globals.includes(word) ? 1 : 0;
+      continue;
+    }
+    if (!compose && !grouped && (word === 'compose' || word === 'container')) {
+      compose = word === 'compose';
+      grouped = true;
+      continue;
+    }
+    const runner = CONTAINER_RUNNERS.get(`${compose ? 'compose' : 'docker'} ${word}`);
+    return runner === undefined ? null : { runner, next: at + 1 };
+  }
+  return null;
+}
+
+/** The param standing where a command runs a program it names in its own words: after
+ *  `find -exec|-execdir|-ok|-okdir`, or after `kubectl exec ... --`. */
+function nestedProgramParam(name: string, rest: string[]): string | null {
+  if (name === 'find') {
+    for (let at = 0; at < rest.length; at += 1) {
+      if (FIND_EXEC_ACTIONS.has(rest[at] as string)) {
+        const param = commandPositionParam(rest.slice(at + 1));
+        if (param !== null) {
+          return param;
+        }
+      }
+    }
+  }
+  if (name === 'kubectl' && rest.includes('exec')) {
+    const dashes = rest.indexOf('--', rest.indexOf('exec'));
+    return dashes === -1 ? null : commandPositionParam(rest.slice(dashes + 1));
+  }
+  return null;
+}
+
+/** The param standing where a simple command's program name is read (its first word, the one
+ *  after a `COMMAND_RUNNERS` or `CONTAINER_RUNNERS` command and its options, the value of a
+ *  program option such as `su -s`, or a `nestedProgramParam` position), or null. */
 function commandPositionParam(words: string[]): string | null {
   let runner: CommandRunner | null = null;
   let leadingLeft = 0;
-  let skipValue = false;
-  for (const word of words) {
+  let pending: 'value' | 'program' | null = null;
+  for (let at = 0; at < words.length; at += 1) {
+    const word = words[at] as string;
+    const param = PARAM_IN_WORD.exec(word)?.[1];
+    if (pending !== null) {
+      const programValue = pending === 'program';
+      pending = null;
+      if (programValue && param !== undefined) {
+        return param;
+      }
+      continue;
+    }
     if (ASSIGNMENT_WORD.test(word) || (runner === null && COMMAND_LEAD_WORDS.has(word))) {
       continue;
     }
     if (runner !== null) {
-      if (skipValue) {
-        skipValue = false;
-        continue;
-      }
       if (word.startsWith('-')) {
-        skipValue = runner.valueOptions.includes(word);
+        const programOption = runner.programOptions?.find(
+          (option) =>
+            word === option || word.startsWith(option.startsWith('--') ? `${option}=` : option),
+        );
+        if (programOption === word) {
+          pending = 'program';
+        } else if (programOption !== undefined && param !== undefined) {
+          return param;
+        } else if (runner.valueOptions.includes(word)) {
+          pending = 'value';
+        }
+        if (runner.dropsLeadingWords?.includes(word)) {
+          leadingLeft = 0;
+        }
         continue;
       }
       if (leadingLeft > 0) {
@@ -1870,16 +2190,21 @@ function commandPositionParam(words: string[]): string | null {
         continue;
       }
     }
-    const param = PARAM_IN_WORD.exec(word)?.[1];
     if (param !== undefined) {
       return param;
     }
-    runner = COMMAND_RUNNERS.get(word.slice(word.lastIndexOf('/') + 1)) ?? null;
+    const name = word.slice(word.lastIndexOf('/') + 1);
+    const container =
+      name === 'docker' || name === 'docker-compose' ? containerRunner(name, words, at + 1) : null;
+    if (container !== null) {
+      at = container.next - 1;
+    }
+    runner = container?.runner ?? COMMAND_RUNNERS.get(name) ?? null;
     if (runner === null) {
-      return null;
+      return nestedProgramParam(name, words.slice(at + 1));
     }
     leadingLeft = runner.leadingWords;
-    skipValue = false;
+    pending = null;
   }
   return null;
 }
@@ -1906,7 +2231,7 @@ function reparseReason(words: string[]): string | null {
       return 'runs a command named by an expansion with -c';
     }
     if (
-      (name === 'su' || name === 'runuser') &&
+      (name === 'su' || name === 'runuser' || name === 'flock' || name === 'script') &&
       (runsFlag || rest.some((next) => next === '--command' || next.startsWith('--command=')))
     ) {
       return `runs ${name} -c`;
@@ -1946,11 +2271,13 @@ function checkShellPlacement(parts: TemplatePart[], where: string, leadWords: st
   const commands: string[][] = [[...leadWords]];
   const savedWords: string[] = [];
   let word = '';
+  let inWord = false;
   const endWord = (): void => {
     if (word !== '') {
       (commands[commands.length - 1] as string[]).push(word);
     }
     word = '';
+    inWord = false;
   };
   const endCommand = (): void => {
     endWord();
@@ -1959,6 +2286,7 @@ function checkShellPlacement(parts: TemplatePart[], where: string, leadWords: st
   const enterCommand = (kind: 'cmdsub' | 'backtick'): void => {
     savedWords.push(`${word}$`);
     word = '';
+    inWord = false;
     commands.push([]);
     frames.push({ kind, depth: 0 });
   };
@@ -1966,6 +2294,7 @@ function checkShellPlacement(parts: TemplatePart[], where: string, leadWords: st
     endCommand();
     frames.pop();
     word = savedWords.pop() ?? '';
+    inWord = true;
   };
 
   for (let i = 0; i < cells.length; i += 1) {
@@ -1978,6 +2307,7 @@ function checkShellPlacement(parts: TemplatePart[], where: string, leadWords: st
         );
       }
       word += `${PARAM_MARK}${cell.param}${PARAM_MARK_END}`;
+      inWord = true;
       continue;
     }
     const frame = frames[frames.length - 1];
@@ -1998,10 +2328,12 @@ function checkShellPlacement(parts: TemplatePart[], where: string, leadWords: st
         refuse(`has a backslash right before \${${next.param}}, which would escape its quoting`);
       }
       word += next;
+      inWord ||= next !== '\n';
       i += 1;
       continue;
     }
     if (cell === '$') {
+      inWord = true;
       if (next !== undefined && typeof next !== 'string') {
         refuse(`has a $ right before \${${next.param}}, which would change how its value is read`);
       }
@@ -2034,6 +2366,7 @@ function checkShellPlacement(parts: TemplatePart[], where: string, leadWords: st
         frames.pop();
       } else {
         frames.push({ kind: 'dq', depth: 0 });
+        inWord = true;
       }
       continue;
     }
@@ -2043,6 +2376,7 @@ function checkShellPlacement(parts: TemplatePart[], where: string, leadWords: st
     }
     if (cell === "'") {
       frames.push({ kind: 'sq', depth: 0 });
+      inWord = true;
       continue;
     }
     if (frame?.kind === 'brace') {
@@ -2067,6 +2401,20 @@ function checkShellPlacement(parts: TemplatePart[], where: string, leadWords: st
       word += cell;
       continue;
     }
+    if (cell === '#' && !inWord) {
+      while (
+        i + 1 < cells.length &&
+        cells[i + 1] !== '\n' &&
+        !(frame?.kind === 'backtick' && cells[i + 1] === '`')
+      ) {
+        i += 1;
+        const skipped = cells[i] as string | { param: string };
+        if (typeof skipped !== 'string') {
+          refuse(`has \${${skipped.param}} inside a # comment, where the shell never reads it`);
+        }
+      }
+      continue;
+    }
     if (frame?.kind === 'cmdsub' && cell === ')' && frame.depth === 0) {
       leaveCommand();
       continue;
@@ -2083,6 +2431,7 @@ function checkShellPlacement(parts: TemplatePart[], where: string, leadWords: st
       endCommand();
     } else {
       word += cell;
+      inWord = true;
     }
   }
   const open = frames[frames.length - 1];

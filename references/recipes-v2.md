@@ -104,19 +104,42 @@ unquoted word:
 | `printf '%s' "a b" ${tag}` (quotes elsewhere) | `echo \${tag}`: a `\` or `$` right before `${name}` |
 | `bash ./deploy.sh ${tag}` (a script file) | an unterminated quote, or a heredoc / here-string (`<<`) in the same `run` |
 
-A param never names the program to run. `${name}` in command position is refused at load: the
-first word of a simple command (the start of `run`, after `;`, `&&`, `||`, `|`, `(`, `then`, `do`,
-`else`, `!`, past any `NAME=value` assignments), and the word after `.`, `source`, `exec`, `command`,
-`env`, `nohup`, `nice` (`-n N`), `timeout` (and its duration), `sudo` (`-n`, `-u U`), `stdbuf` or `setsid` and
-their options. `${v} args`, `x; ${v}`, `. ${v}`, `exec ${v}`, `nice -n 5 ${v}` and `timeout 5 ${v}` refuse; `xargs`
-is refused earlier, as a command that re-parses its arguments; `echo ${v}`, `timeout 5 echo ${v}` and
+Comments are read the way the shell reads them: an unquoted `#` that starts a word (at the start
+of a line, or after a space, tab, `;`, `&`, `|`, `(`, `)`, `<` or `>`) begins a comment to the end
+of the line (inside backticks, to the closing backtick), so a quote in `# it's the warm-up` opens
+nothing. A `#` inside a word (`a#b`), inside quotes, after a `\` or in `$#` / `$${#X}` is text. A
+`${name}` inside a comment is refused: the shell never reads it, so it can only mislead.
+
+A param may not stand where the shell, or one of the runners below, takes the word as a program to
+run; that is refused at load. The shell positions are the first word of a simple command (the start
+of `run`, after a newline, `;`, `&&`, `||`, `|`, `&`, `(`, `then`, `do`, `else`, `!`, past any `NAME=value`
+assignments). The runners, each skipping its own options, the values of the options listed, and the
+plain words named before the program:
+
+| Runner | The program is the word after |
+|---|---|
+| `.` `source` `exec` `command` `nohup` `setsid` `doas` (`-a` `-C` `-u`) `nice` (`-n`) `stdbuf` (`-i` `-o` `-e`) `env` (`-u` `-C`) `ionice` (`-c` `-n` `-p` `-P` `-u`) `unshare` (`-S` `-G` `-R` `-w` `--map-user` `--map-group` `--map-users` `--map-groups` `--propagation` `--setgroups` `--monotonic` `--boottime`) `nsenter` (`-t` `-S` `-G`) `setpriv` (`--reuid` `--regid` `--ruid` `--rgid` `--euid` `--egid` `--groups` `--inh-caps` `--ambient-caps` `--bounding-set` `--securebits` `--pdeathsig` `--selinux-label` `--apparmor-profile` `--landlock-access` `--landlock-rule` `--seccomp-filter`) `sudo` (`-u` `-g` `-h` `-p` `-C` `-D` `-r` `-t` `-T`) | the options |
+| `timeout` (`-s` `-k`), `flock` (`-w` `-E`), `chroot` (`--userspec` `--groups`), `taskset`, `chrt` (`-T` `-P` `-D`) | the options and one word: the duration, lock file, new root, mask or priority |
+| `su`, `runuser` (`-g` `-G` `-w`) | the options and the user; `runuser -u U` takes no user word |
+| `find` | each `-exec`, `-execdir`, `-ok`, `-okdir` |
+| `docker exec`, `docker container exec`, `docker run`, `docker compose exec`/`run`, `docker-compose exec`/`run` (each with its value-taking options from docker 29 `--help`, after the docker or compose global options) | the container, image or service |
+| `kubectl exec` | `--` |
+
+An option whose value is itself the program counts too: `su -s`/`runuser -s` (`--shell`), `env -S`
+(`--split-string`), and `docker run`/`compose run` `--entrypoint`, as a separate word or attached
+(`--shell=${v}`). Runners chain (`flock /tmp/l nice -n 5 ${v}`, `find . -exec sudo ${v} {} +`).
+So `${v} args`, `x; ${v}`, `. ${v}`, `nice -n 5 ${v}`, `timeout 5 ${v}`, `flock /tmp/l ${v}`,
+`find . -exec ${v} {} +`, `docker exec api ${v}`, `kubectl exec pod -- ${v}` and the compose run
+`exec -T api ${v}` refuse, while `echo ${v}`, `timeout 5 echo ${v}`, `find . -name ${v}`,
+`docker exec -e A=${v} api echo x`, `docker run --name ${v} img echo x` and
 `IMAGE_TAG=${v} docker compose up` load. A `compose` run is read after `docker compose`, so
-`up -d ${services}` loads.
+`up -d ${services}` loads. A program not listed here is not followed: `${name}` after it is an
+argument.
 
 A param must never reach a nested shell. A `run` holding a `${name}` is refused when any of its
 commands parses an argument as shell a second time: `sh` `bash` `dash` `ash` `zsh` `ksh` with `-c`
 (or any flag cluster holding `c`, such as `-lc`) or reading its script from stdin
-(`echo ${tag} | sh`), `eval`, `ssh`, `xargs`, `watch`, `su`/`runuser` with `-c`/`--command`,
+(`echo ${tag} | sh`), `eval`, `ssh`, `xargs`, `watch`, `su`/`runuser`/`flock`/`script` with `-c`/`--command`,
 `sudo -s`/`-i`, and a command named by an expansion with `-c` (`$SHELL -c ${tag}`). So
 `sh -c ${tag}`, `sh -c 'printf %s ${tag}'` and `docker compose exec api sh -c ${tag}` all refuse at
 load. Put the logic in a script on the host and pass the value to it as a word. A `run` with no
