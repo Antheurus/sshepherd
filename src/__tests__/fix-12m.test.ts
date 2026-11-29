@@ -21,7 +21,9 @@ import type { Envelope, OpSpec } from '../types.ts';
  * component of its resolved path). Guard rows run the recorded remote line with the local sh
  * against a real scratch tree; only sudo, realpath -e, id and getent are shimmed. Fix N rows
  * (receipt a12m) sit at the end: a group is trusted only when it holds no one but the target user,
- * and a read-only curl takes only the options on its allowlist.
+ * and a read-only curl takes only the options on its allowlist. Fix O rows (receipt a12n) close the
+ * class: a read-only def runs only a program READ_ONLY_PROGRAMS reads and sets only the variables on
+ * READ_ONLY_ENV, and the A10 group walk reads musl's member-less group line.
  */
 
 const ALIAS = 'web-f12m';
@@ -451,5 +453,160 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
         expect({ code: outcome.code, runs: outcome.runs }).toEqual({ code: 'OK', runs: 1 });
       });
     }
+  });
+
+  describe('fix O: a read-only def runs only programs sshepherd reads, sets only listed variables', () => {
+    for (const argv of [
+      ['cat', '/etc/hostname'],
+      ['tail', '-n', '50', '/var/log/syslog'],
+      ['head', '-c', '100', '/etc/hostname'],
+      ['grep', '-r', 'x', '/srv'],
+      ['ls', '-la', '/srv'],
+      ['stat', '/srv'],
+      ['df', '-h'],
+      ['du', '-sh', '/srv'],
+      ['ps', 'aux'],
+      ['ss', '-tlnp'],
+      ['journalctl', '-u', 'cron', '-n', '50', '--no-pager'],
+      ['systemctl', 'status', 'cron'],
+      ['docker', 'ps'],
+      ['docker', 'logs', '--tail', '5', 'app'],
+      ['docker', 'inspect', 'app'],
+      ['git', '-C', '/opt/app', 'log', '-n', '1'],
+      ['curl', '-s', 'https://example.org/'],
+      ['wc', '-l', '/etc/hostname'],
+      ['sort', '/etc/hostname'],
+      ['uniq', '-c', '/etc/hostname'],
+      ['find', '/srv', '-name', 'x', '-print'],
+      ['sed', '-n', '-e', '1,5p', '/etc/hostname'],
+      ['hostname'],
+      ['env'],
+      ['sudo', '-n', '-l'],
+      ['nice', '-n', '10', 'du', '-sh', '/srv'],
+      ['timeout', '5', 'cat', '/etc/hostname'],
+      ['env', 'LC_ALL=C', 'TZ=UTC', 'PAGER=cat', 'ls', '/srv'],
+      ['sudo', '-n', 'LANG=C', 'cat', '/etc/hostname'],
+    ]) {
+      test(`runs: ${argv.join(' ')}`, async () => {
+        const outcome = await drive(argv);
+        expect({ code: outcome.code, message: outcome.message, runs: outcome.runs }).toEqual({
+          code: 'OK',
+          message: '',
+          runs: 1,
+        });
+      });
+    }
+
+    for (const [argv, named] of [
+      [['ionice', '-c3', 'sort', '-o', '/tmp/x', '/etc/hostname'], 'ionice'],
+      [['flock', '/tmp/l', 'gzip', '/tmp/x'], 'flock'],
+      [['taskset', '1', 'curl', '-o', '/tmp/x', 'https://example.org/'], 'taskset'],
+      [['timeout', '5', 'ionice', 'curl', '-s', 'https://example.org/'], 'ionice'],
+      [['/opt/app/bin/report'], '/opt/app/bin/report'],
+      [['php', 'artisan', 'route:list', '-r'], 'php'],
+      [['constructor', 'toString'], 'constructor'],
+      [
+        ['env', '--', 'SSLKEYLOGFILE=/tmp/k', 'curl', '-s', 'https://example.org/'],
+        'SSLKEYLOGFILE=/tmp/k',
+      ],
+    ] as const) {
+      test(`refused, naming ${named}: ${argv.join(' ')}`, async () => {
+        const outcome = await drive([...argv]);
+        expect({ code: outcome.code, runs: outcome.runs }).toEqual({
+          code: 'VALIDATION_ERROR',
+          runs: 0,
+        });
+        expect(outcome.message).toContain(
+          `runs ${named}, which is not a program sshepherd reads for writers`,
+        );
+      });
+    }
+
+    test('php behind rule A7 still passes A7, then is refused as unread', async () => {
+      const outcome = await drive(
+        ['php', 'artisan', '{p}'],
+        { p: 'type = "enum"\nvalues = ["migrate:status"]' },
+        ['p=migrate:status'],
+      );
+      expect(outcome.code).toBe('VALIDATION_ERROR');
+      expect(outcome.message).toContain('runs php, which is not a program sshepherd reads');
+    });
+
+    for (const [argv, name] of [
+      [['env', 'SSLKEYLOGFILE=/tmp/k', 'curl', '-s', 'https://example.org/'], 'SSLKEYLOGFILE'],
+      [['env', 'CURL_HOME=/tmp', 'curl', '-s', 'https://example.org/'], 'CURL_HOME'],
+      [['env', 'HOME=/tmp', 'curl', '-s', 'https://example.org/'], 'HOME'],
+      [['env', 'XDG_CONFIG_HOME=/tmp', 'curl', '-s', 'https://example.org/'], 'XDG_CONFIG_HOME'],
+      [['env', 'LD_PRELOAD=/tmp/x.so', 'cat', '/etc/hostname'], 'LD_PRELOAD'],
+      [['env', 'PATH=/tmp', 'cat', '/etc/hostname'], 'PATH'],
+      [['env', 'GIT_DIR=/tmp', 'cat', '/etc/hostname'], 'GIT_DIR'],
+      [['env', 'PAGER=less', 'systemctl', 'status', 'cron'], 'PAGER=less'],
+      [['sudo', 'SSLKEYLOGFILE=/tmp/k', 'curl', '-s', 'https://example.org/'], 'SSLKEYLOGFILE'],
+      [['nice', 'env', 'LC_ALL=C', 'HOME=/tmp', 'ls'], 'HOME'],
+    ] as const) {
+      test(`refused, naming ${name}: ${argv.join(' ')}`, async () => {
+        const outcome = await drive([...argv]);
+        expect({ code: outcome.code, runs: outcome.runs }).toEqual({
+          code: 'VALIDATION_ERROR',
+          runs: 0,
+        });
+        expect(outcome.message).toContain(`sets ${name} for the program it runs`);
+      });
+    }
+
+    test('the refusal carries the mutating / allow_shell hint, and allow_shell lifts it', async () => {
+      const path = join(execDir, `${ALIAS}.toml`);
+      writeFileSync(
+        path,
+        '[w]\nargv = ["ionice", "-c3", "cat", "/etc/hostname"]\nmutating = false\n',
+      );
+      chmodSync(path, 0o600);
+      const runner: SshRunner = async (args) => ({
+        code: 0,
+        stdout: args.includes('timeout') ? 'ran\n' : 'hostname 10.0.0.9\n',
+        stderr: '',
+        timedOut: false,
+      });
+      const run = (): Promise<Envelope<unknown>> =>
+        executeOp(
+          getOp('exec', 'run') as OpSpec,
+          { alias: ALIAS, args: { name: 'w', param: '[]' } },
+          {
+            transport: { runner },
+            sshConfigPath: join(scratch, 'ssh_config'),
+            auditLogPath: join(scratch, 'audit.jsonl'),
+          },
+        );
+      const refused = await run();
+      expect(refused.error?.hint).toContain(
+        'set mutating = true, or allow_shell, if this def is meant to change something',
+      );
+      writeFileSync(
+        path,
+        '[w]\nargv = ["ionice", "-c3", "cat", "/etc/hostname"]\nmutating = false\nallow_shell = true\n',
+      );
+      chmodSync(path, 0o600);
+      expect((await run()).error).toBeNull();
+    });
+
+    test('A10 on musl: a group line with no trailing member field is trusted when empty', async () => {
+      chmodSync(join(root, 'sub'), 0o775);
+      try {
+        const gid = spawnSync('/usr/bin/id', ['-g'], { encoding: 'utf8' }).stdout.trim();
+        const outcome = await drive(
+          ['sudo', '-n', '-u', 'svc', 'cat', '{f}'],
+          { f: pathUnder(root) },
+          [`f=${join(root, 'sub', 'in.txt')}`],
+        );
+        expect(runLocally(outcome.remote, gid, { F12M_GROUP: `svc:!:${gid}` }).stdout).toBe(
+          'line-under-root\n',
+        );
+        expect(runLocally(outcome.remote, gid, { F12M_GROUP: `svc:!:${gid}:mallory` }).code).toBe(
+          97,
+        );
+      } finally {
+        chmodSync(join(root, 'sub'), 0o755);
+      }
+    });
   });
 });

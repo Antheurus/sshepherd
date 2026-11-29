@@ -126,7 +126,8 @@ function writeStubs(): void {
   }
 }
 
-/** The good definitions every case starts from: an enum param run in a declared container, a path
+/** The good definitions every case starts from: an enum param run in a declared container (php
+ *  runs whatever artisan does, so since fix O a read-only php def opts in with allow_shell), a path
  *  param under one root, a permissive regex param handed to the `argv-echo` stub (a program not on
  *  the data-only list, so its def opts in with allow_shell and only the universal gates refuse), an int
  *  param with a default, and a mutating def taking a container param. */
@@ -136,6 +137,7 @@ function goodDefs(): string {
     'summary = "Read-only artisan commands in the app container"',
     'argv = ["php", "artisan", "{cmd}"]',
     'mutating = false',
+    'allow_shell = true',
     'container = "app"',
     '[app-artisan.params.cmd]',
     'type = "enum"',

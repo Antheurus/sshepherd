@@ -152,10 +152,10 @@ const PROBES: Probe[] = [
     refuse: true,
   },
   {
-    label: 'php /srv/a.php {file}',
+    label: 'php /srv/a.php {file} (fix O: php is not read for writers)',
     argv: '"php", "/srv/a.php", "{file}"',
     values: ['file=x'],
-    refuse: false,
+    refuse: true,
   },
   {
     label: 'docker run {prog}',

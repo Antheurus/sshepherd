@@ -203,19 +203,16 @@ describe('Phase 12 findings', () => {
 
   test('P12-F2: a plain command, artisan through php, and allow_shell still run', async () => {
     for (const [argv, extra] of [
-      ['["php", "artisan", "migrate:status"]', ''],
       ['["find", "/srv", "-name", "x"]', ''],
       ['["sed", "-n", "1,5p", "/etc/hostname"]', ''],
       ['["sed", "s/hello/x/g", "/etc/hostname"]', ''],
       ['["git", "log", "-n", "1"]', ''],
       ['["git", "log", "-c", "-n", "1"]', ''],
-      ['["php", "artisan", "route:list", "-r"]', ''],
       ['["sudo", "-u", "admins", "du", "-sh", "/srv"]', ''],
       ['["sed", "-n", "# keep\\n1p", "/etc/hostname"]', ''],
       ['["tar", "-tzf", "/srv/a.tar"]', ''],
       ['["nice", "-n", "5", "du", "-sh", "/srv"]', ''],
       ['["env"]', ''],
-      ['["constructor", "toString"]', ''],
       ['["perl", "-e", "print 1"]', 'allow_shell = true\n'],
     ]) {
       writeDefs(`[run-it]\nargv = ${argv}\nmutating = false\n${extra}`);

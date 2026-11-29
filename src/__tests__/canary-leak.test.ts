@@ -546,6 +546,7 @@ function execDefs(): string {
     '[app-artisan]',
     'argv = ["php", "artisan", "{cmd}"]',
     'mutating = false',
+    'allow_shell = true',
     '[app-artisan.params.cmd]',
     'type = "enum"',
     'values = ["migrate:status"]',

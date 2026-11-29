@@ -108,8 +108,6 @@ const ALLOWED: [string, string, string[]][] = [
   ['find {p} -name {q} -print', '"find", "{p}", "-name", "{q}", "-print"', ['p=/etc', 'q=host']],
   ['docker logs --tail 5 {p}', '"docker", "logs", "--tail", "5", "{p}"', ['p=app']],
   ['systemctl status --no-pager {p}', '"systemctl", "status", "--no-pager", "{p}"', ['p=cron']],
-  ['php artisan {p}', '"php", "artisan", "{p}"', ['p=migrate:status']],
-  ['php /srv/a.php {p}', '"php", "/srv/a.php", "{p}"', ['p=x']],
   ['journalctl -u {p} -n 50', '"journalctl", "-u", "{p}", "-n", "50", "--no-pager"', ['p=cron']],
 ];
 

@@ -25,7 +25,8 @@ row names its recipe; param values appear only in the args hash.
 
 A read-only definition runs at the `read` profile on purpose: a `read` session is exactly what named
 exec is meant to replace raw `docker exec` reads for. `mutating = false` is not taken on the author's
-word: a definition declared so whose argv writes is refused when it is checked (see
+word: a definition declared so whose argv writes, or runs a program sshepherd does not read for
+writers, is refused when it is checked (see
 [A read-only definition must not write](#a-read-only-definition-must-not-write-decision-d2)).
 
 ## The definition file
@@ -40,6 +41,7 @@ malformed definition stops every definition of that alias.
 summary = "Read-only artisan commands in the app container"
 argv = ["php", "artisan", "{cmd}"]
 mutating = false
+allow_shell = true                  # php runs whatever artisan does; the human vouches these only read
 container = "myapp"                 # optional: runs as docker exec myapp <argv>
 
 [app-artisan.params.cmd]
@@ -228,9 +230,13 @@ of the resolved path (`/`, each directory down to the file's parent, and the fil
 `ls -ldn` and refuses (`VALIDATION_ERROR` naming the component, the program does not start) any
 component owned by someone other than root or the target user, writable by others, group-writable
 by a group anyone but the target user is in, or carrying an ACL (`+`). A group's members are read
-on the host in the same shell: the names `getent group <gid>` lists, and every user `getent passwd`
-gives that gid as its primary group (compared by uid); a gid getent does not know, a failing or
-missing `getent`, or any member other than the target user means the group is not trusted. The
+on the host in the same shell: the member names of EVERY group entry with that gid (the line
+`getent group <gid>` returns, which proves the gid exists, and every line of `getent group` with no
+key, since `getent group <gid>` stops at the first of two lines sharing a gid), each line read by
+position as `name:password:gid:members` (musl prints `svc:!:1001` with no fourth field when the
+list is empty), and every user `getent passwd` gives that gid as its primary group (compared by
+uid); a gid getent does not know, a failing or missing `getent` (either form), or any member other
+than the target user means the group is not trusted. The
 login user lists first; a component it cannot list is accepted without a look only when its parent
 is searchable by its owner alone or by a trusted group, and is otherwise listed by `sudo [-n] [-u
 <user>] ls -ldn`, so that case needs `ls` in the sudoers, and is refused when neither can list it.
@@ -302,8 +308,40 @@ A definition with `mutating = false` whose argv writes a file or changes the hos
 a param or without. An `allow_shell = true` definition's script is not read for writers: `["sh",
 "-c", "touch /srv/x"]` passes this check, so a human who sets `allow_shell` on a read-only
 definition vouches for what its script does. The program checked is the one argv's wrappers start
-(`nice rm ...`, `sudo rm ...`); behind a program that is neither data-only nor one of those below
-(`ionice`, `flock`, a site's script), any item naming a writer program counts. Writers:
+(`nice rm ...`, `sudo rm ...`).
+
+**Only programs sshepherd reads (fix O).** Without `allow_shell`, a `mutating = false` definition
+runs only one of these programs, alone or after the wrappers `env` `nice` `timeout` `stdbuf`
+`nohup` `xargs` `setsid` `sudo` `doas` `chroot` (read as in
+[Code runners](#code-runners-need-allow_shell)); every other program is refused (`VALIDATION_ERROR`,
+no ssh call, naming it, with "set mutating = true, or allow_shell, if this def is meant to change
+something"), because behind a program sshepherd does not parse (`ionice -c3 curl -o x`, `flock
+/tmp/l sort -o x`, `taskset 1 gzip x`, `php artisan cache:clear`, a site's own script) any writer
+runs unseen. The one table is `READ_ONLY_PROGRAMS` in `src/ops/exec.ts`:
+
+- no option of these writes: `cat` `tac` `head` `tail` `ls` `du` `df` `stat` `wc` `grep` `egrep`
+  `fgrep` `zcat` `md5sum` `sha1sum` `sha256sum` `readlink` `realpath` `echo` `id` `uname` `uptime`
+  `free` `ps` `pgrep` `whoami` `nproc` `sleep` `true`;
+- these are read for the writers listed below: `hostname` (an operand, `-F`/`--file` or
+  `-b`/`--boot` set the host name), `ss` (`-K`/`--kill` and `-D`/`--diag` FILE), `sed` `sort`
+  `journalctl` `find` `tar` `crontab` `git` `uniq` `curl` `gzip` `gunzip` `xz` `unxz` `bzip2`
+  `bunzip2` `zstd` `unzstd` `sysctl` `date` `ip` `systemctl` `docker`.
+
+A wrapper that starts no program (`["env"]`, `["sudo", "-n", "-l"]`) runs. Behind a program not in
+the table, in an `allow_shell = true` definition, any item naming a writer program still counts
+(`ionice -c3 rm ...`).
+
+**Only listed variables (fix O).** Without `allow_shell`, a `NAME=value` that `env` or `sudo` sets in
+a `mutating = false` definition must be one of `LANG` `LANGUAGE` `LC_ALL` `LC_CTYPE` `LC_COLLATE`
+`LC_MESSAGES` `LC_MONETARY` `LC_NUMERIC` `LC_TIME` `LC_ADDRESS` `LC_IDENTIFICATION`
+`LC_MEASUREMENT` `LC_NAME` `LC_PAPER` `LC_TELEPHONE` `TZ` `TERM` `COLUMNS` `LINES` `NO_COLOR` (any
+literal value), or `PAGER=cat`, `GIT_PAGER=cat`, `SYSTEMD_PAGER=cat` (exactly that value); any other
+name is refused naming it, since it can make the program write or read a file it was not handed
+(`SSLKEYLOGFILE=<file> curl` writes a TLS key log; `CURL_HOME`, `HOME` and `XDG_CONFIG_HOME` pick
+the `.curlrc` curl reads; `GIT_*`, `LD_*`, `PATH`, `POSIXLY_CORRECT` likewise). The table is
+`READ_ONLY_ENV` in `src/ops/exec.ts`.
+
+Writers:
 
 - the programs `rm` `rmdir` `unlink` `mv` `cp` `ln` `link` `tee` `dd` `sponge` `truncate` `touch`
   `mkdir` `mknod` `mkfifo` `chmod` `chown` `chgrp` `install` `shred` `split` `csplit` `patch` `wget`
@@ -346,6 +384,15 @@ definition vouches for what its script does. The program checked is the one argv
   forms (`docker compose ps`, `docker container ls`); `docker exec` is a writer.
 
 The same definitions with `mutating = true` pass this check and run through `exec change --yes`.
+
+**Behaviour change (fix O).** A `mutating = false` definition without `allow_shell` that runs a
+program outside `READ_ONLY_PROGRAMS` now needs `mutating = true` (or `allow_shell = true` when the
+human vouches it only reads): `php artisan ...` and `php <script>` (php does whatever its script
+does), `ionice`, `flock`, `taskset`, `chrt`, `runuser`, `jq`, `lsof`, `tr`, `cut`, `base64`, a
+site's own script such as `/opt/app/bin/report`, and every other unlisted program. So does one
+whose `env`/`sudo` sets a variable outside `READ_ONLY_ENV` (`env POSIXLY_CORRECT=1 cat ...`,
+`env A=1 ...`). Decision A10 now reads every group line sharing the gid, and accepts musl's
+member-less `name:!:gid` line instead of refusing it.
 
 ## What every value passes first
 
@@ -395,7 +442,7 @@ is 120 s, or the definition's own `timeout`; `--timeout <sec>` overrides either 
 
 | Code | When |
 |---|---|
-| `VALIDATION_ERROR` | no file for the alias, a symlinked / foreign-owned / group- or other-readable file, an undeclared name (`did_you_mean`, `next: exec list`), a shell or other code runner without `allow_shell`, an undeclared `container`, a mutating definition through `exec run` (`next: exec change ... --yes`), a `mutating = false` definition that writes, a sudo definition with a `regex` or `container` param, a path outside `under` (locally or after `realpath`) or missing on the host, a git config whose commands cannot be switched off |
+| `VALIDATION_ERROR` | no file for the alias, a symlinked / foreign-owned / group- or other-readable file, an undeclared name (`did_you_mean`, `next: exec list`), a shell or other code runner without `allow_shell`, an undeclared `container`, a mutating definition through `exec run` (`next: exec change ... --yes`), a `mutating = false` definition that writes, runs a program outside `READ_ONLY_PROGRAMS` or sets a variable outside `READ_ONLY_ENV` (without `allow_shell`), a sudo definition with a `regex` or `container` param, a path outside `under` (locally or after `realpath`) or missing on the host, a git config whose commands cannot be switched off |
 | `CONFIG_PARSE_ERROR` | the file is not valid TOML, or a definition is malformed (unknown field, wrong type, more than 16 params or 7 `path` params, a `timeout` outside 1-1800, a regex that does not compile on its own, a spliced or undeclared `{param}`, a refused default) |
 | `INVALID_ARGS` | a value failed a gate or its type, an unknown or repeated param, a missing required one, more than 16 `--param` |
 | `CONFIRMATION_REQUIRED` | `exec change` without `--yes` |

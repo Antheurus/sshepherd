@@ -153,11 +153,9 @@ describe('fix H', () => {
   test('NEW-1: the plain defs a param may follow still run', async () => {
     const pathParam = '[run-it.params.p]\ntype = "path"\nunder = "/srv"\n';
     const fileParam = '[run-it.params.p]\ntype = "enum"\nvalues = ["/etc/hostname"]\n';
-    const cmdParam = '[run-it.params.p]\ntype = "enum"\nvalues = ["migrate:status"]\n';
     const unitParam = '[run-it.params.p]\ntype = "enum"\nvalues = ["nginx"]\n';
     const cParam = '[run-it.params.p]\ntype = "container"\n';
     for (const [argv, params, value] of [
-      ['["php", "artisan", "{p}"]', cmdParam, 'migrate:status'],
       ['["cat", "{p}"]', fileParam, '/etc/hostname'],
       ['["du", "-sh", "{p}"]', pathParam, '/srv/app'],
       ['["sed", "-n", "1,5p", "{p}"]', fileParam, '/etc/hostname'],

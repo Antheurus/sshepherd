@@ -86,10 +86,17 @@ const ROWS: Row[] = [
     'refused',
   ],
   [
+    'literal env LC_ALL=C cat /etc/hostname',
+    ['env', 'LC_ALL=C', 'cat', '/etc/hostname'],
+    [],
+    'runs',
+  ],
+  // fix O: a read-only definition sets only the variables on READ_ONLY_ENV
+  [
     'literal env POSIXLY_CORRECT=1 cat /etc/hostname',
     ['env', 'POSIXLY_CORRECT=1', 'cat', '/etc/hostname'],
     [],
-    'runs',
+    'refused',
   ],
   // AI-1 / AI-2 shapes
   [

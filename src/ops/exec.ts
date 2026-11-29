@@ -394,16 +394,25 @@ const WRAPPERS: Record<string, Wrapper> = {
   },
 };
 
-/** The program `argv`'s wrappers start and its index (`argv.length` when they start none), or
- *  why the chain runs code: the program is a param (the caller would pick it), or a wrapper
- *  starts a shell. */
-function wrappedProgram(argv: readonly string[]): { at: number; problem: string | null } {
+/** The program `argv`'s wrappers start and its index (`argv.length` when they start none), the
+ *  `NAME=value` items the wrappers set on the way, or why the chain runs code: the program is a
+ *  param (the caller would pick it), or a wrapper starts a shell. */
+function wrappedProgram(argv: readonly string[]): {
+  at: number;
+  problem: string | null;
+  assignments: string[];
+} {
   let at = 0;
+  const assignments: string[] = [];
   for (;;) {
     const program = programName(argv[at] ?? '');
     const wrapper = Object.hasOwn(WRAPPERS, program) ? WRAPPERS[program] : undefined;
     if (wrapper === undefined) {
-      return { at, problem: SLOT.test(argv[at] ?? '') ? 'the program it runs is a param' : null };
+      return {
+        at,
+        problem: SLOT.test(argv[at] ?? '') ? 'the program it runs is a param' : null,
+        assignments,
+      };
     }
     const name = program;
     at += 1;
@@ -416,7 +425,7 @@ function wrappedProgram(argv: readonly string[]): { at: number; problem: string 
       }
       if (item.startsWith('--')) {
         if (longOptionIn(item, wrapper.shellLong ?? [])) {
-          return { at, problem: `${name} ${item} starts a shell` };
+          return { at, problem: `${name} ${item} starts a shell`, assignments };
         }
         at += longOptionIn(item, wrapper.valueLong) && !item.includes('=') ? 2 : 1;
         continue;
@@ -425,7 +434,7 @@ function wrappedProgram(argv: readonly string[]): { at: number; problem: string 
         let step = 1;
         for (const [index, letter] of [...item.slice(1)].entries()) {
           if ((wrapper.shellShort ?? '').includes(letter)) {
-            return { at, problem: `${name} -${letter} starts a shell` };
+            return { at, problem: `${name} -${letter} starts a shell`, assignments };
           }
           if (wrapper.valueShort.includes(letter)) {
             step = index === item.length - 2 ? 2 : 1;
@@ -436,6 +445,7 @@ function wrappedProgram(argv: readonly string[]): { at: number; problem: string 
         continue;
       }
       if (wrapper.assignments === true && /^[A-Za-z_][A-Za-z0-9_]*=/.test(item)) {
+        assignments.push(item);
         at += 1;
         continue;
       }
@@ -450,6 +460,7 @@ function wrappedProgram(argv: readonly string[]): { at: number; problem: string 
       return {
         at,
         problem: wrapper.bareIsShell === true ? `${name} with no program starts a shell` : null,
+        assignments,
       };
     }
   }
@@ -1644,9 +1655,65 @@ function curlReadProblem(rest: readonly string[]): string | null {
   return null;
 }
 
-/** Per program, why the items after it write (decision D2), or `null`. Long options are matched
- *  as getopt_long reads them, abbreviations included, an exact spelling of another option first. */
-const WRITES_WITH: Record<string, (rest: readonly string[]) => string | null> = {
+const NEVER_WRITES = (): null => null;
+
+/** The only programs a `mutating = false` definition without `allow_shell` may run (fix O), each
+ *  with why the items after it write (decision D2), or `null`: an allowlist, because behind a
+ *  program sshepherd does not read (`ionice`, `flock`, a site's script) any writer can run unseen.
+ *  `NEVER_WRITES` marks a program no option of which writes a file or changes the host. Long
+ *  options are matched as getopt_long reads them, abbreviations included, an exact spelling of
+ *  another option first. */
+const READ_ONLY_PROGRAMS: Record<string, (rest: readonly string[]) => string | null> = {
+  ...Object.fromEntries(
+    [
+      'cat',
+      'tac',
+      'head',
+      'tail',
+      'ls',
+      'du',
+      'df',
+      'stat',
+      'wc',
+      'grep',
+      'egrep',
+      'fgrep',
+      'zcat',
+      'md5sum',
+      'sha1sum',
+      'sha256sum',
+      'readlink',
+      'realpath',
+      'echo',
+      'id',
+      'uname',
+      'uptime',
+      'free',
+      'ps',
+      'pgrep',
+      'whoami',
+      'nproc',
+      'sleep',
+      'true',
+    ].map((program) => [program, NEVER_WRITES]),
+  ),
+  hostname: (rest) => {
+    const item = rest.find(
+      (entry) =>
+        !entry.startsWith('-') ||
+        (!entry.startsWith('--') && shortOptionIn(entry, 'Fb')) ||
+        ['file', 'boot'].some((option) => abbreviates(entry, option)),
+    );
+    return item === undefined ? null : `sets the host name (hostname ${item})`;
+  },
+  ss: (rest) => {
+    const item = rest.find(
+      (entry) =>
+        [...'KD'].some((letter) => clusterHas(entry, letter, 'fADFN')) ||
+        ['kill', 'diag'].some((option) => abbreviates(entry, option)),
+    );
+    return item === undefined ? null : `kills sockets or writes a dump file (ss ${item})`;
+  },
   sed: (rest) => {
     if (rest.some((item) => clusterHas(item, 'i', 'lef') || abbreviates(item, 'in-place'))) {
       return 'edits a file in place (sed -i / --in-place)';
@@ -1857,8 +1924,8 @@ const WRITES_WITH: Record<string, (rest: readonly string[]) => string | null> = 
 
 /** Why `argv` writes a file or changes the host (decision D2), or `null`: the program its
  *  wrappers start is a known writer, or one with a writing option, verb or subcommand. When that
- *  program is neither data-only nor one WRITES_WITH reads, any of its items naming a writer counts,
- *  since it may start the program it is handed (`ionice -c3 rm ...`, `flock /tmp/l rm ...`). */
+ *  program is not one READ_ONLY_PROGRAMS reads, any of its items naming a writer counts, since it
+ *  may start the program it is handed (`ionice -c3 rm ...`, `flock /tmp/l rm ...`). */
 function writerProblem(argv: readonly string[]): string | null {
   const at = Math.min(wrappedProgram(argv).at, argv.length - 1);
   const program = programName(argv[at] ?? '');
@@ -1869,12 +1936,11 @@ function writerProblem(argv: readonly string[]): string | null {
   if (SIGNAL_PROGRAMS.has(program)) {
     return `runs ${program}, which signals processes`;
   }
-  const check = Object.hasOwn(WRITES_WITH, program) ? WRITES_WITH[program] : undefined;
+  const check = Object.hasOwn(READ_ONLY_PROGRAMS, program)
+    ? READ_ONLY_PROGRAMS[program]
+    : undefined;
   if (check !== undefined) {
     return check(rest);
-  }
-  if (Object.hasOwn(DATA_PROGRAMS, program)) {
-    return null;
   }
   const writer = rest.find(
     (item) =>
@@ -1886,6 +1952,69 @@ function writerProblem(argv: readonly string[]): string | null {
   }
   const name = programName(writer);
   return `runs ${program}, which may start the ${name} it is handed, and ${name} ${SIGNAL_PROGRAMS.has(name) ? 'signals processes' : 'writes files'}`;
+}
+
+/** The only variables a `mutating = false` definition may set through `env` or `sudo` `NAME=value`
+ *  (fix O): locale, time zone and terminal width, which change how output looks, and a pager set
+ *  to exactly `cat`. Any other name can make a program write or read a file it was not handed
+ *  (`SSLKEYLOGFILE`, `CURL_HOME`, `HOME`, `XDG_CONFIG_HOME`, `GIT_*`, `LD_*`, `PATH`). `null`
+ *  takes any literal value; a string is the one value allowed. */
+const READ_ONLY_ENV: Record<string, string | null> = {
+  ...Object.fromEntries(
+    [
+      'LANG',
+      'LANGUAGE',
+      'LC_ALL',
+      'LC_CTYPE',
+      'LC_COLLATE',
+      'LC_MESSAGES',
+      'LC_MONETARY',
+      'LC_NUMERIC',
+      'LC_TIME',
+      'LC_ADDRESS',
+      'LC_IDENTIFICATION',
+      'LC_MEASUREMENT',
+      'LC_NAME',
+      'LC_PAPER',
+      'LC_TELEPHONE',
+      'TZ',
+      'TERM',
+      'COLUMNS',
+      'LINES',
+      'NO_COLOR',
+    ].map((name) => [name, null]),
+  ),
+  PAGER: 'cat',
+  GIT_PAGER: 'cat',
+  SYSTEMD_PAGER: 'cat',
+};
+
+/** Why a `mutating = false` definition without `allow_shell` cannot be confirmed read-only (fix
+ *  O), or `null`: a wrapper sets a variable READ_ONLY_ENV does not allow, or the program its
+ *  wrappers start is not one READ_ONLY_PROGRAMS reads for writers. Its writers are found by
+ *  `writerProblem`, which runs first; `allow_shell` vouches for the rest, as for a script. */
+function readOnlyProblem(argv: readonly string[]): string | null {
+  const walk = wrappedProgram(argv);
+  for (const item of walk.assignments) {
+    const name = item.slice(0, item.indexOf('='));
+    const value = item.slice(item.indexOf('=') + 1);
+    const allowed = Object.hasOwn(READ_ONLY_ENV, name) ? READ_ONLY_ENV[name] : undefined;
+    if (allowed === undefined || (allowed !== null && value !== allowed)) {
+      const fixed = Object.entries(READ_ONLY_ENV)
+        .filter(([, only]) => only !== null)
+        .map(([key, only]) => `${key}=${only}`);
+      const free = Object.keys(READ_ONLY_ENV).filter((key) => READ_ONLY_ENV[key] === null);
+      return `sets ${name}${allowed === undefined ? '' : `=${value}`} for the program it runs, which a read-only definition may not set (only ${[...free, ...fixed].join(' ')})`;
+    }
+  }
+  if (walk.at >= argv.length) {
+    return null;
+  }
+  const item = argv[walk.at] ?? '';
+  if (Object.hasOwn(READ_ONLY_PROGRAMS, programName(item))) {
+    return null;
+  }
+  return `runs ${item}, which is not a program sshepherd reads for writers, so whatever it starts or writes is unseen (a read-only definition runs only ${Object.keys(READ_ONLY_PROGRAMS).join(' ')}, alone or after ${Object.keys(WRAPPERS).join(' ')})`;
 }
 
 /** Characters a remote shell (or a shell the command itself starts) gives meaning to. Quoting makes
@@ -2452,6 +2581,16 @@ function checkPolicy(def: ExecDef, alias: string): void {
         },
       );
     }
+    const unread = def.allowShell ? null : readOnlyProblem(def.argv);
+    if (unread !== null) {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `'${def.name}' ${unread}; it is declared mutating = false, and sshepherd cannot confirm it only reads`,
+        {
+          hint: `A human should set mutating = true, or allow_shell, if this def is meant to change something ([${def.name}] in ${fileLabel(alias)}); references/exec.md lists the programs and variables a read-only definition takes.`,
+        },
+      );
+    }
   }
   if (def.container !== null && !declaredContainers(alias).includes(def.container)) {
     throw new OpError(
@@ -2588,9 +2727,12 @@ function execRemote(def: ExecDef, values: Map<string, string>): string {
       `tu=$(${inPlace}id -u ${target}) || ${writable(pathParams[0] as ParamDef, "'(the target user: id failed)'")}`,
       'gt() {',
       `  e=$(${inPlace}getent group "$1" 2>/dev/null) && [ -n "$e" ] || return 1`,
-      '  o=$IFS; IFS=,',
-      `  for w in \${e##*:}; do [ "$w" = ${target} ] || { IFS=$o; return 1; }; done`,
-      '  IFS=$o',
+      `  a=$(${inPlace}getent group 2>/dev/null) || return 1`,
+      `  printf '%s\\n%s\\n' "$e" "$a" | { while IFS= read -r l; do`,
+      `    r=\${l#*:}; r=\${r#*:}; [ "\${r%%:*}" = "$1" ] || continue`,
+      `    case "$r" in *:*) m=\${r#*:} ;; *) m= ;; esac`,
+      `    IFS=,; for w in $m; do [ "$w" = ${target} ] || exit 1; done`,
+      '  done; exit 0; } || return 1',
       `  p=$(${inPlace}getent passwd 2>/dev/null) || return 1`,
       `  printf '%s\\n' "$p" | while IFS=: read -r w x u g x; do [ "$g" != "$1" ] || [ "$u" = "$tu" ] || exit 1; done`,
       '}',
