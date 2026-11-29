@@ -106,8 +106,10 @@ unquoted word:
 
 A param never names the program to run. `${name}` in command position is refused at load: the
 first word of a simple command (the start of `run`, after `;`, `&&`, `||`, `|`, `(`, `then`, `do`,
-`else`, `!`, past any `NAME=value` assignments), and the word after `.`, `source`, `exec`, `command`
-or `env` and their options. `${v} args`, `x; ${v}`, `. ${v}` and `exec ${v}` refuse; `echo ${v}` and
+`else`, `!`, past any `NAME=value` assignments), and the word after `.`, `source`, `exec`, `command`,
+`env`, `nohup`, `nice` (`-n N`), `timeout` (and its duration), `sudo` (`-n`, `-u U`), `stdbuf` or `setsid` and
+their options. `${v} args`, `x; ${v}`, `. ${v}`, `exec ${v}`, `nice -n 5 ${v}` and `timeout 5 ${v}` refuse; `xargs`
+is refused earlier, as a command that re-parses its arguments; `echo ${v}`, `timeout 5 echo ${v}` and
 `IMAGE_TAG=${v} docker compose up` load. A `compose` run is read after `docker compose`, so
 `up -d ${services}` loads.
 
@@ -212,7 +214,8 @@ sshepherd deploy run swap --alias app-staging --param tag=v1.4.2 --yes
 takes its items comma-separated in one `--param`. An unknown name is `INVALID_ARGS` listing the
 declared names; a missing required param is `INVALID_ARGS` naming it; a value failing its type is
 `INVALID_ARGS` naming the param and the expected type. The audit row keeps the param values only
-inside the args sha256, never raw.
+inside the args sha256, never raw. A `deploy run` / `deploy migrate` row (a `--dry-run` one too) also
+carries `step_sha256`: the sha256 of each `script`, `upload` and `image-load` file, by step name, never the file.
 
 ## Example: one recipe for a swap pair
 

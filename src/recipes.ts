@@ -1429,29 +1429,87 @@ const COMMAND_LEAD_WORDS = new Set([
   'until',
   'time',
 ]);
-/** Commands whose next word (after their options) names a program or file the shell runs. */
-const COMMAND_RUNNERS = new Set(['.', 'source', 'exec', 'command', 'env']);
+/** Commands whose next word names a program or file the shell runs, after their options: the
+ *  options that take a separate value (`nice -n 5`) and the plain words before the program
+ *  (`timeout`'s duration). An option written with its value attached (`-n5`, `--signal=KILL`) is
+ *  one word and needs no entry. */
+interface CommandRunner {
+  valueOptions: string[];
+  leadingWords: number;
+}
+
+const NO_OPTION_VALUES: CommandRunner = { valueOptions: [], leadingWords: 0 };
+const COMMAND_RUNNERS = new Map<string, CommandRunner>(
+  Object.entries({
+    '.': NO_OPTION_VALUES,
+    source: NO_OPTION_VALUES,
+    exec: NO_OPTION_VALUES,
+    command: NO_OPTION_VALUES,
+    nohup: NO_OPTION_VALUES,
+    setsid: NO_OPTION_VALUES,
+    nice: { valueOptions: ['-n', '--adjustment'], leadingWords: 0 },
+    timeout: { valueOptions: ['-s', '--signal', '-k', '--kill-after'], leadingWords: 1 },
+    sudo: {
+      valueOptions: [
+        '-u',
+        '--user',
+        '-g',
+        '--group',
+        '-h',
+        '--host',
+        '-p',
+        '--prompt',
+        '-C',
+        '-D',
+        '-r',
+        '-t',
+        '-T',
+      ],
+      leadingWords: 0,
+    },
+    stdbuf: { valueOptions: ['-i', '--input', '-o', '--output', '-e', '--error'], leadingWords: 0 },
+    env: {
+      valueOptions: ['-u', '--unset', '-C', '--chdir', '-S', '--split-string'],
+      leadingWords: 0,
+    },
+  }),
+);
 const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /** The param standing where a simple command's program name is read (its first word, or the one
- *  after `.`/`source`/`exec`/`command`/`env` and their options), or null. */
+ *  after a `COMMAND_RUNNERS` command and its options), or null. */
 function commandPositionParam(words: string[]): string | null {
-  let afterRunner = false;
+  let runner: CommandRunner | null = null;
+  let leadingLeft = 0;
+  let skipValue = false;
   for (const word of words) {
-    if (ASSIGNMENT_WORD.test(word) || (!afterRunner && COMMAND_LEAD_WORDS.has(word))) {
+    if (ASSIGNMENT_WORD.test(word) || (runner === null && COMMAND_LEAD_WORDS.has(word))) {
       continue;
     }
-    if (afterRunner && word.startsWith('-')) {
-      continue;
+    if (runner !== null) {
+      if (skipValue) {
+        skipValue = false;
+        continue;
+      }
+      if (word.startsWith('-')) {
+        skipValue = runner.valueOptions.includes(word);
+        continue;
+      }
+      if (leadingLeft > 0) {
+        leadingLeft -= 1;
+        continue;
+      }
     }
     const param = PARAM_IN_WORD.exec(word)?.[1];
     if (param !== undefined) {
       return param;
     }
-    if (!COMMAND_RUNNERS.has(word.slice(word.lastIndexOf('/') + 1))) {
+    runner = COMMAND_RUNNERS.get(word.slice(word.lastIndexOf('/') + 1)) ?? null;
+    if (runner === null) {
       return null;
     }
-    afterRunner = true;
+    leadingLeft = runner.leadingWords;
+    skipValue = false;
   }
   return null;
 }

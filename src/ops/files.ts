@@ -1441,7 +1441,11 @@ function syncStageLine(name: string, base64: string): string {
 }
 
 /** One staging call: its pieces appended, base64 on the command line, to the stage's files. */
-function syncStageScript(stage: string, first: boolean, pieces: Array<[string, Buffer]>): string {
+export function syncStageScript(
+  stage: string,
+  first: boolean,
+  pieces: Array<[string, Buffer]>,
+): string {
   return shellJoin([
     'sh',
     '-c',
@@ -1463,20 +1467,23 @@ interface SyncStream {
   read: (offset: number, length: number) => Buffer;
 }
 
+/** Up to `length` bytes of a file from `offset`: one piece of a staging call. */
+export function readStagePiece(abs: string, offset: number, length: number): Buffer {
+  const fd = openSync(abs, 'r');
+  try {
+    const buffer = Buffer.alloc(length);
+    const read = readSync(fd, buffer, 0, length, offset);
+    return buffer.subarray(0, read);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function fileStream(name: string, file: SyncFile): SyncStream {
   return {
     name,
     size: file.size,
-    read: (offset, length) => {
-      const fd = openSync(file.abs, 'r');
-      try {
-        const buffer = Buffer.alloc(length);
-        const read = readSync(fd, buffer, 0, length, offset);
-        return buffer.subarray(0, read);
-      } finally {
-        closeSync(fd);
-      }
-    },
+    read: (offset, length) => readStagePiece(file.abs, offset, length),
   };
 }
 

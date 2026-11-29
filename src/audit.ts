@@ -21,7 +21,7 @@ export interface AuditEntryInput {
   errorCode?: string;
   /** Size of the envelope as printed. */
   bytes?: number;
-  /** Op-specific fields (`db exec`: `sql_sha256`, `tables`). */
+  /** Op-specific fields (`db exec`: `sql_sha256`, `tables`; `deploy run`: `step_sha256`). */
   extra?: AuditExtra;
   /** Set on the row of every mutating `--dry-run`, the one that ran for real (`db exec`) too. */
   dryRun?: boolean;
@@ -173,6 +173,7 @@ export function auditMutating(
     bytes: input.bytes,
     sql_sha256: input.extra?.sqlSha256,
     tables: input.extra?.tables,
+    step_sha256: input.extra?.stepSha256,
     dry_run: input.dryRun,
     profile: profile !== undefined && PROFILES.has(profile) ? profile : undefined,
     session_id:

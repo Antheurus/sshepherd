@@ -82,6 +82,19 @@ describe('part a follow-up: a param in command position is refused at load', () 
     ['command -p ${v}'],
     ['env A=1 ${v}'],
     ['X=1 ${v}'],
+    ['nohup ${v}'],
+    ['nice ${v}'],
+    ['nice -n 5 ${v}'],
+    ['timeout 5 ${v}'],
+    ['timeout -k 2 -s KILL 5 ${v}'],
+    ['sudo -n ${v}'],
+    ['sudo -u deploy ${v}'],
+    ['time ${v}'],
+    ['stdbuf -oL ${v}'],
+    ['setsid ${v}'],
+    ['env -u HOME ${v}'],
+    ['sudo -n nohup nice -n 5 timeout 5 ${v}'],
+    ['/usr/bin/nohup ${v}'],
   ])('%s', (run) => {
     const message = loadError(recipeFile(shellStep(run), TAG_PARAM.replaceAll('tag', 'v')));
     expect(message).toContain("step 's' run has ${v} in command position");
@@ -92,8 +105,23 @@ describe('part a follow-up: a param in command position is refused at load', () 
     ['echo ${v}'],
     ['IMAGE_TAG=${v} docker compose up -d'],
     ['echo a; echo ${v}'],
+    ['nohup echo ${v}'],
+    ['nice -n 5 echo ${v}'],
+    ['timeout 5 echo ${v}'],
+    ['timeout ${v} echo hi'],
+    ['sudo -u deploy echo ${v}'],
+    ['sudo -n -u ${v} echo hi'],
+    ['env -u ${v} echo hi'],
+    ['time echo ${v}'],
+    ['constructor ${v}'],
   ])('%s still loads', (run) => {
     expect(loadError(recipeFile(shellStep(run), TAG_PARAM.replaceAll('tag', 'v')))).toBe('LOADED');
+  });
+
+  test('xargs ${v} is refused by the re-parse check that runs before this one', () => {
+    expect(
+      loadError(recipeFile(shellStep('xargs ${v}'), TAG_PARAM.replaceAll('tag', 'v'))),
+    ).toContain('runs xargs');
   });
 
   test('a compose run is read after docker compose, so its first word is an argument', () => {

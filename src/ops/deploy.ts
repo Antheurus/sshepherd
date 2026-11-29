@@ -1,12 +1,4 @@
-import {
-  closeSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  readSync,
-  renameSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -46,6 +38,7 @@ import {
 } from '../recipes.ts';
 import { run, type TransportDeps } from '../transport.ts';
 import {
+  type AuditExtra,
   type ErrorInfo,
   type OpContext,
   OpError,
@@ -53,6 +46,7 @@ import {
   type RawResult,
   type RemoteLockHandle,
 } from '../types.ts';
+import { readStagePiece, syncStageScript } from './files.ts';
 
 // ---------------------------------------------------------------------------
 // deploy
@@ -192,16 +186,6 @@ function recordSnapshots(recipe: Recipe, runId: string, results: StepResult[]): 
   renameSync(temp, path);
 }
 
-function chunkOf(path: string, offset: number, length: number): Buffer {
-  const fd = openSync(path, 'r');
-  try {
-    const buffer = Buffer.alloc(length);
-    return buffer.subarray(0, readSync(fd, buffer, 0, length, offset));
-  } finally {
-    closeSync(fd);
-  }
-}
-
 function errorFromInfo(error: ErrorInfo, data?: Record<string, unknown>): OpError {
   return new OpError(error.code, error.message, {
     hint: error.hint,
@@ -226,21 +210,11 @@ async function stageSources(
     if (step.kind !== 'upload' && step.kind !== 'image-load') {
       continue;
     }
-    const target = shq(`${stage}/${index}`);
     let offset = 0;
     do {
-      const piece = chunkOf(step.source.abs, offset, FILES_SYNC_CHUNK_BYTES);
-      const script = [
-        `S=${shq(stage)}`,
-        first ? 'umask 077; mkdir "$S" || exit 70' : '[ -d "$S" ] || exit 70',
-        `printf '%s' ${shq(piece.toString('base64'))} | base64 -d >> ${target} || exit 70`,
-      ].join('\n');
-      const result = await run(
-        alias,
-        shellJoin(['sh', '-c', script]),
-        RECIPE_STAGE_CALL_TIMEOUT_SEC,
-        transport,
-      );
+      const piece = readStagePiece(step.source.abs, offset, FILES_SYNC_CHUNK_BYTES);
+      const script = syncStageScript(stage, first, [[String(index), piece]]);
+      const result = await run(alias, script, RECIPE_STAGE_CALL_TIMEOUT_SEC, transport);
       if (result.error !== null) {
         throw errorFromInfo({
           ...result.error,
@@ -312,6 +286,30 @@ async function runRuntimeRecipe(
   }
 }
 
+/** The sha256 of every file a recipe sends, by step name: a `script` file, an `upload` or
+ *  `image-load` source. Never the contents; an unreadable recipe adds nothing to the row. */
+function stepFileHashes(ctx: OpContext): AuditExtra | undefined {
+  let recipe: Recipe;
+  try {
+    recipe = boundRecipeFromCtx(ctx, !optBool(ctx, 'dry-run', false));
+  } catch {
+    return undefined;
+  }
+  const stepSha256: Record<string, string> = {};
+  for (const step of recipe.steps) {
+    const file =
+      step.kind === 'upload' || step.kind === 'image-load'
+        ? step.source
+        : step.kind === 'shell' || step.kind === 'migrate'
+          ? step.script
+          : undefined;
+    if (file !== undefined) {
+      stepSha256[step.name] = file.sha256;
+    }
+  }
+  return Object.keys(stepSha256).length === 0 ? undefined : { stepSha256 };
+}
+
 const deployRun: OpSpec<DeployPlan | { output: string } | RuntimeRunResult> = {
   group: 'deploy',
   name: 'run',
@@ -351,6 +349,7 @@ const deployRun: OpSpec<DeployPlan | { output: string } | RuntimeRunResult> = {
       ? planRecipe(boundRecipeFromCtx(ctx, false))
       : runRuntimeRecipe(boundRecipeFromCtx(ctx, true), ctx, sshConfigPath, transport, lock),
   ownDryRun: true,
+  auditFields: (ctx) => stepFileHashes(ctx),
   plan: (ctx) => {
     const recipe = boundRecipeFromCtx(ctx, false);
     return {
@@ -451,6 +450,7 @@ const deployMigrate: OpSpec<{ output: string }> = {
   },
   shape: (parsed) => ({ output: (parsed as string).trim() }),
   shapeError: shapeDeployError,
+  auditFields: (ctx) => stepFileHashes(ctx),
 };
 
 export const deployOps = [

@@ -178,10 +178,11 @@ export interface RawResult {
 export type Exposure = 'none' | 'metadata' | 'content';
 
 /** Extra fields an op adds to its audit row (`db exec`: the SQL's sha256 and the tables it names —
- *  never the SQL itself). */
+ *  never the SQL itself; `deploy run`: each file step's sha256 by step name — never the file). */
 export interface AuditExtra {
   sqlSha256?: string;
   tables?: string[];
+  stepSha256?: Record<string, string>;
 }
 
 export type OutputMode = 'native-json' | 'ndjson' | 'raw' | { parse: (stdout: string) => unknown };
