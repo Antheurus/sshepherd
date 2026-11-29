@@ -538,6 +538,8 @@ function isTable(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const SHELL_METACHARS = /[;&|`$<>(){}[\]*?!~#'"\\]/;
+
 /** A NUL, line break, tab, escape or any other C0 control character, or DEL. */
 function hasControlChar(value: string): boolean {
   return [...value].some((char) => {
@@ -745,6 +747,13 @@ function paramWords(param: RecipeParam, value: string, workdir: string): string[
   if (hasControlChar(value)) {
     throw badParam(name, 'the value contains a NUL, line break or other control character', spec);
   }
+  if (SHELL_METACHARS.test(value)) {
+    throw badParam(
+      name,
+      'the value contains a shell metacharacter (; & | ` $ < > ( ) { } [ ] * ? ! ~ #, a quote or a backslash)',
+      spec,
+    );
+  }
   if (spec.type === 'list') {
     const items = value.split(',');
     if (items.length > RECIPE_MAX_LIST_ITEMS) {
@@ -860,13 +869,245 @@ function templateFields(step: RecipeStep): Array<{ field: string; text: string; 
   }
 }
 
+type ShellFrameKind = 'sq' | 'dq' | 'cmdsub' | 'backtick' | 'arith' | 'brace';
+
+const SHELL_FRAME_LABEL: Record<ShellFrameKind, string> = {
+  sq: "inside '...'",
+  dq: 'inside "..."',
+  cmdsub: 'inside $(...)',
+  backtick: 'inside backticks',
+  arith: 'inside $((...))',
+  brace: `inside \${...}`,
+};
+
+const REPARSING_SHELLS = new Set(['sh', 'bash', 'dash', 'ash', 'zsh', 'ksh']);
+const REPARSING_COMMANDS = new Set(['eval', 'ssh', 'xargs', 'watch']);
+const RUNS_COMMAND_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
+const SUDO_SHELL_FLAG = /^-[A-Za-z]*[si][A-Za-z]*$/;
+const PARAM_MARK = '\u0000';
+
+/** Why a simple command hands its words to a second shell parse, or null when it does not. */
+function reparseReason(words: string[]): string | null {
+  for (let at = 0; at < words.length; at += 1) {
+    const word = words[at] as string;
+    const name = word.slice(word.lastIndexOf('/') + 1);
+    const rest = words.slice(at + 1);
+    if (REPARSING_COMMANDS.has(name)) {
+      return `runs ${name}`;
+    }
+    const runsFlag = rest.some((next) => RUNS_COMMAND_FLAG.test(next));
+    if (REPARSING_SHELLS.has(name)) {
+      if (runsFlag) {
+        return `runs ${name} -c`;
+      }
+      if (rest.every((next) => next.startsWith('-') || next.startsWith('+'))) {
+        return `runs ${name} reading its script from stdin`;
+      }
+    }
+    if (word.includes('$') && runsFlag) {
+      return 'runs a command named by an expansion with -c';
+    }
+    if (
+      (name === 'su' || name === 'runuser') &&
+      (runsFlag || rest.some((next) => next === '--command' || next.startsWith('--command=')))
+    ) {
+      return `runs ${name} -c`;
+    }
+    if (
+      name === 'sudo' &&
+      rest.some((next) => SUDO_SHELL_FLAG.test(next) || next === '--shell' || next === '--login')
+    ) {
+      return 'runs sudo -s or -i';
+    }
+  }
+  return null;
+}
+
+/**
+ * Load-time position rule for a `run`: a POSIX-sh quote-state scan that accepts `${name}` only as
+ * part of a plain unquoted word, and refuses it anywhere in a field whose command re-parses an
+ * argument as shell. Anything the scan does not follow (an unterminated quote, a heredoc) refuses.
+ */
+function checkShellPlacement(parts: TemplatePart[], where: string): void {
+  const cells: Array<string | { param: string }> = [];
+  for (const part of parts) {
+    if ('param' in part) {
+      cells.push(part);
+    } else {
+      cells.push(...part.text);
+    }
+  }
+  const firstParam = parts.find((part): part is { param: string } => 'param' in part);
+  const named = `\${${firstParam?.param ?? ''}}`;
+  function refuse(problem: string): never {
+    throw new Error(
+      `${where} ${problem}; a param must be a plain unquoted word (the value is quoted for you) and must never reach a nested shell`,
+    );
+  }
+  const frames: Array<{ kind: ShellFrameKind; depth: number }> = [];
+  const commands: string[][] = [[]];
+  const savedWords: string[] = [];
+  let word = '';
+  const endWord = (): void => {
+    if (word !== '') {
+      (commands[commands.length - 1] as string[]).push(word);
+    }
+    word = '';
+  };
+  const endCommand = (): void => {
+    endWord();
+    commands.push([]);
+  };
+  const enterCommand = (kind: 'cmdsub' | 'backtick'): void => {
+    savedWords.push(`${word}$`);
+    word = '';
+    commands.push([]);
+    frames.push({ kind, depth: 0 });
+  };
+  const leaveCommand = (): void => {
+    endCommand();
+    frames.pop();
+    word = savedWords.pop() ?? '';
+  };
+
+  for (let i = 0; i < cells.length; i += 1) {
+    const cell = cells[i] as string | { param: string };
+    if (typeof cell !== 'string') {
+      const frame = frames[frames.length - 1];
+      if (frame !== undefined) {
+        refuse(
+          `has \${${cell.param}} ${SHELL_FRAME_LABEL[frame.kind]}, where the shell would read its value as code`,
+        );
+      }
+      word += PARAM_MARK;
+      continue;
+    }
+    const frame = frames[frames.length - 1];
+    const next = cells[i + 1];
+    if (frame?.kind === 'sq') {
+      if (cell === "'") {
+        frames.pop();
+      } else {
+        word += cell;
+      }
+      continue;
+    }
+    if (cell === '\\') {
+      if (next === undefined) {
+        refuse('ends with a backslash');
+      }
+      if (typeof next !== 'string') {
+        refuse(`has a backslash right before \${${next.param}}, which would escape its quoting`);
+      }
+      word += next;
+      i += 1;
+      continue;
+    }
+    if (cell === '$') {
+      if (next !== undefined && typeof next !== 'string') {
+        refuse(`has a $ right before \${${next.param}}, which would change how its value is read`);
+      }
+      if (next === '(' && cells[i + 2] === '(') {
+        frames.push({ kind: 'arith', depth: 0 });
+        word += '$';
+        i += 2;
+      } else if (next === '(') {
+        enterCommand('cmdsub');
+        i += 1;
+      } else if (next === '{') {
+        frames.push({ kind: 'brace', depth: 0 });
+        word += '$';
+        i += 1;
+      } else {
+        word += cell;
+      }
+      continue;
+    }
+    if (cell === '`') {
+      if (frame?.kind === 'backtick') {
+        leaveCommand();
+      } else {
+        enterCommand('backtick');
+      }
+      continue;
+    }
+    if (cell === '"') {
+      if (frame?.kind === 'dq') {
+        frames.pop();
+      } else {
+        frames.push({ kind: 'dq', depth: 0 });
+      }
+      continue;
+    }
+    if (frame?.kind === 'dq') {
+      word += cell;
+      continue;
+    }
+    if (cell === "'") {
+      frames.push({ kind: 'sq', depth: 0 });
+      continue;
+    }
+    if (frame?.kind === 'brace') {
+      if (cell === '}') {
+        frames.pop();
+      } else {
+        word += cell;
+      }
+      continue;
+    }
+    if (frame?.kind === 'arith') {
+      if (cell === '(') {
+        frame.depth += 1;
+      } else if (cell === ')' && frame.depth > 0) {
+        frame.depth -= 1;
+      } else if (cell === ')' && next === ')') {
+        frames.pop();
+        i += 1;
+      } else if (cell === ')') {
+        refuse('has a $(( that does not close with ))');
+      }
+      word += cell;
+      continue;
+    }
+    if (frame?.kind === 'cmdsub' && cell === ')' && frame.depth === 0) {
+      leaveCommand();
+      continue;
+    }
+    if (frame?.kind === 'cmdsub' && (cell === '(' || cell === ')')) {
+      frame.depth += cell === '(' ? 1 : -1;
+    }
+    if (cell === '<' && next === '<') {
+      refuse(`has a heredoc or here-string beside ${named}`);
+    }
+    if (cell === ' ' || cell === '\t' || cell === '<' || cell === '>') {
+      endWord();
+    } else if (';&|()\n'.includes(cell)) {
+      endCommand();
+    } else {
+      word += cell;
+    }
+  }
+  const open = frames[frames.length - 1];
+  if (open !== undefined) {
+    refuse(`has an unterminated ${SHELL_FRAME_LABEL[open.kind].replace('inside ', '')}`);
+  }
+  endCommand();
+  for (const command of commands) {
+    const reason = reparseReason(command);
+    if (reason !== null) {
+      refuse(`uses ${named} in a command that ${reason}, which re-parses its arguments as shell`);
+    }
+  }
+}
+
 /** Load-time check: every `${name}` names a declared param, and a list fills only a `run`. */
 function checkTemplates(recipeName: string, steps: RecipeStep[], params: RecipeParam[]): void {
   const byName = new Map(params.map((param) => [param.name, param]));
   for (const step of steps) {
     for (const { field, text, shell } of templateFields(step)) {
       const where = `recipe '${recipeName}' step '${step.name}' ${field}`;
-      for (const part of parseTemplate(text, where)) {
+      const parts = parseTemplate(text, where);
+      for (const part of parts) {
         if (!('param' in part)) {
           continue;
         }
@@ -881,6 +1122,9 @@ function checkTemplates(recipeName: string, steps: RecipeStep[], params: RecipeP
             `${where} uses list param \${${part.param}}; a list fills only a run command`,
           );
         }
+      }
+      if (shell && parts.some((part) => 'param' in part)) {
+        checkShellPlacement(parts, where);
       }
     }
   }

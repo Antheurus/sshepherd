@@ -66,7 +66,10 @@ is read. An unknown field for the type is refused.
 
 Every value, of every type: at most 512 bytes (a whole list value included), never empty, never
 starting with `-` (it would be read as an option), and no NUL, line break, tab or other control
-character. A list item is held to the same rules.
+character. And, as `exec` holds every value (references/exec.md, "What every value passes
+first"), no shell metacharacter: `;` `&` `|` a backtick `$` `<` `>` `(` `)` `{` `}` `[` `]` `*`
+`?` `!` `~` `#`, a quote or a backslash. A list item, and a `default`, is held to the same rules.
+A space is allowed; it stays inside the value's one word.
 
 ## Substitution
 
@@ -74,9 +77,9 @@ character. A list item is held to the same rules.
 them. It is substituted in a step's `run` (shell, compose, migrate), `target` (healthcheck) and
 `url` (http-probe); `workdir` and `[rollback]` are literal.
 
-- In `run`, each value lands as one word quoted with `shq`: `IMAGE_TAG=${tag}` with `tag=it's`
-  becomes `IMAGE_TAG='it'\''s'`. A value holding `;`, `$(...)`, a backtick or a space stays inside
-  its one word. A list lands as one quoted word per item, separated by spaces.
+- In `run`, each value lands as one word quoted with `shq`: `IMAGE_TAG=${tag}` with `tag=v1.4`
+  becomes `IMAGE_TAG='v1.4'`, and `tag=a b` stays the one word `'a b'`. A list lands as one quoted
+  word per item, separated by spaces.
 - In `target` and `url`, the value is placed inside the field, and the whole field is then quoted
   as one word as before. A list param there is refused when the recipe loads.
 - `$${...}` is a literal `${...}`; write a shell `${VAR:-x}` as `$${VAR:-x}`. Any other `$`
@@ -85,8 +88,29 @@ them. It is substituted in a step's `run` (shell, compose, migrate), `target` (h
 - `${name}` naming a param `[params]` does not declare, or `${...}` that is not a param name, is
   refused when the recipe loads, naming the recipe, the step and the name.
 
-A value is still one word of a shell command the recipe author wrote: a `run` that hands it to
-`sh -c` or `eval` makes it code again. Keep a param where a word belongs.
+### Where `${name}` may stand in a `run`
+
+`shq` keeps a value one word only where the shell reads the quotes it adds. So when the recipe
+loads, every `run` holding a `${name}` is scanned the way a POSIX shell reads it, and the recipe is
+refused (naming the recipe, the step and the param) unless each `${name}` is part of a plain
+unquoted word:
+
+| Accepted | Refused, and why |
+|---|---|
+| `echo ${tag}` | `echo "${tag}"`: inside `"..."` the added quotes are literal and `$(...)` in the value would run |
+| `IMAGE_TAG=${tag} docker compose up -d` | `echo 'tag=${tag}'`: a quote in the value would close the `'...'` |
+| `tar -xf app-${tag}.tar` (glued text) | `echo $(printf %s ${tag})`, `` echo `cat ${tag}` ``, `echo $(( ${n} + 1 ))`, `$${X:-${tag}}` |
+| `printf '%s' "a b" ${tag}` (quotes elsewhere) | `echo \${tag}`: a `\` or `$` right before `${name}` |
+| `bash ./deploy.sh ${tag}` (a script file) | an unterminated quote, or a heredoc / here-string (`<<`) in the same `run` |
+
+A param must never reach a nested shell. A `run` holding a `${name}` is refused when any of its
+commands parses an argument as shell a second time: `sh` `bash` `dash` `ash` `zsh` `ksh` with `-c`
+(or any flag cluster holding `c`, such as `-lc`) or reading its script from stdin
+(`echo ${tag} | sh`), `eval`, `ssh`, `xargs`, `watch`, `su`/`runuser` with `-c`/`--command`,
+`sudo -s`/`-i`, and a command named by an expansion with `-c` (`$SHELL -c ${tag}`). So
+`sh -c ${tag}`, `sh -c 'printf %s ${tag}'` and `docker compose exec api sh -c ${tag}` all refuse at
+load. Put the logic in a script on the host and pass the value to it as a word. A `run` with no
+`${name}` is not scanned and loads as before.
 
 ## CLI
 

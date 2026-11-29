@@ -498,9 +498,8 @@ describe('format 2 — fixture v2-demo', () => {
 });
 
 describe('format 2 — param value rules', () => {
-  test('(a) a value goes through shq only: quote, $(...), ;, space and backtick stay one word (real sh drive)', () => {
-    const marker = freshMarkerPath();
-    const value = `it's $(touch ${marker}); a \`touch ${marker}\` b`;
+  test('(a) a value with a space stays one word through shq (real sh drive)', () => {
+    const value = 'a  b c';
     const path = v2Recipe([
       '[params.v]',
       'type = "string"',
@@ -508,13 +507,54 @@ describe('format 2 — param value rules', () => {
       '[[step]]',
       'name = "show"',
       'kind = "shell"',
-      'run = "printf \'%s\\\\n\' ${v}"',
+      'run = "printf \'[%s]\\\\n\' ${v}"',
     ]);
     const bound = bindRecipe(loadRecipe('p', path), 'app-a', packed(`v=${value}`), true);
     const script = buildRunScript(bound.steps, bound.workdir);
     const result = Bun.spawnSync(['sh', '-c', script], { stdout: 'pipe', stderr: 'ignore' });
-    expect(result.stdout.toString()).toBe(`${value}\n`);
+    expect(result.stdout.toString()).toBe(`[${value}]\n`);
+  });
+
+  test('a value holding any of exec metacharacters is INVALID_ARGS, a list item and a default too', () => {
+    const marker = freshMarkerPath();
+    const path = v2Recipe([
+      '[params.v]',
+      'type = "string"',
+      'pattern = "^.+$"',
+      '[params.l]',
+      'type = "list"',
+      'items = { type = "string", pattern = "^.+$" }',
+      'default = "a"',
+      '[[step]]',
+      'name = "show"',
+      'kind = "shell"',
+      'run = "echo ${v} ${l}"',
+    ]);
+    const recipe = loadRecipe('p', path);
+    for (const char of ';&|`$<>(){}[]*?!~#\'"\\') {
+      const value = `a${char}b`;
+      const err = opErrorOf(() => bindRecipe(recipe, 'app-a', packed(`v=${value}`), false));
+      expect({ value, code: err.code }).toEqual({ value, code: 'INVALID_ARGS' });
+      expect(err.message).toContain('shell metacharacter');
+      expect(
+        opErrorOf(() => bindRecipe(recipe, 'app-a', packed('v=ok', `l=x,${value}`), false)).code,
+      ).toBe('INVALID_ARGS');
+    }
+    expect(
+      opErrorOf(() => bindRecipe(recipe, 'app-a', packed(`v=$(touch ${marker})`), true)).code,
+    ).toBe('INVALID_ARGS');
     expect(existsSync(marker)).toBe(false);
+    const badDefault = v2Recipe([
+      '[params.v]',
+      'type = "string"',
+      'pattern = "^.+$"',
+      'default = "a;b"',
+      '[[step]]',
+      'name = "show"',
+      'kind = "shell"',
+      'run = "echo ${v}"',
+    ]);
+    expect(() => loadRecipe('p', badDefault)).toThrow(/default is refused.*shell metacharacter/);
   });
 
   test('(b) a missing required param is INVALID_ARGS naming it', () => {
@@ -597,6 +637,95 @@ describe('format 2 — param value rules', () => {
     expect(
       opErrorOf(() => bindRecipe(recipe, 'app-a', packed('file=../etc/passwd'), false)).code,
     ).toBe('INVALID_ARGS');
+  });
+});
+
+function placementRecipe(run: string): string {
+  return v2Recipe([
+    '[params.v]',
+    'type = "string"',
+    'pattern = "^.+$"',
+    '[[step]]',
+    'name = "place"',
+    'kind = "shell"',
+    `run = ${JSON.stringify(run)}`,
+  ]);
+}
+
+describe('format 2 — ${name} position rule (load time)', () => {
+  test('refuses ${name} where the shell would re-parse it, naming the recipe, step and param', () => {
+    const refused: Array<[string, RegExp]> = [
+      ['echo "${v}"', /inside "\.\.\."/],
+      ['echo "tag=${v} x"', /inside "\.\.\."/],
+      ["echo '${v}'", /inside '\.\.\.'/],
+      ["printf '%s' 'tag=${v}'", /inside '\.\.\.'/],
+      ['echo $(printf %s ${v})', /inside \$\(\.\.\.\)/],
+      ['echo `printf %s ${v}`', /inside backticks/],
+      ['echo $(( ${v} + 1 ))', /inside \$\(\(\.\.\.\)\)/],
+      ['echo $${X:-${v}}', /inside \$\{\.\.\.\}/],
+      ["sh -c 'printf %s ${v}'", /inside '\.\.\.'/],
+      ['sh -c ${v}', /runs sh -c/],
+      ['/bin/bash -lc ${v}', /runs bash -c/],
+      ['sudo -u app dash -ec ${v}', /runs dash -c/],
+      ['echo ${v} | sh', /runs sh reading its script from stdin/],
+      ['eval ${v}', /runs eval/],
+      ['ssh other ${v}', /runs ssh/],
+      ['echo ${v} | xargs rm', /runs xargs/],
+      ['su app -c ${v}', /runs su -c/],
+      ['sudo -s ${v}', /runs sudo -s or -i/],
+      ['$SHELL -c ${v}', /expansion with -c/],
+      ['cat <<EOF ${v}', /heredoc/],
+      ["echo 'open ${v}", /inside '\.\.\.'/],
+      ["echo ${v} 'open", /unterminated '\.\.\.'/],
+      ['echo ${v} "open', /unterminated "\.\.\."/],
+      ['echo \\${v}', /backslash right before \$\{v\}/],
+      ['echo ${v} \\', /ends with a backslash/],
+    ];
+    for (const [run, why] of refused) {
+      const path = placementRecipe(run);
+      let message = 'ACCEPTED';
+      try {
+        loadRecipe('p', path);
+      } catch (err) {
+        message = err instanceof Error ? err.message : String(err);
+      }
+      expect({ run, starts: message.startsWith("recipe 'p' step 'place' run ") }).toEqual({
+        run,
+        starts: true,
+      });
+      expect({ run, matches: why.test(message) }).toEqual({ run, matches: true });
+    }
+  });
+
+  test('accepts ${name} as a plain word, an assignment, glued text, and beside quoted text', () => {
+    const accepted: Array<[string, string]> = [
+      ['echo ${v}', "echo 'x1'"],
+      ['IMAGE_TAG=${v} docker compose up -d', "IMAGE_TAG='x1' docker compose up -d"],
+      ['echo app-${v}.tar', "echo app-'x1'.tar"],
+      ["printf '%s\\n' \"a b\" ${v} 'c d'", "printf '%s\\n' \"a b\" 'x1' 'c d'"],
+      ['echo $(date) ${v} $${HOME} $HOME', "echo $(date) 'x1' ${HOME} $HOME"],
+      ['bash ./deploy.sh ${v}', "bash ./deploy.sh 'x1'"],
+      ['( cd sub && make ${v} ) > out.log 2>&1', "( cd sub && make 'x1' ) > out.log 2>&1"],
+    ];
+    for (const [run, rendered] of accepted) {
+      const bound = bindRecipe(
+        loadRecipe('p', placementRecipe(run)),
+        'app-a',
+        packed('v=x1'),
+        true,
+      );
+      expect(bound.steps[0]).toMatchObject({ run: rendered });
+    }
+  });
+
+  test('a field with no ${name} is not scanned, so plain shell text there still loads', () => {
+    const path = v2Recipe([
+      '[[step]]',
+      'name = "s"',
+      'kind = "shell"',
+      `run = ${JSON.stringify("sh -c 'echo hi' | eval")}`,
+    ]);
+    expect(loadRecipe('p', path).steps[0]).toMatchObject({ run: "sh -c 'echo hi' | eval" });
   });
 });
 
