@@ -1,5 +1,7 @@
 import { describeError } from './errors.ts';
 import {
+  REMOTE_LOCK_FUTURE_MTIME_MARGIN_SEC,
+  REMOTE_LOCK_RECORD_MAX_BYTES,
   REMOTE_LOCK_RECORD_MAX_DIGITS,
   REMOTE_LOCK_RECORD_WAIT_SEC,
   REMOTE_LOCK_STALE_MARGIN_SEC,
@@ -14,6 +16,10 @@ import type { ErrorInfo, RemoteLockHandle } from './types.ts';
 const LOCK_NAME_HEX_CHARS = 16;
 /** The wrapper's exit when another run holds the lock (EX_TEMPFAIL); the command never started. */
 const LOCK_HELD_EXIT = 75;
+/** The wrapper's exit when the lock cannot be created at all (EX_CANTCREAT); the command never started. */
+const LOCK_UNWRITABLE_EXIT = 73;
+/** The host directory every lock lives in. */
+const LOCK_PARENT_DIR = '/tmp';
 const RUN_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const WHOLE_NUMBER = /^\d{1,10}$/;
 /** `case` pattern of a record field longer than `REMOTE_LOCK_RECORD_MAX_DIGITS`. */
@@ -26,7 +32,7 @@ export function remoteLockPath(alias: string): string {
     .update(alias)
     .digest('hex')
     .slice(0, LOCK_NAME_HEX_CHARS);
-  return `/tmp/sshepherd-lock-${name}`;
+  return `${LOCK_PARENT_DIR}/sshepherd-lock-${name}`;
 }
 
 /**
@@ -39,28 +45,40 @@ export function remoteLockPath(alias: string): string {
  * The record is untrusted: a field that is not a plain number of at most
  * `REMOTE_LOCK_RECORD_MAX_DIGITS` digits counts as missing, its timeout is capped at
  * `REMOTE_LOCK_TIMEOUT_SEC`, and a start ahead of the host's clock is replaced by the directory's
- * mtime (then by now). A stale lock this user cannot remove, and the wait for a missing record,
- * both end at the wait deadline as held.
+ * mtime and judged by `REMOTE_LOCK_TIMEOUT_SEC`; a directory mtime ahead of the clock by more than
+ * `REMOTE_LOCK_FUTURE_MTIME_MARGIN_SEC` is stamped with now, so the lock ages from then. The record
+ * is read only from a regular file, capped at `REMOTE_LOCK_RECORD_MAX_BYTES`; a FIFO, symlink or
+ * device there counts as no record. A stale lock this user cannot remove, and the wait for a missing
+ * record, both end at the wait deadline as held; a lock that cannot be created and does not exist
+ * (its parent unwritable, read-only or full) ends at once as unwritable.
  * No single quote appears in the script, so `shq` wraps it without growing it.
  */
 function lockScript(path: string, runId: string, timeoutSec: number): string {
   return [
-    `L=${path} R=${runId} T=${timeoutSec} M=${REMOTE_LOCK_STALE_MARGIN_SEC} U=${REMOTE_LOCK_TIMEOUT_SEC} W=${REMOTE_LOCK_WAIT_SEC} Y=${REMOTE_LOCK_RECORD_WAIT_SEC} F=${REMOTE_LOCK_START_AHEAD_MAX_SEC}`,
+    `L=${path} R=${runId} T=${timeoutSec} M=${REMOTE_LOCK_STALE_MARGIN_SEC} U=${REMOTE_LOCK_TIMEOUT_SEC} W=${REMOTE_LOCK_WAIT_SEC} Y=${REMOTE_LOCK_RECORD_WAIT_SEC} F=${REMOTE_LOCK_START_AHEAD_MAX_SEC} G=${REMOTE_LOCK_FUTURE_MTIME_MARGIN_SEC} B=${REMOTE_LOCK_RECORD_MAX_BYTES}`,
     'e=$(($(date +%s)+W))',
     `q() { echo "SSHEPHERD_LOCK_$R held $h $((n-s)) $t" >&2; exit ${LOCK_HELD_EXIT}; }`,
+    'r() { h= s= t=; [ -f "$L/holder" ] && ! [ -L "$L/holder" ] && read -r h s t 2>/dev/null <<E',
+    '$(head -c $B "$L/holder" 2>/dev/null)',
+    'E',
+    '[ -n "$h" ] || h=unknown; }',
     'while ! mkdir "$L" 2>/dev/null; do',
-    'h=unknown s= t=',
-    'read -r h s t 2>/dev/null <"$L/holder"',
-    '[ -n "$h" ] || h=unknown',
-    `case $s in ""|0?*|*[!0-9]*|${TOO_MANY_DIGITS}) s=$(stat -c %Y "$L" 2>/dev/null) || continue;; esac`,
+    'if ! [ -e "$L" ] && ! [ -L "$L" ]; then',
+    'mkdir "$L" 2>/dev/null && break',
+    `[ -e "$L" ] || [ -L "$L" ] || { echo "SSHEPHERD_LOCK_$R unwritable" >&2; exit ${LOCK_UNWRITABLE_EXIT}; }`,
+    'fi',
+    'n=$(date +%s)',
+    'r',
+    'a=$(stat -c %Y "$L" 2>/dev/null) || a=$n',
+    `case $s in ""|0?*|*[!0-9]*|${TOO_MANY_DIGITS}) s=$a;; esac`,
     `case $t in ""|0?*|*[!0-9]*|${TOO_MANY_DIGITS}) t=$U;; esac`,
     '[ "$t" -gt "$U" ] && t=$U',
-    'n=$(date +%s)',
-    '[ "$s" -gt $((n+F)) ] && { s=$(stat -c %Y "$L" 2>/dev/null) || continue; }',
+    '[ "$s" -gt $((n+F)) ] && s=$a t=$U',
+    '[ "$s" -gt $((n+G)) ] && { touch -h "$L" 2>/dev/null; s=$n t=$U; }',
     '[ "$s" -gt "$n" ] && s=$n',
     'if [ $((n-s)) -gt $((t+M)) ]; then',
     'if mkdir "$L.r" 2>/dev/null; then',
-    'g=unknown; read -r g _ 2>/dev/null <"$L/holder"; [ -n "$g" ] || g=unknown',
+    'g=$(r; echo "$h")',
     '[ "$g" = "$h" ] && rm -rf "$L" 2>/dev/null && echo "SSHEPHERD_LOCK_$R reclaimed $h" >&2',
     'rmdir "$L.r"',
     'else',
@@ -76,7 +94,7 @@ function lockScript(path: string, runId: string, timeoutSec: number): string {
     'sleep 1',
     'done',
     'printf "%s %s %s\\n" "$R" "$(date +%s)" "$T" >"$L/holder"',
-    'x() { o=; read -r o _ 2>/dev/null <"$L/holder"; [ "$o" != "$R" ] || rm -rf "$L"; }',
+    'x() { o=$(r; echo "$h"); [ "$o" != "$R" ] || rm -rf "$L"; }',
     'trap x EXIT',
     'trap "exit 129" HUP',
     'trap "exit 130" INT',
@@ -103,6 +121,17 @@ function lockHeldError(alias: string, fields: string[]): ErrorInfo {
         held_sec: heldSec,
         holder_timeout_sec: holderTimeoutSec,
       },
+    },
+  );
+}
+
+function lockUnwritableError(alias: string): ErrorInfo {
+  return describeError(
+    'LOCK_HELD',
+    `the remote lock of '${alias}' could not be created: ${LOCK_PARENT_DIR} on the host is not writable by this ssh user, is read-only, or is full; nothing ran`,
+    {
+      hint: `Nothing ran. Free space in ${LOCK_PARENT_DIR} on the host, or make it writable (and not read-only) for this ssh user, then run this again.`,
+      data: { holder_run_id: null, held_sec: null, holder_timeout_sec: null },
     },
   );
 }
@@ -136,6 +165,8 @@ export class RemoteLock implements RemoteLockHandle {
         this.reclaimed = RUN_ID_SHAPE.test(holder) ? holder : 'unknown';
       } else if (kind === 'held') {
         held = lockHeldError(this.alias, fields);
+      } else if (kind === 'unwritable') {
+        held = lockUnwritableError(this.alias);
       }
     }
     return { stderr: kept.join('\n'), held };

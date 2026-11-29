@@ -33,7 +33,7 @@ export interface Envelope<T> {
  *  the append to the log file itself. */
 export type AuditPathRole = 'state_dir' | 'audit_archive' | 'audit_file';
 
-/** `AUDIT_UNWRITABLE`: a mutating op ran, but its audit line could not be written. */
+/** `AUDIT_UNWRITABLE`: the op's result stands, but its audit line could not be written. */
 export interface EnvelopeWarning {
   code: 'AUDIT_UNWRITABLE';
   message: string;
