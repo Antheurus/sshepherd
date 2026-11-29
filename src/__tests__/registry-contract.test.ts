@@ -675,7 +675,11 @@ describe('plan, --dry-run and the remote lock — every mutating op', () => {
       }
       if (args.includes('timeout')) {
         calls += 1;
-        command = args[args.length - 1] ?? null;
+        // Kept once locked: files sync follows an apply that never reported __DONE__ with an
+        // unlocked rm of its stage, which is cleanup, not the op's command.
+        if (command?.startsWith("sh -c 'L=/tmp/sshepherd-lock-") !== true) {
+          command = args[args.length - 1] ?? null;
+        }
       }
       return { code: 0, stdout: '', stderr: '', timedOut: false };
     };

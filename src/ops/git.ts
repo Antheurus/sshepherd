@@ -331,14 +331,22 @@ const NO_UPSTREAM = '__NO_UPSTREAM__';
 const LOCAL_COMMAND_KEY = '__LOCAL_COMMAND_KEY__';
 const LOCAL_CONFIG_UNREADABLE = '__LOCAL_CONFIG_UNREADABLE__';
 
-/** Keys of the repository's own config (local and worktree scope, includes followed) whose value
- *  `git pull` would run as a command or that would re-open a transport the pull closes; the
- *  machine's global and system config stay trusted. Matched by `git config --get-regexp`, which
- *  lowercases section and key names. */
+/** Key families of the repository's own config (local and worktree scope, includes followed) that
+ *  `git pull` (fetch, then a fast-forward merge) would run as a command or a helper, that re-open a
+ *  transport the pull closes, that pull in config the check never read, or that replace the TLS
+ *  trust anchor: the remote's upload-pack, the ssh command and git proxy, the alternate-refs
+ *  command, askpass and the editors, filter, diff and merge drivers, gpg programs, uploadpack hooks,
+ *  every credential key (a `!cmd` helper runs on a 401), protocol allows, include and includeIf
+ *  paths, and http's sslCAInfo/sslCAPath. The machine's global and system config stay trusted.
+ *  Matched by `git config --get-regexp` against names it lowercases in section and key, so a family
+ *  matches in any case; a subsection keeps its case and is matched by `.+`. Left out on purpose:
+ *  core.fsmonitor, core.hooksPath, core.pager and diff.external, which `gp`'s own `-c` outranks. */
 const PULL_COMMAND_KEYS =
-  '^(remote\\..+\\.(uploadpack|receivepack)|core\\.(sshcommand|gitproxy)|filter\\..+\\.(smudge|clean|process)|protocol\\.(.+\\.)?allow)$';
-/** Remote URLs and their rewrites, read with their values: an `ext::` or `fd::` URL runs a command. */
-const PULL_URL_KEYS = '^(remote\\..+\\.(url|pushurl)|url\\..+\\.(insteadof|pushinsteadof))$';
+  '^(remote\\..+\\.(uploadpack|receivepack)|core\\.(sshcommand|gitproxy|alternaterefscommand|askpass|editor)|sequence\\.editor|filter\\..+\\.(smudge|clean|process)|diff\\..+\\.(command|textconv)|merge\\..+\\.driver|gpg\\.(.+\\.)?program|uploadpack\\..+|credential\\..+|protocol\\.(.+\\.)?allow|include\\.path|includeif\\..+\\.path|http\\.(.+\\.)?(sslcainfo|sslcapath))$';
+/** Keys read with their values: remote URLs and their rewrites (an `ext::` or `fd::` URL runs a
+ *  command) and `http[.<url>].sslVerify`, refused when it is false (TLS verification off). */
+const PULL_URL_KEYS =
+  '^(remote\\..+\\.(url|pushurl)|url\\..+\\.(insteadof|pushinsteadof)|http\\.(.+\\.)?sslverify)$';
 
 /** The change `git pull` makes, after `gitPrelude`'s checks: fetch and fast-forward only, never a
  *  rebase or a merge commit, never into submodules. It refuses a repository whose own config names
@@ -350,13 +358,13 @@ const PULL_URL_KEYS = '^(remote\\..+\\.(url|pushurl)|url\\..+\\.(insteadof|pushi
  *  not one of the refusals below. */
 function gitPullBody(): string[] {
   return [
-    'gp() { git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= -c protocol.ext.allow=never -c protocol.fd.allow=never -C "$p" "$@"; }',
+    'gp() { GIT_TERMINAL_PROMPT=0 git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= -c protocol.ext.allow=never -c protocol.fd.allow=never -C "$p" "$@"; }',
     `b=$(gb symbolic-ref --short -q HEAD) || { echo ${DETACHED}; exit 0; }`,
     `u=$(gb rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || { echo ${NO_UPSTREAM}; exit 0; }`,
     'lk() { s=$1; shift; gb config "$s" --includes "$@"; c=$?; [ "$c" -le 1 ] || [ "$s" = --worktree ]; }',
     `keys=$(lk --local --name-only --get-regexp ${shq(PULL_COMMAND_KEYS)} && lk --worktree --name-only --get-regexp ${shq(PULL_COMMAND_KEYS)} 2>/dev/null) || { echo ${LOCAL_CONFIG_UNREADABLE}; exit 0; }`,
     `urls=$(lk --local --get-regexp ${shq(PULL_URL_KEYS)} && lk --worktree --get-regexp ${shq(PULL_URL_KEYS)} 2>/dev/null) || { echo ${LOCAL_CONFIG_UNREADABLE}; exit 0; }`,
-    `bad=$(printf '%s\n' "$urls" | grep -E '(^|[ .])(ext|fd)::' | cut -d' ' -f1)`,
+    `bad=$(printf '%s\n' "$urls" | grep -iE '(^|[ .])(ext|fd)::|^http\\.(.+\\.)?sslverify (false|no|off|0)?$' | cut -d' ' -f1)`,
     `if [ -n "$keys$bad" ]; then printf '%s\n%s\n' "$keys" "$bad" | sed '/^$/d' | sort -u | sed 's/^/${LOCAL_COMMAND_KEY}\t/'; exit 0; fi`,
     // The transports the pull may use: the network ones, and file only when the upstream remote's
     // own URL is a local path.
@@ -413,7 +421,7 @@ function refusePull(text: string, ctx: OpContext): void {
   if (keys.length > 0) {
     throw new OpError(
       'VALIDATION_ERROR',
-      `git pull: the repository's own config sets ${keys.join(', ')}, which git would run as a command (or a transport that runs one) during a pull; nothing changed`,
+      `git pull: the repository's own config sets ${keys.join(', ')}, which git would run as a command or helper (or a transport that runs one), that pulls in config sshepherd did not read, or that weakens TLS verification during a pull; nothing changed`,
       {
         hint: `If that config is intended, run git pull by hand on the host; otherwise a human removes it there (git -C ${path} config --local --unset <key>). sshepherd never pulls through a command the repository's config names.`,
         data: { keys },

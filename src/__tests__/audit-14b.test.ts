@@ -23,7 +23,7 @@ let scratch = '';
 let env: Record<string, string> = {};
 
 function onHost(script: string): string {
-  const proc = Bun.spawnSync(['docker', 'exec', DEBIAN, 'sh', '-c', script], {
+  const proc = Bun.spawnSync(['docker', 'exec', DEBIAN, 'sh', '-c', `umask 022\n${script}`], {
     stdout: 'pipe',
     stderr: 'pipe',
   });

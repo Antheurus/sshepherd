@@ -1260,11 +1260,12 @@ function sha256File(path: string): string {
   return hasher.digest('hex');
 }
 
-/** One line per directory (`d - - - <rel>`) then per file (`f <index> <sha256> <mode> <rel>`): the
- *  path is the last field, so `read -r k i h m p` keeps any blank inside it. */
+/** One line per directory (`d <index> - - <rel>`) then per file (`f <index> <sha256> <mode> <rel>`):
+ *  the path is the last field, so `read -r k i h m p` keeps any blank inside it, and the apply step
+ *  reports an entry by `<k><index>` (`f12`, `d3`), never by its path. */
 function syncManifest(source: SyncSource, hashes: string[]): string {
   return [
-    ...source.dirs.map((rel) => `d - - - ${rel}`),
+    ...source.dirs.map((rel, index) => `d ${index} - - ${rel}`),
     ...source.files.map((file, index) => `f ${index} ${hashes[index]} ${file.mode} ${file.rel}`),
   ]
     .map((line) => `${line}\n`)
@@ -1335,42 +1336,55 @@ function syncCompareScript(stage: string, dest: string, alias: string): string {
 }
 
 /** Directories the apply step writes through that a user other than the ssh login (or root) could
- *  swap for a symlink mid-run: owned by another uid, or group- or other-writable without the sticky
- *  bit. Checked over the destination's ancestors, the destination and every manifest directory that
- *  already exists; one `find` over the list, `unsafe <path>` per hit. */
+ *  swap for a symlink, or plant an entry in, mid-run. The destination and every manifest directory
+ *  that already exists are written INTO, so any group or other write bit makes them unsafe, sticky
+ *  or not (a sticky bit stops a rename of another's entry, never a new entry under a name the sync
+ *  is about to use). The ancestors are only walked through, so there a sticky bit is enough: the
+ *  next component down is itself checked to belong to the login or root, and sticky keeps anyone
+ *  else from renaming it. Owned by another uid is unsafe everywhere. One `find` per list; prints
+ *  `unsafes <count>` and the first `FILES_SYNC_MAX_LISTED_PATHS` as `unsafe <path>`. */
 const SYNC_UNSAFE_DIRS = [
   'me=$(id -u)',
-  `{ if [ "$new" = 0 ]; then a=$r; else a=\${r%/*}; fi; [ -n "$a" ] || a=/`,
+  `{ a=\${r%/*}; [ -n "$a" ] || a=/`,
   `while :; do printf "%s\\n" "$a"; [ "$a" = / ] && break; a=\${a%/*}; [ -n "$a" ] || a=/; done`,
-  'if [ "$new" = 0 ]; then while IFS=" " read -r k i h m p; do if [ "$k" = d ] && [ -d "$r/$p" ]; then printf "%s\\n" "$r/$p"; fi; done < "$S/m"; fi',
   `} | tr '\\n' '\\000' | xargs -0 sh -c 'find "$@" -maxdepth 0 -type d \\( \\( ! -user "$0" ! -user 0 \\) -o \\( -perm -0002 ! -perm -1000 \\) -o \\( -perm -0020 ! -perm -1000 \\) \\) -print' "$me" > "$S/u" || { echo __UNSAFE_UNCHECKED__; exit 0; }`,
-  'if [ -s "$S/u" ]; then sed "s/^/unsafe /" "$S/u"; exit 0; fi',
+  'if [ "$new" = 0 ]; then',
+  '{ printf "%s\\n" "$r"; while IFS=" " read -r k i h m p; do if [ "$k" = d ] && [ -d "$r/$p" ]; then printf "%s\\n" "$r/$p"; fi; done < "$S/m"',
+  `} | tr '\\n' '\\000' | xargs -0 sh -c 'find "$@" -maxdepth 0 -type d \\( \\( ! -user "$0" ! -user 0 \\) -o -perm -0002 -o -perm -0020 \\) -print' "$me" >> "$S/u" || { echo __UNSAFE_UNCHECKED__; exit 0; }`,
+  'fi',
+  `if [ -s "$S/u" ]; then echo "unsafes $(wc -l < "$S/u")"; head -n ${FILES_SYNC_MAX_LISTED_PATHS} "$S/u" | sed "s/^/unsafe /"; exit 0; fi`,
 ];
 
 /** Resolves `$t`'s directory physically (`cd -P`, a builtin) into `$x`, the path to write or read,
- *  and prints `outside <rel>` (status 1) when it is not under the destination's real path. */
+ *  and prints `outside <ref>` (status 1) when it is not under the destination's real path. */
 const SYNC_PHYSICAL = [
   `phys() { cd -P "\${t%/*}" 2>/dev/null || return 2; x="$PWD/\${t##*/}"; cd /`,
-  'case "$x" in "$rp"*) [ ! -L "$x" ] && return 0 ;; esac; printf "outside %s\\n" "$p"; return 1; }',
+  'case "$x" in "$rp"*) [ ! -L "$x" ] && return 0 ;; esac; printf "outside %s\\n" "$f"; return 1; }',
 ];
 
 /** The change itself, run under the alias's remote lock: every staged file's sha256 checked (one
  *  `sha256sum` over the stage), every destination entry checked for a symlink or a type conflict,
  *  every directory it writes through checked for another writer (`SYNC_UNSAFE_DIRS`), all before
  *  anything is written. Then each directory made (under the login's umask) and each staged file
- *  copied, under umask 077, beside its target and renamed over it: a new file takes the source's
- *  permission bits, an overwritten one keeps its owner, group and permission bits (read with
- *  `stat`, set on the copy with chown + chmod before the rename). Every write and the final sha256
- *  pass go through the physical path and refuse one outside the destination's real path. Prints
- *  `add|over|fail|mismatch|conflict|unsafe|outside <rel>`, `badstage <index>` and `__DONE__`; the
- *  stage directory is removed on exit. */
-function syncApplyScript(stage: string, dest: string, alias: string, runId: string): string {
+ *  written into a fresh temp file that `mktemp` created exclusively (O_EXCL, a random name) beside
+ *  its target, under umask 077, and renamed over it; the temp is written only while it is still a
+ *  regular file and never a symlink, so nothing planted under a predictable name is followed. A new
+ *  file takes the source's permission bits, an overwritten one keeps its owner, group and
+ *  permission bits (read with `stat`, set on the temp with `chown -h` + chmod before the rename).
+ *  Every write and the final sha256 pass go through the physical path and refuse one outside the
+ *  destination's real path. Every entry is reported by its manifest ref, never its path, so the
+ *  report stays a few bytes per file: `add|over|fail|mismatch|conflict|outside <ref>`,
+ *  `badstage <index>`, `unsafes`/`unsafe`, then `__DONE__`. The stage and an unrenamed temp are
+ *  removed on exit, a hangup, an interrupt, a TERM or a broken pipe included. */
+function syncApplyScript(stage: string, dest: string, alias: string): string {
   return shellJoin([
     'sh',
     '-c',
     [
       `S=${shq(stage)}`,
-      `trap 'rm -rf "$S"' EXIT`,
+      'n=',
+      `trap 'rm -rf "$S"; [ -z "$n" ] || rm -f -- "$n"' EXIT`,
+      "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 141' PIPE",
       '[ -f "$S/m" ] || { echo __STAGE_GONE__; exit 0; }',
       ...syncDestLines(dest, alias),
       'cd / || exit 70',
@@ -1381,10 +1395,10 @@ function syncApplyScript(stage: string, dest: string, alias: string, runId: stri
       `printf '%s\\n' "$hs" | awk 'NR == FNR { got[$2] = $1; next } $1 == "f" && ($2 in got) && got[$2] != $3 { print "badstage " $2; bad = 1 } END { exit bad }' - "$S/m" || exit 0`,
       'if [ "$new" = 0 ]; then',
       'while IFS=" " read -r k i h m p; do',
-      't="$r/$p"',
-      'if [ -L "$t" ]; then printf "conflict %s\\n" "$p"; bad=1',
-      'elif [ "$k" = d ] && [ -e "$t" ] && [ ! -d "$t" ]; then printf "conflict %s\\n" "$p"; bad=1',
-      'elif [ "$k" = f ] && [ -d "$t" ]; then printf "conflict %s\\n" "$p"; bad=1; fi',
+      't="$r/$p"; f="$k$i"',
+      'if [ -L "$t" ]; then printf "conflict %s\\n" "$f"; bad=1',
+      'elif [ "$k" = d ] && [ -e "$t" ] && [ ! -d "$t" ]; then printf "conflict %s\\n" "$f"; bad=1',
+      'elif [ "$k" = f ] && [ -d "$t" ]; then printf "conflict %s\\n" "$f"; bad=1; fi',
       'done < "$S/m"',
       'fi',
       '[ "$bad" = 0 ] || exit 0',
@@ -1392,25 +1406,26 @@ function syncApplyScript(stage: string, dest: string, alias: string, runId: stri
       ...SYNC_PHYSICAL,
       '[ "$new" = 0 ] || { umask "$u0"; mkdir "$r" || { printf "fail %s\\n" .; exit 0; }; umask 077; }',
       'while IFS=" " read -r k i h m p; do',
-      't="$r/$p"',
-      'if [ "$k" = d ]; then [ -d "$t" ] || { umask "$u0"; mkdir "$t" || printf "fail %s\\n" "$p"; umask 077; }; continue; fi',
+      't="$r/$p"; f="$k$i"',
+      'if [ "$k" = d ]; then [ -d "$t" ] || { umask "$u0"; mkdir "$t" || printf "fail %s\\n" "$f"; umask 077; }; continue; fi',
       '[ -f "$S/$i" ] || continue',
-      'phys; c=$?; [ "$c" = 1 ] && continue; [ "$c" = 0 ] || { printf "fail %s\\n" "$p"; continue; }',
-      '[ -d "$x" ] && { printf "fail %s\\n" "$p"; continue; }',
-      `n="$x.sshepherd-${runId}"`,
+      'phys; c=$?; [ "$c" = 1 ] && continue; [ "$c" = 0 ] || { printf "fail %s\\n" "$f"; continue; }',
+      '[ -d "$x" ] && { printf "fail %s\\n" "$f"; continue; }',
+      `n=$(mktemp "\${x%/*}/.sshepherd-XXXXXXXX") || { n=; printf "fail %s\\n" "$f"; continue; }`,
+      'y=0',
+      'if [ -f "$n" ] && [ ! -L "$n" ] && cat -- "$S/$i" > "$n"; then',
       'if [ -e "$x" ]; then',
       `w=over; set -- $(stat -c "%a %u %g" -- "$x"); a=00$1; a=\${a#\${a%???}}`,
-      'cp -- "$S/$i" "$n" && chown -- "$2:$3" "$n" && chmod -- "$a" "$n" && mv -f -- "$n" "$x"',
-      'else',
-      'w=add; cp -- "$S/$i" "$n" && chmod -- "$m" "$n" && mv -f -- "$n" "$x"',
+      'chown -h -- "$2:$3" "$n" && chmod -- "$a" "$n" && y=1',
+      'else w=add; chmod -- "$m" "$n" && y=1; fi',
       'fi',
-      'if [ $? -eq 0 ]; then printf "%s %s\\n" "$w" "$p"; else rm -f -- "$n"; printf "fail %s\\n" "$p"; fi',
+      'if [ "$y" = 1 ] && [ -f "$n" ] && [ ! -L "$n" ] && mv -f -- "$n" "$x"; then n=; printf "%s %s\\n" "$w" "$f"; else rm -f -- "$n"; n=; printf "fail %s\\n" "$f"; fi',
       'done < "$S/m"',
       'while IFS=" " read -r k i h m p; do',
       '[ "$k" = f ] || continue',
-      't="$r/$p"',
-      'phys; c=$?; [ "$c" = 1 ] && continue; [ "$c" = 0 ] || { printf "mismatch %s\\n" "$p"; continue; }',
-      'set -- $(sha256sum < "$x" 2>/dev/null) -; [ "$1" = "$h" ] || printf "mismatch %s\\n" "$p"',
+      't="$r/$p"; f="$k$i"',
+      'phys; c=$?; [ "$c" = 1 ] && continue; [ "$c" = 0 ] || { printf "mismatch %s\\n" "$f"; continue; }',
+      'set -- $(sha256sum < "$x" 2>/dev/null) -; [ "$1" = "$h" ] || printf "mismatch %s\\n" "$f"',
       'done < "$S/m"',
       'echo __DONE__',
     ].join('\n'),
@@ -1617,6 +1632,20 @@ function linesOf(stdout: string, kind: string): string[] {
     .map((line) => line.slice(kind.length + 1));
 }
 
+/** The apply step's `<kind> <ref>` lines as paths: `f<index>` a manifest file, `d<index>` a manifest
+ *  directory, `.` the destination itself. */
+function refsOf(stdout: string, kind: string, source: SyncSource): string[] {
+  return linesOf(stdout, kind).map((ref) => {
+    const index = Number(ref.slice(1));
+    const rel = ref.startsWith('f')
+      ? source.files[index]?.rel
+      : ref.startsWith('d')
+        ? source.dirs[index]
+        : undefined;
+    return rel ?? ref;
+  });
+}
+
 async function runFilesSync(
   ctx: OpContext,
   sshConfigPath: string,
@@ -1674,12 +1703,13 @@ async function runFilesSync(
     const applyStartedAtMs = Date.now();
     const result = await run(
       ctx.alias,
-      lock.wrap(syncApplyScript(stage, dest, ctx.alias, lock.runId), FILES_SYNC_APPLY_TIMEOUT_SEC),
+      lock.wrap(syncApplyScript(stage, dest, ctx.alias), FILES_SYNC_APPLY_TIMEOUT_SEC),
       FILES_SYNC_APPLY_TIMEOUT_SEC,
       transport,
     );
     const settled = lock.settle(result.raw.commandStderr);
-    stageRemoved = settled.held === null && result.error === null;
+    stageRemoved =
+      settled.held === null && result.error === null && result.raw.stdout.includes('__DONE__');
     if (settled.held !== null) {
       throw new OpError('LOCK_HELD', settled.held.message, {
         hint: settled.held.hint,
@@ -1707,7 +1737,7 @@ async function runFilesSync(
         },
       );
     }
-    const conflicts = linesOf(stdout, 'conflict');
+    const conflicts = refsOf(stdout, 'conflict', source);
     if (conflicts.length > 0) {
       throw new OpError(
         'VALIDATION_ERROR',
@@ -1720,27 +1750,47 @@ async function runFilesSync(
     }
     const unsafe = linesOf(stdout, 'unsafe');
     if (unsafe.length > 0) {
+      const unsafeCount = Number(linesOf(stdout, 'unsafes')[0] ?? unsafe.length) || unsafe.length;
       throw new OpError(
         'VALIDATION_ERROR',
-        `files sync: ${unsafe.length} directory(ies) the sync writes through can be changed by a user other than the ssh login (owned by another user, or group- or other-writable without the sticky bit), so one could be swapped for a symlink mid-run (first: ${unsafe[0]}); nothing was written`,
+        `files sync: ${unsafeCount} directory(ies) the sync writes through can be changed by a user other than the ssh login (owned by another user, or group- or other-writable: the destination and its directories sticky or not, an ancestor only without the sticky bit), so one could be swapped for a symlink or have a name planted in it mid-run (first: ${unsafe[0]}); nothing was written`,
         {
           hint: "Sync as that directory's owner (an alias that logs in as it), or have a human tighten its owner or permissions on the host.",
           data: { unsafe_directories: listed(unsafe) },
         },
       );
     }
-    const added = linesOf(stdout, 'add');
-    const overwritten = linesOf(stdout, 'over');
-    const failed = linesOf(stdout, 'fail');
-    const mismatched = linesOf(stdout, 'mismatch');
-    const outside = [...new Set(linesOf(stdout, 'outside'))];
+    const added = refsOf(stdout, 'add', source);
+    const overwritten = refsOf(stdout, 'over', source);
+    const failed = refsOf(stdout, 'fail', source);
+    const mismatched = refsOf(stdout, 'mismatch', source);
+    const outside = [...new Set(refsOf(stdout, 'outside', source))];
     const undo = syncUndo(added.length, overwritten.length);
-    if (
-      !stdout.includes('__DONE__') ||
-      failed.length > 0 ||
-      mismatched.length > 0 ||
-      outside.length > 0
-    ) {
+    if (!stdout.includes('__DONE__')) {
+      const reported = new Set(
+        ['add', 'over', 'fail', 'outside'].flatMap((kind) =>
+          linesOf(stdout, kind).filter((ref) => ref.startsWith('f')),
+        ),
+      );
+      const unknown = Math.max(changed.length - reported.size, 0);
+      throw new OpError(
+        'COMMAND_FAILED',
+        `files sync: the apply step stopped before it reported every file (${result.raw.outputTruncated === true ? 'its output was cut at the read ceiling' : 'it ended without its closing line'}): ${added.length + overwritten.length} of ${changed.length} changed file(s) written, ${failed.length} failed, ${outside.length} outside, and ${unknown} unknown — not verified`,
+        {
+          hint: 'The unknown files may or may not be in place; run it again (identical files are skipped) and read the host with files ls.',
+          data: {
+            verified: false,
+            unknown,
+            failed: listed(failed),
+            outside: listed(outside),
+            added_paths: listed(added),
+            overwritten_paths: listed(overwritten),
+            undo,
+          },
+        },
+      );
+    }
+    if (failed.length > 0 || mismatched.length > 0 || outside.length > 0) {
       throw new OpError(
         'VALIDATION_ERROR',
         `files sync: ${failed.length} path(s) could not be written, ${outside.length} resolve outside the destination's real path, and ${mismatched.length} file(s) on the host do not match the sha256 manifest after the transfer`,
@@ -1825,7 +1875,6 @@ const filesSync: OpSpec<FilesSyncResult> = {
         syncStageDir('<run_id>'),
         reqStr(ctx, 'remote_path'),
         ctx.alias,
-        '<run_id>',
       ),
       undo: 'files sync adds and updates, it never deletes: the real run lists every path it added (remove them to undo) and every file it overwrote, of which it keeps no previous copy; fetch any you may need first with files download.',
       counts: { files: source.files.length, directories: source.dirs.length, bytes: source.bytes },
