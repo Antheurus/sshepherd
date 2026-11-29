@@ -6,7 +6,10 @@
 - A parameter can no longer turn into shell code: shell metacharacters and line breaks are refused, `${name}` inside quotes, `$(...)`, backticks and a nested shell are refused when the recipe is loaded (the error names the recipe, step and parameter), and a parameter in command position, also right after `nohup`, `nice`, `timeout`, `sudo`, `setsid`, `stdbuf` or `env`, is refused. A parameter can never name the program to run. `references/recipes-v2.md` lists the allowed and refused placements.
 - New step kinds: `upload` and `image-load` (sha256-checked files that sit next to the recipe), `snapshot-tag` (tags the current image as `pre-<run_id>` and records it for rollback), `recreate`, `build` (runs detached and returns its log path), and `migrate` with a service and arguments. A step can also be `script = "..."`: the file's sha256 appears in `--dry-run` and a file that changed since is refused.
 - `deploy run` and `deploy migrate` audit rows record the sha256 of every script, upload and image-load file by step name, never contents; dry-run rows too.
-- Not yet in this version: recipe steps for SQL, HTTP, wait-until and env checks, and path parameters.
+- Deploy recipes (format 2) can run SQL against a pg-target: read-only queries with a row cap, or governed writes as the target's write role.
+- New `http`, `wait-until` and `env-check` recipe steps: call a local URL with a header filled from the server's `.env`, wait for a URL, port, file or finished build, and check required env keys. Values never leave the server.
+- `path-under-workdir` params now run: each value is checked on the server before any step, and a symlink out, a newline name or a folder another user can write is refused.
+- Recipe loading reads `#` comments the way the shell does, and a param can no longer name the program after flock, chroot, doas, ionice, unshare, nsenter, taskset, chrt, su, runuser, setpriv, `find -exec`, docker/compose exec|run or `kubectl exec --`.
 
 ## v0.4.0-rc.18 — See how often raw ssh is used, and a guard for it (guard not installed yet)
 
@@ -72,6 +75,8 @@
 - A `sed` script can no longer hide a write or a command behind a branch label (`tx w file`, `:x s/^/x/w file`): labels are read the GNU way and the busybox way, and the script is refused where the two disagree.
 - `systemctl status ssh` and similar unit checks now run in a read-only definition without `allow_shell`.
 - ACTION REQUIRED on hosts that use sudo path definitions: sudoers must allow `<program>` and `realpath` for the user. It must not allow `sh`. Definitions that run `sudo ... git` still need `sudo sh` and so a wider sudoers; prefer a literal git definition without sudo.
+- sudo log reads work again on stock Ubuntu: a sudo path param under `/var/log` (root:syslog) or `/var/log/nginx` (www-data) runs, because system service accounts (uid below `UID_MIN`, not `nobody`) count as trusted writers. Folders a login user can write are still refused.
+- New per-definition option `sudo_strict_writers = true` keeps the stricter rule (only root and the target user trusted).
 
 ## v0.4.0-rc.19 — Add a server in one command
 
