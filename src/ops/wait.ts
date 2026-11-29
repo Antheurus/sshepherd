@@ -122,7 +122,7 @@ const NOT_MET_EXIT = 3;
 const WAIT_LINE = /^__WAIT__ (ok|timeout|nohealthcheck) (\d+) (\d+) (\S*)$/m;
 
 /** One shell function per condition: `check` sets `$st` to what it saw and returns 0 once met. */
-function checkFunction(condition: Condition): string[] {
+export function checkFunction(condition: Condition): string[] {
   switch (condition.kind) {
     case 'healthy':
       return [
@@ -181,11 +181,22 @@ function waitScript(ctx: OpContext): string {
   const condition = parseCondition(reqStr(ctx, 'until'));
   const since = sinceOf(ctx, condition);
   const deadlineMs = (budgetSec(ctx) - WAIT_REPLY_GRACE_SEC) * 1000;
+  return waitLoopScript(checkFunction(condition), since, deadlineMs, WAIT_POLL_INTERVAL_SEC);
+}
+
+/** The polling loop of `waitScript` around any `check` function (`checkFunction`'s contract: set
+ *  `$st`, return 0 once met), sleeping at most `intervalSec` between checks. */
+export function waitLoopScript(
+  checkLines: string[],
+  since: string | null,
+  deadlineMs: number,
+  intervalSec: number,
+): string {
   const lines = [
     `now_ms() { if [ -r /proc/uptime ]; then awk '{ printf "%d", $1 * 1000 }' /proc/uptime; else echo $(($(date +%s) * 1000)); fi; }`,
     `s=${since === null ? '$(date +%s)' : shq(since)}`,
     `dl=${deadlineMs}`,
-    ...checkFunction(condition),
+    ...checkLines,
     'start=$(now_ms); n=0; st=',
     'while :; do',
     '  n=$((n + 1))',
@@ -193,7 +204,7 @@ function waitScript(ctx: OpContext): string {
     '  el=$(($(now_ms) - start))',
     `  if [ "$el" -ge "$dl" ]; then printf '__WAIT__ timeout %s %s %s\\n' "$n" "$el" "$st"; exit ${NOT_MET_EXIT}; fi`,
     '  r=$(( (dl - el + 999) / 1000 ))',
-    `  if [ "$r" -gt ${WAIT_POLL_INTERVAL_SEC} ]; then r=${WAIT_POLL_INTERVAL_SEC}; fi`,
+    `  if [ "$r" -gt ${intervalSec} ]; then r=${intervalSec}; fi`,
     '  sleep "$r"',
     'done',
   ];

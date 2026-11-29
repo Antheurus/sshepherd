@@ -11,6 +11,7 @@ import {
   buildRollbackCommand,
   buildRunScript,
   loadRecipe,
+  PATH_REFUSED_MARKER,
   parseFailedStepMarker,
   planRecipe,
   type RecipeStep,
@@ -620,7 +621,7 @@ describe('format 2 — param value rules', () => {
     expect(err.extras.hint).toContain('tag, services, settle, port');
   });
 
-  test('a path-under-workdir param is shown in a plan but refused for a run', () => {
+  test('a path-under-workdir param is shown in a plan and checked on the host before a run', () => {
     const path = v2Recipe([
       '[params.file]',
       'type = "path-under-workdir"',
@@ -632,8 +633,11 @@ describe('format 2 — param value rules', () => {
     const recipe = loadRecipe('p', path);
     const plan = planRecipe(bindRecipe(recipe, 'app-a', packed('file=conf/app.env'), false));
     expect(plan.steps[0]?.remote_command).toContain("cat '\\''conf/app.env'\\''");
-    const err = opErrorOf(() => bindRecipe(recipe, 'app-a', packed('file=conf/app.env'), true));
-    expect(err.message).toContain('path params arrive in the next release step');
+    const bound = bindRecipe(recipe, 'app-a', packed('file=conf/app.env'), true);
+    expect(bound.pathChecks).toEqual([{ name: 'file', value: 'conf/app.env' }]);
+    const script = buildRunScript(bound.steps, bound.workdir, undefined, bound.pathChecks);
+    expect(script.indexOf(PATH_REFUSED_MARKER)).toBeGreaterThan(-1);
+    expect(script.indexOf('realpath -e --')).toBeLessThan(script.indexOf('cat '));
     expect(
       opErrorOf(() => bindRecipe(recipe, 'app-a', packed('file=../etc/passwd'), false)).code,
     ).toBe('INVALID_ARGS');

@@ -62,7 +62,7 @@ is read. An unknown field for the type is refused.
 | `duration` | none | a whole number plus `s`, `m` or `h` (`30s`, `5m`, `2h`), no leading zero, at most 24h |
 | `string` | `pattern` (required) | values matching `pattern`, which must be written anchored, `^...$`; it is compiled once, at load |
 | `list` | `items` (a table: one of the types above) | comma-separated items, each checked against `items`; at most 32 items |
-| `path-under-workdir` | none | declared and parsed now; a plan (`--dry-run`) shows it, a real run is refused until the host-side `realpath` check lands in the next release step |
+| `path-under-workdir` | none | a path relative to the workdir or absolute inside it, with no `.` or `..` segment; checked again on the host before any step (below) |
 
 Every value, of every type: at most 512 bytes (a whole list value included), never empty, never
 starting with `-` (it would be read as an option), and no NUL, line break, tab or other control
@@ -85,7 +85,7 @@ them. It is substituted in a step's `run` (shell, compose, migrate), `target` (h
   as one word as before. A list param there is refused when the recipe loads.
 - `$${...}` is a literal `${...}`; write a shell `${VAR:-x}` as `$${VAR:-x}`. Any other `$`
   (`$HOME`, `$(cmd)`) is shell text and is left alone.
-- `${env:KEY}` is not a param and is left as written (reserved for the http step).
+- `${env:KEY}` is not a param: it is read on the host, in an `http` step's `headers` only (below).
 - `${name}` naming a param `[params]` does not declare, or `${...}` that is not a param name, is
   refused when the recipe loads, naming the recipe, the step and the name.
 
@@ -157,13 +157,39 @@ filling one word per value.
 - **`build`** writes the build's output to `$HOME/.local/state/sshepherd/runs/<run_id>/step-<index>.build.log`
   on the host (under `setsid` when the host has it, else `nohup`), and the log's last line is
   `__SSHEPHERD_BUILD_EXIT__ <status>` once the build ends. The step's result carries `pid` and
-  `log`. The step returns before the build finishes: pair it with a later `wait-until` step (it arrives in the next release
-  step) that waits on that log line before anything uses the built image.
+  `log`. The step returns before the build finishes: pair it with a later `wait-until` step
+  (`until = "build:<step name>"`) that waits on that log line before anything uses the built image.
 
-A recipe holding `upload`, `image-load`, `snapshot-tag` or `build` returns `data.results` beside
+A recipe holding `upload`, `image-load`, `snapshot-tag`, `build` or one of the executor kinds below returns `data.results` beside
 `data.output`: one entry per such step, `{index, name, kind, ...}` with the fields above (`upload`:
 `sha256`, `dest`; `image-load`: `sha256`). A failed run carries them in `error.data.results`, with
 `error.data.failed_step`.
+
+### Path params on the host
+
+Before any step runs, under the alias's remote lock, every `path-under-workdir` value is resolved on
+the host by the rules `exec` holds a path param to: `realpath -e` read through a sentinel, refused
+when the result holds a line break, when it is not the resolved workdir or under it (a symlink out
+is caught here), or when a directory on the way from `/` can be written by a user other than root
+or the login user. A refusal is `VALIDATION_ERROR` naming the param and the reason, and no step
+runs. The value is substituted as written; `deploy migrate` runs the same check and reports a
+refusal in `error.data.path_refused`.
+
+### Executor step kinds
+
+These four run one of sshepherd's own on-host executors, never new transport or new shell, and
+each lands in `data.results` (or `error.data.results` when a step fails).
+
+| Kind | Fields | Runs |
+|---|---|---|
+| `sql` | `target` (a pg-target), `query` or `file` (under the recipe's directory, sha256-pinned like `script`), `mode = "read" \| "write"`, `max_rows` (default 200, `RECIPE_SQL_MAX_ROWS`), `timeout` (default 30 s, `RECIPE_SQL_TIMEOUT_SEC`) | read: the `db query` command (SELECT only, read-only transaction, row cap, `deny_columns` masking); write: the `db exec` command (one transaction as `write_role`, statement guards, DDL refused). The target must be on the run's alias. Result: `rows`, `row_count`, `truncated`, `masked_columns`; or `committed`, `row_count`, `statements`, `tables`, `sql_sha256`. |
+| `http` | `url`, `method` (GET, HEAD, POST; default GET), `expect` (default 200), `extract` (a dot path into the JSON body, such as `data.items.0.id`), `headers` (one header: `{ X-Api-Key = "${env:KEY}" }` or `{ Authorization = "Bearer ${env:KEY}" }`), `json` (POST body) | the `http get` / `http send` script: a loopback URL or a `[<alias>.http] allow` entry; `KEY` read on the host from `<workdir>/.env` (which must be on files-allowlist.toml, as `--auth env:KEY@file=` needs), masked out of the body, and never returned; a cookie jar under the run's directory, removed when the step ends. A status other than `expect` fails the step. Result: `status`, `ms`, `headers_names`, `body_bytes`, `extract`. |
+| `wait-until` | `until`: `url:<url>[:status=<code>]`, `port-open:<port>`, `file:<path under the workdir>` or `build:<build step>`; `timeout` (default 120 s, `RECIPE_WAIT_UNTIL_TIMEOUT_SEC`), `interval` (default 2 s, `WAIT_POLL_INTERVAL_SEC`); both at most 300 s | the `wait for` polling loop. `build:` waits for that step's log to end with `__SSHEPHERD_BUILD_EXIT__ <code>`; a non-zero code fails the step at once. Result: `met`, `attempts`, `elapsed_ms`, `last_state`. |
+| `env-check` | `required` (key names), `file` (relative to the workdir, default `.env`) | `env keys`' dotenv reader on the host, which prints names and set/empty only. A key missing or empty fails the step. Result: `missing` (names, never values). |
+
+`${name}` params work in an `http` step's `url`. SQL text never takes one: a `${...}` in `query`
+or the `file` is refused at load, because the db executor has no bind variables to carry a value
+and a param is never spliced into SQL. `--dry-run` shows each step's full command.
 
 ### The runs file
 

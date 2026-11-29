@@ -2,6 +2,9 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
+  DB_EXEC_MAX_SQL_BYTES,
+  DB_QUERY_MAX_ROWS,
+  DEPLOY_TIMEOUT_SEC,
   HTTP_CONNECT_TIMEOUT_SEC,
   RECIPE_HTTP_PROBE_TIMEOUT_SEC,
   RECIPE_MAX_DURATION_SEC,
@@ -10,9 +13,19 @@ import {
   RECIPE_MAX_PARAM_BYTES,
   RECIPE_MAX_PARAMS,
   RECIPE_SCRIPT_MAX_BYTES,
+  RECIPE_SQL_MAX_ROWS,
+  RECIPE_SQL_TIMEOUT_SEC,
   RECIPE_UPLOAD_MAX_BYTES,
+  RECIPE_WAIT_UNTIL_TIMEOUT_SEC,
+  WAIT_POLL_INTERVAL_SEC,
 } from './limits.ts';
 import { shellJoin, shq } from './quote.ts';
+import {
+  hasControlChar,
+  ownerWalkHelpers,
+  pathUnderRoot,
+  SHELL_METACHARS,
+} from './shell-values.ts';
 import { didYouMean } from './suggest.ts';
 import { parseTomlFile } from './toml-parse.ts';
 import { type OpContext, OpError } from './types.ts';
@@ -128,6 +141,63 @@ export interface WaitStep {
   depends_on?: string;
 }
 
+/** A step that runs one of sshepherd's own on-host executors (`db query` / `db exec`, `http`,
+ *  `wait for`, `env keys`). Its script needs the pg target, the http allowlist and the run's id, so
+ *  ops/deploy.ts resolves it into `remote` before the step is planned or run. */
+interface HostExecutorStep {
+  name: string;
+  depends_on?: string;
+  /** The step's shell, set by `resolveHostSteps` (ops/deploy.ts); unset straight after loading. */
+  remote?: string;
+}
+
+export interface SqlStep extends HostExecutorStep {
+  kind: 'sql';
+  /** A pg-target name from targets.toml, as `db query` and `db exec` take it. */
+  target: string;
+  /** The SQL text: written inline as `query`, or read from `file` under the recipe's directory. */
+  query: string;
+  file?: LocalFile;
+  mode: 'read' | 'write';
+  max_rows: number;
+  timeout: number;
+}
+
+export interface HttpStepHeader {
+  name: string;
+  /** Text before the value: `Bearer ` for `Authorization = "Bearer ${env:KEY}"`, else empty. */
+  prefix: string;
+  /** The workdir `.env` key whose value fills the header on the host. */
+  key: string;
+}
+
+export interface HttpStep extends HostExecutorStep {
+  kind: 'http';
+  url: string;
+  method: 'GET' | 'HEAD' | 'POST';
+  expect: number;
+  /** A dot path (`data.items.0.id`) into the JSON body, copied into the step's result. */
+  extract: string | null;
+  header: HttpStepHeader | null;
+  json: string | null;
+}
+
+/** `url:` and `port-open:` are `wait for --until` conditions; `file:` waits for a path under the
+ *  workdir, `build:` for a `build` step's log to end with its exit marker. */
+export interface WaitUntilStep extends HostExecutorStep {
+  kind: 'wait-until';
+  until: string;
+  timeout: number;
+  interval: number;
+}
+
+export interface EnvCheckStep extends HostExecutorStep {
+  kind: 'env-check';
+  required: string[];
+  /** The env file, relative to the workdir. */
+  file: string;
+}
+
 export type RecipeStep =
   | ShellStep
   | ComposeStep
@@ -139,7 +209,19 @@ export type RecipeStep =
   | ImageLoadStep
   | SnapshotTagStep
   | RecreateStep
-  | BuildStep;
+  | BuildStep
+  | SqlStep
+  | HttpStep
+  | WaitUntilStep
+  | EnvCheckStep;
+
+export type HostStep = SqlStep | HttpStep | WaitUntilStep | EnvCheckStep;
+
+const HOST_KINDS = new Set<RecipeStep['kind']>(['sql', 'http', 'wait-until', 'env-check']);
+
+export function isHostStep(step: RecipeStep): step is HostStep {
+  return HOST_KINDS.has(step.kind);
+}
 
 /** Step kinds that need this run's id or files staged on the host, so `deploy run` drives them
  *  itself (staging calls, then the script under the lock) instead of one plain remote command. */
@@ -148,6 +230,7 @@ const RUNTIME_KINDS = new Set<RecipeStep['kind']>([
   'image-load',
   'snapshot-tag',
   'build',
+  ...HOST_KINDS,
 ]);
 
 export function recipeNeedsRuntime(steps: RecipeStep[]): boolean {
@@ -189,6 +272,13 @@ export interface Recipe {
   /** Aliases the recipe may run on (`[alias]` for a single-alias header); `'*'` is any alias. */
   hosts: string[] | '*';
   params: RecipeParam[];
+  /** Set by `bindRecipe`: each `path-under-workdir` value, checked on the host before any step. */
+  pathChecks?: PathCheck[];
+}
+
+export interface PathCheck {
+  name: string;
+  value: string;
 }
 
 export interface PlanStep {
@@ -270,6 +360,16 @@ interface RawStep {
   services?: unknown;
   service?: unknown;
   args?: unknown;
+  query?: unknown;
+  file?: unknown;
+  max_rows?: unknown;
+  method?: unknown;
+  expect?: unknown;
+  extract?: unknown;
+  headers?: unknown;
+  json?: unknown;
+  until?: unknown;
+  required?: unknown;
 }
 
 function readDependsOn(raw: RawStep): string | undefined {
@@ -417,6 +517,206 @@ function destProblem(dest: string, workdir: string): string | null {
   return null;
 }
 
+function wholeSeconds(where: string, field: string, raw: unknown, fallback: number): number {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > DEPLOY_TIMEOUT_SEC) {
+    throw new Error(
+      `${where} ${field} must be a whole number of seconds from 1 to ${DEPLOY_TIMEOUT_SEC} (the whole run's budget)`,
+    );
+  }
+  return raw;
+}
+
+const ENV_KEY_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const HEADER_FIELD_NAME = /^[A-Za-z0-9-]{1,64}$/;
+const ENV_HEADER_VALUE = /^(Bearer )?\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/;
+const EXTRACT_PATH = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+){0,15}$/;
+
+/** `headers = { Name = "${env:KEY}" }` (or `Authorization = "Bearer ${env:KEY}"`): one header,
+ *  its value read on the host from the workdir `.env`, the way `http get --auth` reads one. */
+function readHttpHeader(where: string, raw: unknown): HttpStepHeader | null {
+  if (raw === undefined) {
+    return null;
+  }
+  const entries = isTable(raw) ? Object.entries(raw) : [];
+  const [entry] = entries;
+  const match = typeof entry?.[1] === 'string' ? ENV_HEADER_VALUE.exec(entry[1]) : null;
+  if (entries.length !== 1 || entry === undefined || match === null) {
+    throw new Error(
+      `${where} headers must be one header whose value is \${env:KEY} or "Bearer \${env:KEY}", e.g. headers = { X-Api-Key = "\${env:API_KEY}" }`,
+    );
+  }
+  const [name] = entry;
+  if (!HEADER_FIELD_NAME.test(name)) {
+    throw new Error(`${where} header '${name}' is not a header name (letters, digits and -)`);
+  }
+  const bearer = match[1] !== undefined;
+  if (bearer && name.toLowerCase() !== 'authorization') {
+    throw new Error(`${where} "Bearer \${env:KEY}" goes in the Authorization header only`);
+  }
+  return { name, prefix: bearer ? 'Bearer ' : '', key: match[2] as string };
+}
+
+/** The four kinds that run one of sshepherd's own on-host executors; see `HostExecutorStep`. */
+function readHostStep(
+  kind: string,
+  name: string,
+  r: RawStep,
+  dependsOn: string | undefined,
+  ctx: StepReadContext,
+): HostStep {
+  const where = `step '${name}'`;
+  switch (kind) {
+    case 'sql': {
+      const target = readWord(where, 'target', r.target);
+      if (r.mode !== 'read' && r.mode !== 'write') {
+        throw new Error(`${where} needs mode = "read" or mode = "write"`);
+      }
+      if ((r.query === undefined) === (r.file === undefined)) {
+        throw new Error(`${where} needs exactly one of 'query' or 'file'`);
+      }
+      let query: string;
+      let file: LocalFile | undefined;
+      if (r.file !== undefined) {
+        const read = readLocalFile(
+          where,
+          'file',
+          r.file,
+          r.sha256,
+          ctx.recipeDir,
+          DB_EXEC_MAX_SQL_BYTES,
+        );
+        file = read.file;
+        query = read.bytes.toString('utf8');
+      } else if (typeof r.query === 'string' && r.query.trim().length > 0) {
+        query = r.query;
+      } else {
+        throw new Error(`${where} query must be non-empty SQL text`);
+      }
+      if (query.includes('${')) {
+        throw new Error(
+          `${where} SQL holds \${...}: a param is never spliced into SQL text, and the db executor has no bind variables to carry one; put the value in the SQL file itself`,
+        );
+      }
+      const maxRows = r.max_rows ?? RECIPE_SQL_MAX_ROWS;
+      if (
+        typeof maxRows !== 'number' ||
+        !Number.isInteger(maxRows) ||
+        maxRows < 1 ||
+        maxRows > DB_QUERY_MAX_ROWS
+      ) {
+        throw new Error(`${where} max_rows must be a whole number from 1 to ${DB_QUERY_MAX_ROWS}`);
+      }
+      return {
+        kind: 'sql',
+        name,
+        target,
+        query,
+        ...(file === undefined ? {} : { file }),
+        mode: r.mode,
+        max_rows: maxRows,
+        timeout: wholeSeconds(where, 'timeout', r.timeout, RECIPE_SQL_TIMEOUT_SEC),
+        depends_on: dependsOn,
+      };
+    }
+    case 'http': {
+      if (typeof r.url !== 'string' || r.url.length === 0 || hasControlChar(r.url)) {
+        throw new Error(`${where} needs 'url', a URL on the host`);
+      }
+      if (r.url.includes('${env:')) {
+        throw new Error(`${where} url holds \${env:...}; an env value goes in headers only`);
+      }
+      const method = r.method ?? 'GET';
+      if (method !== 'GET' && method !== 'HEAD' && method !== 'POST') {
+        throw new Error(`${where} method must be GET, HEAD or POST`);
+      }
+      const expect = r.expect ?? 200;
+      if (typeof expect !== 'number' || !Number.isInteger(expect) || expect < 100 || expect > 599) {
+        throw new Error(`${where} expect must be an HTTP status from 100 to 599`);
+      }
+      if (
+        r.extract !== undefined &&
+        (typeof r.extract !== 'string' || !EXTRACT_PATH.test(r.extract))
+      ) {
+        throw new Error(
+          `${where} extract must be a dot path into the JSON body, such as data.items.0.id`,
+        );
+      }
+      if (r.json !== undefined && (method !== 'POST' || typeof r.json !== 'string')) {
+        throw new Error(`${where} json is a POST body: JSON text, with method = "POST"`);
+      }
+      if (typeof r.json === 'string') {
+        try {
+          JSON.parse(r.json);
+        } catch {
+          throw new Error(`${where} json is not valid JSON`);
+        }
+      }
+      return {
+        kind: 'http',
+        name,
+        url: r.url,
+        method,
+        expect,
+        extract: typeof r.extract === 'string' ? r.extract : null,
+        header: readHttpHeader(where, r.headers),
+        json: typeof r.json === 'string' ? r.json : null,
+        depends_on: dependsOn,
+      };
+    }
+    case 'wait-until': {
+      if (typeof r.until !== 'string' || !/^(url|port-open|file|build):./.test(r.until)) {
+        throw new Error(
+          `${where} needs 'until': url:<localhost-url>[:status=<code>], port-open:<port>, file:<path under the workdir> or build:<build step name>`,
+        );
+      }
+      if (r.until.startsWith('file:')) {
+        const problem = destProblem(r.until.slice('file:'.length), '/');
+        if (problem !== null || hasControlChar(r.until)) {
+          throw new Error(`${where} until file path ${problem ?? 'holds a control character'}`);
+        }
+      }
+      const timeout = wholeSeconds(where, 'timeout', r.timeout, RECIPE_WAIT_UNTIL_TIMEOUT_SEC);
+      const interval = wholeSeconds(where, 'interval', r.interval, WAIT_POLL_INTERVAL_SEC);
+      if (interval > timeout) {
+        throw new Error(`${where} interval is longer than its timeout`);
+      }
+      return { kind: 'wait-until', name, until: r.until, timeout, interval, depends_on: dependsOn };
+    }
+    default: {
+      const required = r.required;
+      if (
+        !Array.isArray(required) ||
+        required.length === 0 ||
+        required.length > RECIPE_MAX_LIST_ITEMS ||
+        required.some((key) => typeof key !== 'string' || !ENV_KEY_NAME.test(key))
+      ) {
+        throw new Error(
+          `${where} needs 'required', a list of 1 to ${RECIPE_MAX_LIST_ITEMS} env key names`,
+        );
+      }
+      const file = r.file ?? '.env';
+      if (
+        typeof file !== 'string' ||
+        file.startsWith('/') ||
+        destProblem(file, '/') !== null ||
+        hasControlChar(file)
+      ) {
+        throw new Error(`${where} file must be a path relative to the workdir, such as .env`);
+      }
+      return {
+        kind: 'env-check',
+        name,
+        required: required as string[],
+        file,
+        depends_on: dependsOn,
+      };
+    }
+  }
+}
+
 function readNewKind(
   kind: string,
   name: string,
@@ -475,6 +775,11 @@ function readNewKind(
         services: readWords(where, 'services', r.services, false),
         depends_on: dependsOn,
       };
+    case 'sql':
+    case 'http':
+    case 'wait-until':
+    case 'env-check':
+      return readHostStep(kind, name, r, dependsOn, ctx);
     default:
       return {
         kind: 'build',
@@ -722,13 +1027,56 @@ export function deployStageDir(runId: string): string {
 }
 
 /** The run a `--dry-run` plan shows: the id is only known once the run starts. */
-const PLAN_RUN: RunInfo = { runId: '<run_id>', stage: deployStageDir('<run_id>') };
+export const PLAN_RUN: RunInfo = { runId: '<run_id>', stage: deployStageDir('<run_id>') };
 
 /** Prefix of the line a runtime step prints on success with what it produced
  *  (`<marker> <index> key=value ...`), read back into the step's result. */
 export const STEP_RESULT_MARKER = '__SSHEPHERD_STEP_RESULT__';
 /** The last line of a detached `build` step's log: the build's exit status. */
 export const BUILD_EXIT_MARKER = '__SSHEPHERD_BUILD_EXIT__';
+
+/** Shell text naming this run's directory on the host, where a `build` step writes its log and an
+ *  `http` step keeps its cookie jar. */
+export function runStateDir(runId: string): string {
+  return `"$HOME/.local/state/sshepherd/runs/"${shq(runId)}`;
+}
+
+/** Prefix of the line the path checks print when a `path-under-workdir` value is refused. */
+export const PATH_REFUSED_MARKER = '__SSHEPHERD_PATH_REFUSED__';
+
+/** Every `path-under-workdir` value checked on the host before any step: resolved by `realpath`
+ *  through the sentinel read, refused on a newline in the result, outside the resolved workdir, or
+ *  behind a component a user other than root or the login user can write (`pathUnderRoot`, the
+ *  rules `exec` holds a path param to). A refusal prints `PATH_REFUSED_MARKER <param> <reason>`. */
+function pathCheckScript(workdir: string, checks: PathCheck[]): string {
+  const refuse = (name: string, reason: string): string =>
+    `{ echo ${shq(`${PATH_REFUSED_MARKER} ${name} ${reason}`)}; exit 1; }`;
+  const lines = [
+    "nl='\n'",
+    'set -f',
+    'me=$(id -un) || exit 1',
+    ...ownerWalkHelpers(
+      '',
+      '',
+      '"$me"',
+      refuse(checks[0]?.name ?? '', 'the login user has no uid'),
+    ),
+  ];
+  const root = workdir.replace(/\/+$/, '') || '/';
+  checks.forEach((check, index) => {
+    const value = check.value.startsWith('/') ? check.value : `${root}/${check.value}`;
+    lines.push(
+      ...pathUnderRoot(root, value, `w${index}`, `p${index}`, '', {
+        missing: refuse(check.name, 'does not exist on the host (or the workdir does not)'),
+        newline: refuse(check.name, 'resolves to a path holding a line break'),
+        escape: refuse(check.name, `resolves outside the workdir ${workdir}`),
+        writable: (component) =>
+          `{ printf '%s %s %s %s\\n' ${PATH_REFUSED_MARKER} ${shq(check.name)} 'passes a directory another user can write:' ${component}; exit 1; }`,
+      }),
+    );
+  });
+  return `(\n${lines.join('\n')}\n) || exit 1`;
+}
 
 /** Checks the staged copy of a step's source against its pinned sha256, leaving its path in `$f`. */
 function stagedFileLines(step: UploadStep | ImageLoadStep, index: number, run: RunInfo): string[] {
@@ -803,7 +1151,7 @@ function runtimeStepScript(
     case 'build':
       lines = [
         `${cdPrefix(workdir)} || exit 1`,
-        `L="$HOME/.local/state/sshepherd/runs/"${shq(run.runId)}`,
+        `L=${runStateDir(run.runId)}`,
         'mkdir -p -- "$L" || exit 1',
         `l="$L/step-${index}.build.log"`,
         'if command -v setsid >/dev/null 2>&1; then s=setsid; else s=; fi',
@@ -851,6 +1199,16 @@ function buildStepInnerScript(
     case 'snapshot-tag':
     case 'build':
       return runtimeStepScript(step, workdir, index, run);
+    case 'sql':
+    case 'http':
+    case 'wait-until':
+    case 'env-check':
+      if (step.remote === undefined) {
+        throw new Error(
+          `step '${step.name}': a ${step.kind} step is planned only after resolveHostSteps`,
+        );
+      }
+      return `(\n${step.remote}\n)`;
     default: {
       const exhaustiveCheck: never = step;
       throw new Error(`unhandled step kind: ${JSON.stringify(exhaustiveCheck)}`);
@@ -870,9 +1228,15 @@ function stepMutates(step: RecipeStep): boolean {
     case 'recreate':
     case 'build':
       return true;
+    case 'sql':
+      return step.mode === 'write';
+    case 'http':
+      return step.method === 'POST';
     case 'healthcheck':
     case 'http-probe':
     case 'wait':
+    case 'wait-until':
+    case 'env-check':
       return false;
     default: {
       const exhaustiveCheck: never = step;
@@ -924,6 +1288,7 @@ export function buildRunScript(
   steps: RecipeStep[],
   workdir: string,
   run: RunInfo = PLAN_RUN,
+  pathChecks: PathCheck[] = [],
 ): string {
   const combined = steps
     .map((step, index) =>
@@ -932,7 +1297,12 @@ export function buildRunScript(
     .join(' && ');
   const staged = steps.some((step) => step.kind === 'upload' || step.kind === 'image-load');
   const cleanup = staged ? `trap ${shq(`rm -rf -- ${shq(run.stage)}`)} EXIT; ` : '';
-  return shellJoin(['sh', '-c', `${cleanup}${combined}`]);
+  const checks =
+    pathChecks.length === 0
+      ? ''
+      : `${pathCheckScript(workdir, pathChecks)}
+`;
+  return shellJoin(['sh', '-c', `${cleanup}${checks}${combined}`]);
 }
 
 /** One `--dry-run` plan step's file fields: what is sent, by sha256 and size. */
@@ -943,6 +1313,9 @@ function planFiles(step: RecipeStep): Pick<PlanStep, 'source' | 'script'> {
   }
   if ((step.kind === 'shell' || step.kind === 'migrate') && step.script !== undefined) {
     return { script: { path: step.script.path, sha256: step.script.sha256 } };
+  }
+  if (step.kind === 'sql' && step.file !== undefined) {
+    return { script: { path: step.file.path, sha256: step.file.sha256 } };
   }
   return {};
 }
@@ -956,7 +1329,9 @@ export function assertPinnedFiles(recipe: Recipe): void {
         ? step.source
         : step.kind === 'shell' || step.kind === 'migrate'
           ? step.script
-          : undefined;
+          : step.kind === 'sql'
+            ? step.file
+            : undefined;
     if (file === undefined) {
       continue;
     }
@@ -977,12 +1352,16 @@ export function assertPinnedFiles(recipe: Recipe): void {
 }
 
 /** Runs only the `migrate`-kind steps, in their already-resolved order (LMS: after `up`, never a bare `artisan migrate`). */
-export function buildMigrateScript(steps: RecipeStep[], workdir: string): string {
+export function buildMigrateScript(
+  steps: RecipeStep[],
+  workdir: string,
+  pathChecks: PathCheck[] = [],
+): string {
   const migrateSteps = steps.filter((step): step is MigrateStep => step.kind === 'migrate');
   if (migrateSteps.length === 0) {
     throw new Error('recipe has no migrate steps');
   }
-  return buildRunScript(migrateSteps, workdir);
+  return buildRunScript(migrateSteps, workdir, PLAN_RUN, pathChecks);
 }
 
 /** Refuses when the recipe declares no `[rollback]` block — never infers a rollback. */
@@ -1040,16 +1419,6 @@ const SCALAR_TYPES = new Set(['int', 'enum', 'duration', 'string']);
 
 function isTable(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-const SHELL_METACHARS = /[;&|`$<>(){}[\]*?!~#'"\\]/;
-
-/** A NUL, line break, tab, escape or any other C0 control character, or DEL. */
-function hasControlChar(value: string): boolean {
-  return [...value].some((char) => {
-    const code = char.codePointAt(0) ?? 0;
-    return code <= 0x1f || code === 0x7f;
-  });
 }
 
 function readParamType(
@@ -1385,6 +1754,7 @@ function templateFields(
     case 'healthcheck':
       return [{ field: 'target', text: step.target, mode: 'word' }];
     case 'http-probe':
+    case 'http':
       return [{ field: 'url', text: step.url, mode: 'word' }];
     case 'upload':
       return [{ field: 'dest', text: step.dest, mode: 'word' }];
@@ -1811,6 +2181,7 @@ function renderStep(step: RecipeStep, words: Map<string, string[]>, workdir: str
     case 'healthcheck':
       return { ...step, target: renderTemplate(step.target, words, false) };
     case 'http-probe':
+    case 'http':
       return { ...step, url: renderTemplate(step.url, words, false) };
     case 'upload': {
       const dest = renderTemplate(step.dest, words, false);
@@ -1889,14 +2260,14 @@ function readGivenValues(recipe: Recipe, pairs: string[]): Map<string, string> {
 /**
  * Binds a loaded recipe to one call: the alias it runs on and its `--param` values (`paramArg`,
  * the CLI's packed JSON list). A format-1 recipe comes back unchanged and refuses any param; a
- * format-2 one has every `${name}` filled, each value through `shq` in a `run`. `forRun` refuses
- * a `path-under-workdir` param, whose host-side check is not built yet; a plan may still show it.
+ * format-2 one has every `${name}` filled, each value through `shq` in a `run`, and carries its
+ * `path-under-workdir` values in `pathChecks` for the host-side check `buildRunScript` runs first.
  */
 export function bindRecipe(
   recipe: Recipe,
   alias: string,
   paramArg: string | null,
-  forRun: boolean,
+  _forRun: boolean,
 ): Recipe {
   const pairs = readParamPairs(paramArg);
   if (recipe.format === 1) {
@@ -1926,20 +2297,14 @@ export function bindRecipe(
     }
     words.set(param.name, paramWords(param, value, recipe.workdir));
   }
-  const pathParam = recipe.params.find((param) => param.spec.type === 'path-under-workdir');
-  if (forRun && pathParam !== undefined) {
-    throw new OpError(
-      'VALIDATION_ERROR',
-      `recipe '${recipe.name}' declares path param '${pathParam.name}'; path params arrive in the next release step, so it cannot run yet`,
-      {
-        hint: 'Run it with --dry-run to see the plan, or retype the param as string with a pattern.',
-      },
-    );
-  }
+  const pathChecks = recipe.params
+    .filter((param) => param.spec.type === 'path-under-workdir')
+    .map((param) => ({ name: param.name, value: (words.get(param.name) ?? [])[0] ?? '' }));
   return {
     ...recipe,
     alias,
     steps: recipe.steps.map((step) => renderStep(step, words, recipe.workdir)),
+    pathChecks,
   };
 }
 

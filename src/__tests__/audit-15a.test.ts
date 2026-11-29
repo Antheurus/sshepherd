@@ -164,13 +164,14 @@ describe('audit 15a — controls (green)', () => {
     expect(errorCode(() => resolveRecipeAlias(single, 'z'))).toBe('INVALID_ARGS');
   });
 
-  test('path params plan but refuse to run', () => {
+  test('path params plan and bind for a run, carried as host-side checks', () => {
     const path = recipeFile(
       'cat ${p}',
       '[params.p]\ntype = "path-under-workdir"\nrequired = true\n',
     );
     expect(errorCode(() => bind(path, [`p=${dir}/x`], false))).toBe('ACCEPTED');
-    expect(errorCode(() => bind(path, [`p=${dir}/x`], true))).toBe('VALIDATION_ERROR');
+    expect(errorCode(() => bind(path, [`p=${dir}/x`], true))).toBe('ACCEPTED');
+    expect(errorCode(() => bind(path, ['p=/etc/passwd'], true))).toBe('INVALID_ARGS');
   });
 
   test('format 1 refuses --param and binds to the same object', () => {

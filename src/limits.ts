@@ -365,6 +365,15 @@ export const RECIPE_STAGE_CALL_TIMEOUT_SEC = 30;
 /** `snapshot-tag` records kept per recipe in `runs/<recipe>.json`: rollback goes back a few
  *  deploys at most, and 20 bounds the file at a few KiB while covering a busy week of deploys. */
 export const RECIPE_RUNS_KEEP = 20;
+/** Rows a recipe `sql` step returns when it sets no `max_rows`: a deploy check reads a handful of
+ *  rows, and 200 keeps the step's result readable inside the run's envelope. */
+export const RECIPE_SQL_MAX_ROWS = 200;
+/** Seconds a recipe `sql` step gets when it sets no `timeout`: a deploy-time read or small write
+ *  answers in well under that, and the whole run shares `DEPLOY_TIMEOUT_SEC`. */
+export const RECIPE_SQL_TIMEOUT_SEC = 30;
+/** Seconds a recipe `wait-until` step polls when it sets no `timeout`: a container build or a
+ *  service coming up is minutes at most, and it leaves room inside `DEPLOY_TIMEOUT_SEC`. */
+export const RECIPE_WAIT_UNTIL_TIMEOUT_SEC = 120;
 
 /** Age at which a `sshepherd_verify_<epoch>_<hex>` database is a leftover the next
  *  `db backup-verify` drops before it starts: the longest budget a verify can run
