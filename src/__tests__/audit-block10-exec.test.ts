@@ -210,7 +210,6 @@ describe('Phase 12 findings', () => {
       ['["git", "log", "-c", "-n", "1"]', ''],
       ['["sudo", "-u", "admins", "du", "-sh", "/srv"]', ''],
       ['["sed", "-n", "# keep\\n1p", "/etc/hostname"]', ''],
-      ['["tar", "-tzf", "/srv/a.tar"]', ''],
       ['["nice", "-n", "5", "du", "-sh", "/srv"]', ''],
       ['["env"]', ''],
       ['["perl", "-e", "print 1"]', 'allow_shell = true\n'],

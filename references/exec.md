@@ -25,9 +25,11 @@ row names its recipe; param values appear only in the args hash.
 
 A read-only definition runs at the `read` profile on purpose: a `read` session is exactly what named
 exec is meant to replace raw `docker exec` reads for. `mutating = false` is not taken on the author's
-word: a definition declared so whose argv writes, or runs a program sshepherd does not read for
-writers, is refused when it is checked (see
-[A read-only definition must not write](#a-read-only-definition-must-not-write-decision-d2)).
+word: a definition declared so whose argv writes, runs a program sshepherd does not read for
+writers, or passes a listed program a verb or option off its allowlist, is refused when it is
+checked (see
+[A read-only definition must not write](#a-read-only-definition-must-not-write-decision-d2) and
+[What a read-only definition can run](#what-a-read-only-definition-can-run)).
 
 ## The definition file
 
@@ -310,22 +312,14 @@ a param or without. An `allow_shell = true` definition's script is not read for 
 definition vouches for what its script does. The program checked is the one argv's wrappers start
 (`nice rm ...`, `sudo rm ...`).
 
-**Only programs sshepherd reads (fix O).** Without `allow_shell`, a `mutating = false` definition
-runs only one of these programs, alone or after the wrappers `env` `nice` `timeout` `stdbuf`
-`nohup` `xargs` `setsid` `sudo` `doas`, each passed only the options on its table below (fix O2);
-every other program is refused (`VALIDATION_ERROR`,
-no ssh call, naming it, with "set mutating = true, or allow_shell, if this def is meant to change
-something"), because behind a program sshepherd does not parse (`ionice -c3 curl -o x`, `flock
-/tmp/l sort -o x`, `taskset 1 gzip x`, `php artisan cache:clear`, a site's own script) any writer
-runs unseen. The one table is `READ_ONLY_PROGRAMS` in `src/ops/exec.ts`:
-
-- no option of these writes: `cat` `tac` `head` `tail` `ls` `du` `df` `stat` `wc` `grep` `egrep`
-  `fgrep` `zcat` `md5sum` `sha1sum` `sha256sum` `readlink` `realpath` `echo` `id` `uname` `uptime`
-  `free` `ps` `pgrep` `whoami` `nproc` `sleep` `true`;
-- these are read for the writers listed below: `hostname` (an operand, `-F`/`--file` or
-  `-b`/`--boot` set the host name), `ss` (`-K`/`--kill` and `-D`/`--diag` FILE), `sed` `sort`
-  `journalctl` `find` `tar` `crontab` `git` `uniq` `curl` `gzip` `gunzip` `xz` `unxz` `bzip2`
-  `bunzip2` `zstd` `unzstd` `sysctl` `date` `ip` `systemctl` `docker`.
+**Only programs sshepherd reads (fixes O and Q).** Without `allow_shell`, a `mutating = false`
+definition runs only a program of `READ_ONLY_PROGRAMS` (see "What a read-only definition can
+run" below), alone or after the wrappers `env` `nice` `timeout` `stdbuf` `nohup` `xargs` `setsid`
+`sudo` `doas`, each passed only the options on its table below (fix O2); every other program is
+refused (`VALIDATION_ERROR`, no ssh call, naming it, with "set mutating = true, or allow_shell, if
+this def is meant to change something"), because behind a program sshepherd does not parse
+(`ionice -c3 curl -o x`, `flock /tmp/l sort -o x`, `taskset 1 gzip x`, `php artisan cache:clear`,
+a site's own script) any writer runs unseen.
 
 A wrapper that starts no program (`["env"]`, `["sudo", "-n", "-l"]`) runs. Behind a program not in
 the table, in an `allow_shell = true` definition, any item naming a writer program still counts
@@ -363,47 +357,25 @@ name is refused naming it, since it can make the program write or read a file it
 the `.curlrc` curl reads; `GIT_*`, `LD_*`, `PATH`, `POSIXLY_CORRECT` likewise). The table is
 `READ_ONLY_ENV` in `src/ops/exec.ts`.
 
-Writers:
-
-- the programs `rm` `rmdir` `unlink` `mv` `cp` `ln` `link` `tee` `dd` `sponge` `truncate` `touch`
-  `mkdir` `mknod` `mkfifo` `chmod` `chown` `chgrp` `install` `shred` `split` `csplit` `patch` `wget`
-  `logrotate`, and `kill` `pkill` `killall` (each signals processes);
-- `sed -i`/`-iSUFFIX`/`--in-place[=SUFFIX]` (any abbreviation), or a script with `w`, `W` or
-  `s///w`; `sort -o`/`--output`; `find -delete`/`-fprint`/`-fprint0`/`-fprintf`/`-fls`; `tar` in
-  `x`/`c`/`r`/`u`/`A` mode or with `--delete`; `crontab` in any form but `crontab -l [-u <user>]`;
-- `journalctl --cursor-file`, `--vacuum-size`/`--vacuum-time`/`--vacuum-files`, `--rotate`,
-  `--flush`, `--sync`, `--relinquish-var`, `--smart-relinquish-var`, `--setup-keys`,
-  `--update-catalog` (getopt abbreviations included; `--cursor` itself reads);
-- `git` with a subcommand not in the read-only list above, a `branch`/`tag` that does more than
-  list, `describe --dirty`/`--broken` (each refreshes and rewrites the index), or `--output`;
-- `uniq` with two operands (the second is its output file);
-- `curl` with any option not on its read-only list, an allowlist because each list of curl's
-  writers missed one (curl 8.3 added an `--expand-<option>` form of every option). The list, long
-  names matched exactly (no abbreviation, no `--name=value`, no `--no-<name>`), short letters
-  alone or clustered: `-q`/`--disable`, `-s`/`--silent`, `-S`/`--show-error`, `-f`/`--fail`,
-  `--fail-with-body`, `-L`/`--location`, `--max-redirs N`, `-m`/`--max-time N`,
-  `--connect-timeout N`, `--retry N`, `-I`/`--head`, `-i`/`--include`, `-G`/`--get`,
-  `-X`/`--request` with `GET`, `HEAD` or `OPTIONS`, `-H`/`--header` and `--expand-header` with a
-  value not read from a file (`@file`), `-A`/`--user-agent`, `-e`/`--referer`, `-b`/`--cookie`,
-  `--compressed`, `-k`/`--insecure`, `-4`/`--ipv4`, `-6`/`--ipv6`, `--resolve`, `--noproxy`,
-  `-x`/`--proxy`, `--url`, `--expand-url`, `-w`/`--write-out` with a format not read from a file
-  and calling no `%name{}` function (`%{http_code}` reads, `%output{` writes a file),
-  `-v`/`--verbose`, `--trace-time`, `--ssl` and `-V`/`--version`; items after `--` are urls. The
-  `-X`, `-H` and `-w` values are written into the definition, never a param. `-u` is refused
-  (a password in argv), and `-k` and `-x` stay since neither writes. sshepherd adds `-q` right
-  after `curl`, since curl reads `~/.curlrc` (which can name `output`) unless `-q` comes first;
-- `gzip` `gunzip` `xz` `unxz` `bzip2` `bunzip2` `zstd` `unzstd` without `-c`/`--stdout`,
-  `-t`/`--test` or `-l`/`--list` (each otherwise writes its result beside the input);
-  `sysctl -w`/`--write`, `-p`/`--load`, `--system` or a `name=value` operand; `date -s`/`--set`
-  or an operand that is not a `+FORMAT`; `ip` with `-batch` or a command after its object other
-  than `show` `list` `lst` `ls` `get` `help` (`ip addr show` and a bare `ip link` read, `ip addr
-  add` and `ip link set` change the network configuration);
-- `systemctl` with a verb other than `status` `show` `cat` `is-active` `is-enabled` `is-failed`
-  `is-system-running` `list-units` `list-unit-files` `list-timers` `list-sockets`
-  `list-dependencies` `list-jobs` (no verb lists units);
-- `docker` with a verb other than `logs` `inspect` `ps` `stats` `top` `port` `diff` `history`
-  `images` `version` `info`, or their `container`/`image`/`network`/`volume` and `compose` read
-  forms (`docker compose ps`, `docker container ls`); `docker exec` is a writer.
+Writers, refused in any `mutating = false` definition: the programs `rm` `rmdir` `unlink` `mv`
+`cp` `ln` `link` `tee` `dd` `sponge` `truncate` `touch` `mkdir` `mknod` `mkfifo` `chmod` `chown`
+`chgrp` `install` `shred` `split` `csplit` `patch` `wget` `logrotate`, and `kill` `pkill` `killall`
+(each signals processes). Every program in `READ_ONLY_PROGRAMS` is held to its allowlist instead
+("What a read-only definition can run" below). curl's is an allowlist because each list of curl's
+writers missed one (curl 8.3 added an `--expand-<option>` form of every option). The list, long
+names matched exactly (no abbreviation, no `--name=value`, no `--no-<name>`), short letters
+alone or clustered: `-q`/`--disable`, `-s`/`--silent`, `-S`/`--show-error`, `-f`/`--fail`,
+`--fail-with-body`, `-L`/`--location`, `--max-redirs N`, `-m`/`--max-time N`,
+`--connect-timeout N`, `--retry N`, `-I`/`--head`, `-i`/`--include`, `-G`/`--get`,
+`-X`/`--request` with `GET`, `HEAD` or `OPTIONS`, `-H`/`--header` and `--expand-header` with a
+value not read from a file (`@file`), `-A`/`--user-agent`, `-e`/`--referer`, `-b`/`--cookie`,
+`--compressed`, `-k`/`--insecure`, `-4`/`--ipv4`, `-6`/`--ipv6`, `--resolve`, `--noproxy`,
+`-x`/`--proxy`, `--url`, `--expand-url`, `-w`/`--write-out` with a format not read from a file
+and calling no `%name{}` function (`%{http_code}` reads, `%output{` writes a file),
+`-v`/`--verbose`, `--trace-time`, `--ssl` and `-V`/`--version`; items after `--` are urls. The
+`-X`, `-H` and `-w` values are written into the definition, never a param. `-u` is refused
+(a password in argv), and `-k` and `-x` stay since neither writes. sshepherd adds `-q` right
+after `curl`, since curl reads `~/.curlrc` (which can name `output`) unless `-q` comes first.
 
 The same definitions with `mutating = true` pass this check and run through `exec change --yes`.
 
@@ -422,6 +394,86 @@ wrapper an option outside `READ_ONLY_WRAPPERS` now needs `mutating = true` (or `
 `sudo -n -l`), `env -i`, `env -u`, `env -C`, `nice --adj=5` and every other abbreviation,
 `timeout --kill-after=1 5 ...` (write `-k 1`), `timeout --signal=KILL ...` (write `-s KILL`),
 `stdbuf --output=L` (write `-oL`), `xargs -a <file>` and `xargs -I`, and `chroot` in any form.
+
+## What a read-only definition can run
+
+A `mutating = false` definition runs a program from one table, `READ_ONLY_PROGRAMS` in
+`src/ops/exec.ts` (fixes O and Q), alone or after the wrappers above. Every entry is one of two
+kinds, and there is no writer denylist left: six audits in a row each found a writer that a
+hand-kept list of writing options had missed.
+
+- **A pure reader**, no option of which writes a file or changes the host: `cat` `tac` `head`
+  `tail` `ls` `du` `df` `stat` `wc` `grep` `egrep` `fgrep` `zcat` `md5sum` `sha1sum` `sha256sum`
+  `readlink` `realpath` `echo` `id` `uname` `uptime` `free` `ps` `pgrep` `whoami` `nproc` `sleep`
+  `true`.
+- **An allowlist**: the verbs (the first operand) and options a read-only run of the program
+  takes. Anything else is refused (`VALIDATION_ERROR`, no ssh call, naming the program and the
+  option or verb, with "mark it mutating (then it needs --yes and is audited)" and a hint pointing
+  here). Options are matched by exact spelling: no GNU abbreviation, a `--name=value` form only
+  where `--name=` is listed, a short cluster (`-tlnp`, `-rn`) only of options that take no value,
+  optionally ending in one that takes the next item (`-nEe p`). A value must fit the shape named;
+  a param may fill a value or an operand, its own type then holds it (a param never starts with
+  `-`). Except where the table says "anywhere", every option comes before the first operand,
+  because under POSIXLY_CORRECT or in busybox an option there is an operand (`uniq IN -c` would
+  write a file named `-c`). git, curl and find keep their own allowlist readers.
+
+Each program is named by its bare name, wrappers included: `/tmp/x/cat`, `/usr/bin/sudo -n cat`
+and `sudo -n /bin/cat` are refused with "give the bare program name, or set mutating = true /
+allow_shell", since a path names any program whose basename merely spells a listed one. sshepherd
+does not resolve paths. A path to a program outside the table (`/opt/app/bin/report`) is refused as
+an unlisted program.
+
+The allowlist holds in an `allow_shell = true` definition too: `allow_shell` vouches for code a
+definition runs, never for a `mutating = false` definition that writes (`sed -i` with `allow_shell`
+is still refused). A program outside the table under `allow_shell` is not read, as before.
+
+| Program | Verbs | Options (value shape) | Operands | Refused examples |
+|---|---|---|---|---|
+| `sed` | none | `-n` `-E` `-r` `-s` `-u` `-z`, `-e`/`--expression <script>`, `--expression=<script>`, `-l`/`--line-length <number>`, `--line-length=<number>`; anywhere | the script (when no `-e` comes first), then files | `-i`, `--in-place`, `-f`/`--file`, `--posix`, every other long option; a script with `e` `r` `R` `w` `W` `s///e` `s///w`, checked in every `-e` and in the first operand |
+| `sort` | none | `-r` `-n` `-h` `-u` `-f` `-b` `-V` `-s` `-z` `-M`, `-k <key>`/`-k<key>` (`2`, `2,2`, `1.3n`), `-t <separator>`/`-t<separator>` (one character or `\0`) | files | `-o`, `--output`, `-T`, `-S`, `--compress-program`, `--files0-from`, `--random-source`, every long option |
+| `uniq` | none | `-c` `-d` `-u` `-i` `-z`, `-f`/`-s`/`-w <number>` | at most one (no OUTPUT) | a second operand, an option after the operand, every long option |
+| `find` | none | the find words of rule A7: leading `-H` `-L` `-P` `-O0`..`-O3`, then tests and actions on its list (`-name`, `-type`, `-mtime`, `-maxdepth`, `-print`, `-print0`, `-printf`, `-ls`, `-prune`, ...) | start points | `-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint`, `-fprint0`, `-fprintf`, `-fls`, `-D`, every unlisted word |
+| `journalctl` | none | `-u`/`--unit <unit>`, `--unit=`, `-n`/`--lines [count]` (`5`, `+5`, `all`, taken only when it fits), `--lines=`, `--since`/`--until <time>` and `=` forms, `-p <priority>` (`err`, `3`, `warning..err`), `--priority=`, `-o`/`--output <format>` (`short` `short-iso` `short-precise` `json` `json-pretty` `cat` `verbose`), `--output=`, `-b [boot]` (`0`, `-1`, a boot id), `-b<boot>`, `--grep <pattern>`, `--grep=`, `--cursor`/`--after-cursor <cursor>` and `=` forms, `--no-pager` `--utc` `--no-hostname` `-k` `--dmesg` `-r` `--reverse` `-x` `-q` | matches (`_PID=1`), paths | `-f` (never ends), `--vacuum-*`, `--rotate`, `--flush`, `--sync`, `--setup-keys`, `--update-catalog`, `--relinquish-var`, `--cursor-file`, `--file`, `-D`/`--directory`, `-o export` |
+| `systemctl` | `status` `show` `cat` `is-active` `is-enabled` `is-failed` `list-units` `list-unit-files` `list-timers` (none lists units) | `--no-pager` `--no-legend` `--plain` `--full` `-l` `--all` `-a` `--quiet` `-q`, `-n`/`--lines <number>`, `-t`/`--type <list>`, `--state <list>`, `-o`/`--output <format>`, `-p`/`--property <list>`, and the `--lines=` `--type=` `--state=` `--output=` `--property=` forms; anywhere | units | every other verb (`enable`, `restart`, `list-dependencies`, `is-system-running`), every other option (`--message`, `--root`, `-H`, `-M`, `--boot-loader-entry`, `--reboot-argument`, `--drop-in`), so a value option can no longer shift the verb |
+| `docker` | `ps` `logs` `inspect` `images` `stats` `version` `info` `top` `port` `compose`; no option before the verb | `ps`/`images`: `-a` `--all` `-q` `--quiet` `--no-trunc`, `--format <template>`, `-f`/`--filter <filter>` and `=` forms; `logs`: `--tail`/`-n <count or all>`, `--since`/`--until <time>`, `-t`/`--timestamps`; `inspect`: `--format`/`-f <template>`; `stats`: `--no-stream` `-a` `--all` `--no-trunc` `--format`; `version`/`info`: `--format`/`-f`; anywhere after the verb | `logs` one container, `top` one container (no ps options), `port` up to two, `ps`/`version`/`info` none | `exec`, `cp`, `export`, `save`, `events`, `diff`, `history`, `container ...`, `--context`, `-H`, `--config`, `logs -f` |
+| `docker compose` | `ps` `logs` | before the verb `-f`/`--file <path>`, `-p`/`--project-name <name>`; `ps` as docker `ps`; `logs` as docker `logs` plus `--no-color` `--no-log-prefix` | services | `config` (its `-o` writes a file), `--file=`, every other verb |
+| `ip` | `addr` `address` `link` `route` `rule` `neigh`, each with `show` `list` `ls` or nothing; `netns list` | before the object: `-j` `-br` `-4` `-6` `-s` `-d` `-c` `-o`, no cluster | words after the command (`dev lo`, `table main`) | `-batch`/`--batch`, `-b`, `-force`, `-n`, every other option; `add`, `del`, `set`, `flush`, `get`; `netns exec`; abbreviated objects (`ip a`) |
+| `ss` | none | `-t` `-u` `-l` `-n` `-p` `-a` `-x` `-w` `-4` `-6` `-s` `-H` `-o` `-e` `-i` `-m`, clustered as `-tlnp` | the filter | `-K`/`--kill`, `-D`/`--diag`, every long option |
+| `date` | none | `-u` `--utc` `-R` `--debug`, `-I[date|hours|minutes|seconds|ns]`, `-d <string>`, `--date=<string>` | at most one, a `+FORMAT` | `-s`/`--set`, `-f`/`--file` (only reads, refused to keep the list small), `-r`, a time to set |
+| `hostname` | none | `-f` `-s` `-i` `-I` `-d` `-A` | none | an operand (sets the name), `-F`, `-b`, every long option |
+| `sysctl` | none | `-a` `-n` `-e` `-N` `-q` `-b` | names with no `=` | `-w`, `-p`, `-f` (procps-ng's `-p`), `--load`, `--system`, `-r`, `name=value` |
+| `crontab` | none | `-l` (required), `-u <user>` | none | `-r`, `-e`, `-i`, a file, `-u` without `-l` |
+| `git` | the read-only subcommands of rule A7 | as rule A7 and decision D1, unchanged | as there | as there; a path-qualified `git` and a git behind a wrapper are refused as above |
+| `curl` | none | the list in decision D2 above, unchanged | urls | as there |
+
+`tar`, `gzip`/`gunzip`, `xz`/`unxz`, `bzip2`/`bunzip2` and `zstd`/`unzstd` left the table: each
+wrote through an option the writer list had missed (`tar --index-file`, `zstd -c -o FILE`), so a
+definition running one needs `mutating = true`, or `allow_shell = true` when a human vouches it only
+reads. `zcat` stays, as a pure reader of gzip input to stdout.
+
+A systemctl unit is never read as a program: `systemctl status ssh` used to be refused because
+`ssh` is on the interpreter list, which sshepherd checked against every literal item. The items
+after the verb of the systemctl that argv's wrappers start are now skipped by that check (in any
+definition, `mutating = true` too, so `systemctl restart ssh` no longer needs `allow_shell`); the
+verb itself and every item before it are still checked.
+
+**Behaviour change (fix Q).** A `mutating = false` definition now needs `mutating = true` (or, for a
+program that left the table, `allow_shell = true`) when it:
+
+- names any program or wrapper by a path (`/usr/bin/cat`, `/usr/bin/sudo`, `sudo /bin/cat`);
+- runs `tar`, `gzip`, `gunzip`, `xz`, `unxz`, `bzip2`, `bunzip2`, `zstd` or `unzstd` in any form
+  (`tar -tf`, `gzip -c` included);
+- passes `sed`, `sort`, `uniq`, `journalctl`, `systemctl`, `docker`, `ip`, `ss`, `date`,
+  `hostname`, `sysctl` or `crontab` an option, verb or operand outside the table above, among them
+  `sed -f`, `sed --posix`, a sed script with `r`/`R`, `sort -S`/`-T`, `uniq --count`, `journalctl
+  -f`/`--file`/`-D`, `systemctl list-dependencies`/`is-system-running`/`list-sockets`/`list-jobs`
+  and every systemctl option off the list, `docker diff`/`history`/`container ...`/`image
+  ...`/`network ...`/`volume ...`/`compose config|images|top|ls|version`, `docker logs -f`, `ip
+  get`/`lst`/`help` and abbreviated objects, `date -r`/`-f`, `sysctl -r`;
+- puts an option after an operand, except for `sed`, `systemctl` and docker's verbs;
+- runs `find` with a word not on rule A7's list (it was a denylist before).
+
+`systemctl status ssh` (and any unit named like an interpreter) now runs.
 
 ## What every value passes first
 

@@ -1338,8 +1338,9 @@ function paramProblem(argv: readonly string[]): string | null {
  *  perl`) is still found. A def with a param is then held to rule A7 (`paramProblem`); one with
  *  none to the wrapper walk. */
 function codeRunner(argv: readonly string[]): string | null {
+  const units = systemctlUnits(argv);
   for (const [index, item] of argv.entries()) {
-    if (SLOT.test(item)) {
+    if (SLOT.test(item) || units.has(index)) {
       continue;
     }
     if (runsCodeByName(item)) {
@@ -1421,22 +1422,6 @@ const WRITER_PROGRAMS = new Set([
 /** Programs whose every run changes the host without writing a file: each signals processes. */
 const SIGNAL_PROGRAMS = new Set(['kill', 'pkill', 'killall']);
 
-/** The value letters of a short-option cluster end it: a letter after one is part of the value. */
-function clusterHas(item: string, letter: string, valueLetters: string): boolean {
-  if (!/^-[A-Za-z]/.test(item) || item.startsWith('--')) {
-    return false;
-  }
-  for (const char of item.slice(1)) {
-    if (char === letter) {
-      return true;
-    }
-    if (valueLetters.includes(char)) {
-      return false;
-    }
-  }
-  return false;
-}
-
 /** The first item of `rest` that is not an option or an option's value: a subcommand or verb. */
 function firstWord(
   rest: readonly string[],
@@ -1457,72 +1442,47 @@ function firstWord(
   return at;
 }
 
-const SYSTEMCTL_READ_VERBS = new Set([
-  'status',
-  'show',
-  'cat',
-  'is-active',
-  'is-enabled',
-  'is-failed',
-  'is-system-running',
-  'list-units',
-  'list-unit-files',
-  'list-timers',
-  'list-sockets',
-  'list-dependencies',
-  'list-jobs',
-]);
-const DOCKER_READ_VERBS = new Set([
-  'logs',
-  'inspect',
-  'ps',
-  'stats',
-  'top',
-  'port',
-  'diff',
-  'history',
-  'images',
-  'version',
-  'info',
-]);
-/** `docker <object> <verb>` and `docker compose <verb>` forms that only read. */
-const DOCKER_READ_OBJECT_VERBS: Record<string, Set<string>> = {
-  container: new Set(['ls', 'list', 'inspect', 'logs', 'top', 'port', 'diff', 'stats']),
-  image: new Set(['ls', 'list', 'inspect', 'history']),
-  network: new Set(['ls', 'list', 'inspect']),
-  volume: new Set(['ls', 'list', 'inspect']),
-  compose: new Set(['ps', 'logs', 'config', 'images', 'top', 'ls', 'version']),
-};
-const JOURNALCTL_WRITES = [
-  'cursor-file',
-  'vacuum-size',
-  'vacuum-time',
-  'vacuum-files',
-  'rotate',
-  'flush',
-  'sync',
-  'relinquish-var',
-  'smart-relinquish-var',
-  'setup-keys',
-  'update-catalog',
+/** systemctl's long options that take the next item as their value. */
+const SYSTEMCTL_VALUE_LONG = [
+  'lines',
+  'output',
+  'property',
+  'type',
+  'state',
+  'job-mode',
+  'host',
+  'machine',
+  'root',
+  'image',
+  'signal',
+  'kill-whom',
+  'kill-value',
+  'message',
+  'boot-loader-entry',
+  'boot-loader-menu',
+  'reboot-argument',
+  'drop-in',
+  'what',
+  'timestamp',
+  'preset-mode',
 ];
 
-/** `ip` options that take the next item as their value, and the commands after an object that
- *  only read (no command lists the object). */
-const IP_VALUE_OPTIONS = ['-f', '-family', '-n', '-netns', '-l', '-loops', '-rc', '-rcvbuf'];
-const IP_READ_COMMANDS = new Set(['show', 'list', 'lst', 'ls', 'get', 'help']);
-
-/** A compressor writes its result beside each input file unless it writes to stdout (`-c`), only
- *  tests (`-t`) or only lists (`-l`). */
-function compressorWrites(name: string): (rest: readonly string[]) => string | null {
-  return (rest) =>
-    rest.some(
-      (item) =>
-        [...'ctl'].some((letter) => clusterHas(item, letter, 'SoTDMFCB')) ||
-        ['stdout', 'to-stdout', 'test', 'list'].some((option) => abbreviates(item, option)),
-    )
-      ? null
-      : `writes the (de)compressed file beside its input (${name} without -c, -t or -l)`;
+/** The indexes of the unit operands of the systemctl `argv`'s wrappers start: the items after its
+ *  verb that are not options. systemctl names units with them and never starts one as a program,
+ *  so a unit spelled like an interpreter (`systemctl status ssh`) is not read as one. */
+function systemctlUnits(argv: readonly string[]): Set<number> {
+  const units = new Set<number>();
+  const at = wrappedProgram(argv).at;
+  if (programName(argv[at] ?? '') !== 'systemctl') {
+    return units;
+  }
+  const verb = at + 1 + firstWord(argv.slice(at + 1), 'noptPHM', SYSTEMCTL_VALUE_LONG);
+  for (let index = verb + 1; index < argv.length; index += 1) {
+    if (!(argv[index] ?? '').startsWith('-')) {
+      units.add(index);
+    }
+  }
+  return units;
 }
 
 /** How a read-only curl option reads its value: `flag` takes none, `value` the next item (a short
@@ -1657,12 +1617,269 @@ function curlReadProblem(rest: readonly string[]): string | null {
 
 const NEVER_WRITES = (): null => null;
 
-/** The only programs a `mutating = false` definition without `allow_shell` may run (fix O), each
- *  with why the items after it write (decision D2), or `null`: an allowlist, because behind a
- *  program sshepherd does not read (`ionice`, `flock`, a site's script) any writer can run unseen.
- *  `NEVER_WRITES` marks a program no option of which writes a file or changes the host. Long
- *  options are matched as getopt_long reads them, abbreviations included, an exact spelling of
- *  another option first. */
+/** How an allowlisted option of a read-only program reads its value (fix Q). `next` takes the
+ *  next item, which must fit the shape or be a param (the param's own type then holds it, and a
+ *  param never starts with `-`); with `optional` the program takes it only when it fits, as
+ *  journalctl's `-n` and `-b` do. `glued` takes the rest of the same item (`--since=...`, `-t,`).
+ *  An option listed as `null` takes no value; only those may share a short-option cluster. */
+interface AllowedOption {
+  next?: WrapperValue;
+  optional?: true;
+  glued?: WrapperValue;
+}
+
+/** One level of a read-only program's grammar (fix Q): its options by exact spelling (no GNU
+ *  abbreviation, no `--name=value` unless `--name=` is listed); `verbs`, when set, the only words
+ *  its first operand may be, each read by its own level; the operands it takes; `anywhere` lets an
+ *  option follow an operand, which every other level refuses, since under POSIXLY_CORRECT or in
+ *  busybox that option would be an operand (`uniq IN -c` would write a file named `-c`);
+ *  `noClusters` for a program that does not read `-ab` as `-a -b`; `check`, the program's own rule
+ *  over what was read. */
+interface ReadOnlyLevel {
+  options: Readonly<Record<string, AllowedOption | null>>;
+  anywhere?: true;
+  noClusters?: true;
+  verbs?: Readonly<Record<string, ReadOnlyLevel>>;
+  operands?: { max?: number; shape?: WrapperValue };
+  check?: (read: LevelRead) => string | null;
+}
+
+interface LevelRead {
+  options: string[];
+  values: { option: string; value: string; afterOperand: boolean }[];
+  operands: string[];
+}
+
+function levelTakes(level: ReadOnlyLevel): string {
+  const taken = Object.entries(level.options).map(([option, spec]) => {
+    if (spec === null) {
+      return option;
+    }
+    const parts = [
+      spec.next === undefined
+        ? ''
+        : `${option} ${spec.optional ? '[' : '<'}${spec.next.name}${spec.optional ? ']' : '>'}`,
+      spec.glued === undefined ? '' : `${option}<${spec.glued.name}>`,
+    ];
+    return parts.filter((part) => part !== '').join(' / ');
+  });
+  return taken.length === 0 ? 'no option' : taken.join(', ');
+}
+
+/** The option at `items[index]` as `level` lists it: how many more items it takes and its value,
+ *  or why it is refused. */
+function readAllowedOption(
+  path: string,
+  items: readonly string[],
+  index: number,
+  level: ReadOnlyLevel,
+): { skip: number; option: string; value?: string } | string {
+  const item = items[index] ?? '';
+  const options = level.options;
+  const exact = Object.hasOwn(options, item) ? options[item] : undefined;
+  if (exact === null) {
+    return { skip: 0, option: item };
+  }
+  if (exact?.next !== undefined) {
+    const next = items[index + 1];
+    if (next !== undefined && (SLOT.test(next) || exact.next.shape.test(next))) {
+      return { skip: 1, option: item, value: next };
+    }
+    if (exact.optional === true) {
+      return { skip: 0, option: item };
+    }
+    return `passes ${path} ${item} ${next ?? '(nothing)'}, which is not a ${exact.next.name} a read-only ${path} takes`;
+  }
+  const glued = Object.keys(options).find((key) => {
+    const spec = options[key];
+    return (
+      spec !== null &&
+      spec?.glued !== undefined &&
+      item.startsWith(key) &&
+      (item.length > key.length || spec.glued.shape.test(''))
+    );
+  });
+  const gluedShape = glued === undefined ? undefined : options[glued]?.glued;
+  if (glued !== undefined && gluedShape !== undefined) {
+    const value = item.slice(glued.length);
+    return gluedShape.shape.test(value)
+      ? { skip: 0, option: glued, value }
+      : `passes ${path} ${item}, whose ${gluedShape.name} ${value || '(nothing)'} is not one a read-only ${path} takes`;
+  }
+  if (level.noClusters !== true && /^-[A-Za-z0-9]{2,}$/.test(item)) {
+    const letters = [...item.slice(1)];
+    const spec = (letter: string): AllowedOption | null | undefined =>
+      Object.hasOwn(options, `-${letter}`) ? options[`-${letter}`] : undefined;
+    const lastLetter = letters[letters.length - 1] ?? '';
+    const last = spec(lastLetter);
+    if (letters.slice(0, -1).every((letter) => spec(letter) === null)) {
+      if (last === null) {
+        return { skip: 0, option: item };
+      }
+      if (last?.next !== undefined && last.optional !== true) {
+        const next = items[index + 1];
+        if (next !== undefined && (SLOT.test(next) || last.next.shape.test(next))) {
+          return { skip: 1, option: `-${lastLetter}`, value: next };
+        }
+        return `passes ${path} ${item} ${next ?? '(nothing)'}, which is not a ${last.next.name} a read-only ${path} takes`;
+      }
+    }
+  }
+  return `passes ${path} ${item}, which is not one of the options a read-only ${path} takes (${levelTakes(level)}; exact spelling only, no abbreviation)`;
+}
+
+/** Why `items`, the words after `path` (a program, or a program and its verbs), fall outside
+ *  `level`, or `null`. */
+function readLevel(path: string, items: readonly string[], level: ReadOnlyLevel): string | null {
+  const read: LevelRead = { options: [], values: [], operands: [] };
+  let ended = false;
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index] ?? '';
+    if (ended || item.length < 2 || !item.startsWith('-')) {
+      if (level.verbs !== undefined && read.operands.length === 0) {
+        const verb =
+          Object.hasOwn(level.verbs, item) && !SLOT.test(item) ? level.verbs[item] : undefined;
+        if (verb === undefined) {
+          return `runs ${path} ${item}, which is not one of the verbs a read-only ${path} takes (${Object.keys(level.verbs).join(' ')})`;
+        }
+        return readLevel(`${path} ${item}`, items.slice(index + 1), verb);
+      }
+      read.operands.push(item);
+      continue;
+    }
+    if (item === '--') {
+      ended = true;
+      continue;
+    }
+    if (read.operands.length > 0 && level.anywhere !== true) {
+      return `puts ${item} after the operand ${read.operands[0] ?? ''}; a read-only ${path} takes its options before its operands (under POSIXLY_CORRECT or in busybox an option there is an operand)`;
+    }
+    const step = readAllowedOption(path, items, index, level);
+    if (typeof step === 'string') {
+      return step;
+    }
+    index += step.skip;
+    read.options.push(step.option);
+    if (step.value !== undefined) {
+      read.values.push({
+        option: step.option,
+        value: step.value,
+        afterOperand: read.operands.length > 0,
+      });
+    }
+  }
+  const max = level.operands?.max;
+  if (max !== undefined && read.operands.length > max) {
+    return `passes ${path} ${read.operands.join(' ')}; a read-only ${path} takes ${max === 0 ? 'no operand' : `at most ${max} operand${max === 1 ? '' : 's'}`}`;
+  }
+  const shape = level.operands?.shape;
+  const bad =
+    shape === undefined ? undefined : read.operands.find((item) => !shape.shape.test(item));
+  if (shape !== undefined && bad !== undefined) {
+    return `passes ${path} ${bad}, which is not a ${shape.name} a read-only ${path} takes`;
+  }
+  return level.check?.(read) ?? null;
+}
+
+function allowlist(
+  program: string,
+  level: ReadOnlyLevel,
+): (rest: readonly string[]) => string | null {
+  return (rest) => readLevel(program, rest, level);
+}
+
+const RO_NUMBER: WrapperValue = { name: 'number', shape: /^\d{1,9}$/ };
+const RO_TEXT: WrapperValue = { name: 'literal value', shape: /^[^\n]{1,1024}$/ };
+const RO_TIME: WrapperValue = { name: 'time', shape: /^[A-Za-z0-9 :.+@-]{1,64}$/ };
+const RO_UNIT: WrapperValue = { name: 'unit', shape: /^[A-Za-z0-9@:._\\*-]{1,256}$/ };
+const RO_WORDS: WrapperValue = { name: 'word list', shape: /^[A-Za-z0-9,_-]{1,256}$/ };
+const RO_LINES: WrapperValue = { name: 'line count', shape: /^(?:\+?\d{1,9}|all)$/ };
+const RO_BOOT: WrapperValue = { name: 'boot', shape: /^(?:[+-]?\d{1,4}|[0-9a-f]{32})$/ };
+const RO_PRIORITY: WrapperValue = {
+  name: 'priority',
+  shape:
+    /^(?:emerg|alert|crit|err|warning|notice|info|debug|[0-7])(?:\.\.(?:emerg|alert|crit|err|warning|notice|info|debug|[0-7]))?$/,
+};
+const RO_JOURNAL_OUTPUT: WrapperValue = {
+  name: 'journal output format',
+  shape: /^(?:short|short-iso|short-precise|json|json-pretty|cat|verbose)$/,
+};
+const RO_KEYDEF: WrapperValue = {
+  name: 'key',
+  shape: /^\d{1,4}(?:\.\d{1,4})?[bdfghiMnrV]*(?:,\d{1,4}(?:\.\d{1,4})?[bdfghiMnrV]*)?$/,
+};
+const RO_SEPARATOR: WrapperValue = { name: 'separator', shape: /^(?:[^\n]|\\0)$/ };
+const RO_TAIL: WrapperValue = { name: 'line count', shape: /^(?:\d{1,9}|all)$/ };
+const RO_PATH: WrapperValue = { name: 'path', shape: /^[A-Za-z0-9_./@+-]{1,256}$/ };
+const RO_NAME: WrapperValue = { name: 'name', shape: CONTAINER_NAME };
+const RO_SCRIPT: WrapperValue = { name: 'script', shape: /^[\s\S]{1,4096}$/ };
+
+const SYSTEMCTL_READ_OPTIONS: Record<string, AllowedOption | null> = {
+  '--no-pager': null,
+  '--no-legend': null,
+  '--plain': null,
+  '--full': null,
+  '-l': null,
+  '--all': null,
+  '-a': null,
+  '--quiet': null,
+  '-q': null,
+  '-n': { next: RO_NUMBER },
+  '--lines': { next: RO_NUMBER },
+  '--lines=': { glued: RO_NUMBER },
+  '-t': { next: RO_WORDS },
+  '--type': { next: RO_WORDS },
+  '--type=': { glued: RO_WORDS },
+  '--state': { next: RO_WORDS },
+  '--state=': { glued: RO_WORDS },
+  '-o': { next: RO_JOURNAL_OUTPUT },
+  '--output': { next: RO_JOURNAL_OUTPUT },
+  '--output=': { glued: RO_JOURNAL_OUTPUT },
+  '-p': { next: RO_WORDS },
+  '--property': { next: RO_WORDS },
+  '--property=': { glued: RO_WORDS },
+};
+const SYSTEMCTL_READ_LEVEL: ReadOnlyLevel = { options: SYSTEMCTL_READ_OPTIONS, anywhere: true };
+
+const DOCKER_FORMAT: Record<string, AllowedOption> = {
+  '--format': { next: RO_TEXT },
+  '--format=': { glued: RO_TEXT },
+};
+const DOCKER_LOGS_OPTIONS: Record<string, AllowedOption | null> = {
+  '--tail': { next: RO_TAIL },
+  '--tail=': { glued: RO_TAIL },
+  '-n': { next: RO_TAIL },
+  '--since': { next: RO_TIME },
+  '--since=': { glued: RO_TIME },
+  '--until': { next: RO_TIME },
+  '--until=': { glued: RO_TIME },
+  '-t': null,
+  '--timestamps': null,
+};
+const DOCKER_PS_OPTIONS: Record<string, AllowedOption | null> = {
+  ...DOCKER_FORMAT,
+  '-a': null,
+  '--all': null,
+  '-q': null,
+  '--quiet': null,
+  '--no-trunc': null,
+  '-f': { next: RO_TEXT },
+  '--filter': { next: RO_TEXT },
+  '--filter=': { glued: RO_TEXT },
+};
+
+const IP_READ_COMMANDS: ReadOnlyLevel = {
+  options: {},
+  verbs: Object.fromEntries(
+    ['show', 'list', 'ls'].map((command) => [command, { options: {}, noClusters: true }]),
+  ),
+};
+
+/** The only programs a `mutating = false` definition may run (fixes O and Q), of two kinds:
+ *  `NEVER_WRITES`, a program no option of which writes a file or changes the host, and an
+ *  allowlist of the verbs and options a read-only run takes, every other one refused (no writer
+ *  denylist: six passes each found a writer the list had missed). git, curl and find keep their
+ *  own allowlist readers. references/exec.md "What a read-only definition can run" lists them. */
 const READ_ONLY_PROGRAMS: Record<string, (rest: readonly string[]) => string | null> = {
   ...Object.fromEntries(
     [
@@ -1697,67 +1914,142 @@ const READ_ONLY_PROGRAMS: Record<string, (rest: readonly string[]) => string | n
       'true',
     ].map((program) => [program, NEVER_WRITES]),
   ),
-  hostname: (rest) => {
-    const item = rest.find(
-      (entry) =>
-        !entry.startsWith('-') ||
-        (!entry.startsWith('--') && shortOptionIn(entry, 'Fb')) ||
-        ['file', 'boot'].some((option) => abbreviates(entry, option)),
-    );
-    return item === undefined ? null : `sets the host name (hostname ${item})`;
-  },
-  ss: (rest) => {
-    const item = rest.find(
-      (entry) =>
-        [...'KD'].some((letter) => clusterHas(entry, letter, 'fADFN')) ||
-        ['kill', 'diag'].some((option) => abbreviates(entry, option)),
-    );
-    return item === undefined ? null : `kills sockets or writes a dump file (ss ${item})`;
-  },
-  sed: (rest) => {
-    if (rest.some((item) => clusterHas(item, 'i', 'lef') || abbreviates(item, 'in-place'))) {
-      return 'edits a file in place (sed -i / --in-place)';
-    }
-    const writes = (['permute', 'stop'] as const).some((mode) =>
-      sedScripts(rest, mode).code.some((script) => sedScriptCommands(script).has('w')),
-    );
-    return writes ? 'runs a sed script that writes a file (w, W, s///w)' : null;
-  },
-  sort: (rest) =>
-    rest.some((item) => clusterHas(item, 'o', 'ktST') || abbreviates(item, 'output'))
-      ? 'writes its output to a file (sort -o / --output)'
-      : null,
-  journalctl: (rest) => {
-    const exacts = Object.keys(DATA_PROGRAMS.journalctl?.options.long ?? {}).filter(
-      (name) => !JOURNALCTL_WRITES.includes(name),
-    );
-    const item = rest.find((entry) =>
-      JOURNALCTL_WRITES.some((option) => abbreviates(entry, option, exacts)),
-    );
-    return item === undefined ? null : `writes journal state or a file (journalctl ${item})`;
-  },
-  find: (rest) => {
-    const item = rest.find((entry) =>
-      ['-delete', '-fprint', '-fprint0', '-fprintf', '-fls'].includes(entry),
-    );
-    return item === undefined ? null : `writes or deletes files (find ${item})`;
-  },
-  tar: (rest) =>
-    rest.some(
-      (item, index) =>
-        (index === 0 && /^[A-Za-z]+$/.test(item) && /[xcruA]/.test(item)) ||
-        [...'xcruA'].some((letter) => clusterHas(item, letter, 'fbCgHKLNTVX')) ||
-        ['extract', 'get', 'create', 'append', 'update', 'delete', 'catenate', 'concatenate'].some(
-          (option) => abbreviates(item, option),
-        ),
-    )
-      ? 'creates, extracts or changes an archive (tar x/c/r/u/A or --delete)'
-      : null,
-  crontab: (rest) =>
-    rest.includes('-l') &&
-    rest.every((item, index) => item === '-l' || item === '-u' || rest[index - 1] === '-u')
-      ? null
-      : 'installs, edits or removes a crontab (only crontab -l [-u <user>] reads)',
+  sed: allowlist('sed', {
+    options: {
+      '-n': null,
+      '-E': null,
+      '-r': null,
+      '-s': null,
+      '-u': null,
+      '-z': null,
+      '-e': { next: RO_SCRIPT },
+      '--expression': { next: RO_SCRIPT },
+      '--expression=': { glued: RO_SCRIPT },
+      '-l': { next: RO_NUMBER },
+      '--line-length': { next: RO_NUMBER },
+      '--line-length=': { glued: RO_NUMBER },
+    },
+    anywhere: true,
+    check: (read) => {
+      const expressions = read.values.filter((entry) =>
+        ['-e', '--expression', '--expression='].includes(entry.option),
+      );
+      const scripts = expressions.map((entry) => entry.value);
+      if (expressions.every((entry) => entry.afterOperand) && read.operands.length > 0) {
+        scripts.push(read.operands[0] ?? '');
+      }
+      const bad = scripts.find((entry) => SLOT.test(entry) || sedScriptCommands(entry).size > 0);
+      return bad === undefined
+        ? null
+        : `runs the sed script ${bad}, which executes a command or reads or writes a file (e, r, R, w, W, s///e, s///w) or is a param`;
+    },
+  }),
+  sort: allowlist('sort', {
+    options: {
+      ...Object.fromEntries([...'rnhufbVszM'].map((letter) => [`-${letter}`, null])),
+      '-k': { next: RO_KEYDEF, glued: RO_KEYDEF },
+      '-t': { next: RO_SEPARATOR, glued: RO_SEPARATOR },
+    },
+  }),
+  uniq: allowlist('uniq', {
+    options: {
+      ...Object.fromEntries([...'cduiz'].map((letter) => [`-${letter}`, null])),
+      '-f': { next: RO_NUMBER },
+      '-s': { next: RO_NUMBER },
+      '-w': { next: RO_NUMBER },
+    },
+    operands: { max: 1 },
+  }),
+  find: findProblem,
+  journalctl: allowlist('journalctl', {
+    options: {
+      '-u': { next: RO_UNIT },
+      '--unit': { next: RO_UNIT },
+      '--unit=': { glued: RO_UNIT },
+      '-n': { next: RO_LINES, optional: true },
+      '--lines': { next: RO_LINES, optional: true },
+      '--lines=': { glued: RO_LINES },
+      '--since': { next: RO_TIME },
+      '--since=': { glued: RO_TIME },
+      '--until': { next: RO_TIME },
+      '--until=': { glued: RO_TIME },
+      '-p': { next: RO_PRIORITY },
+      '--priority=': { glued: RO_PRIORITY },
+      '-o': { next: RO_JOURNAL_OUTPUT },
+      '--output': { next: RO_JOURNAL_OUTPUT },
+      '--output=': { glued: RO_JOURNAL_OUTPUT },
+      '-b': { next: RO_BOOT, optional: true, glued: RO_BOOT },
+      '--grep': { next: RO_TEXT },
+      '--grep=': { glued: RO_TEXT },
+      '--cursor': { next: RO_TEXT },
+      '--cursor=': { glued: RO_TEXT },
+      '--after-cursor': { next: RO_TEXT },
+      '--after-cursor=': { glued: RO_TEXT },
+      '--no-pager': null,
+      '--utc': null,
+      '--no-hostname': null,
+      '-k': null,
+      '--dmesg': null,
+      '-r': null,
+      '--reverse': null,
+      '-x': null,
+      '-q': null,
+    },
+  }),
+  systemctl: allowlist('systemctl', {
+    ...SYSTEMCTL_READ_LEVEL,
+    verbs: Object.fromEntries(
+      [
+        'status',
+        'show',
+        'cat',
+        'is-active',
+        'is-enabled',
+        'is-failed',
+        'list-units',
+        'list-unit-files',
+        'list-timers',
+      ].map((verb) => [verb, SYSTEMCTL_READ_LEVEL]),
+    ),
+  }),
+  docker: allowlist('docker', {
+    options: {},
+    verbs: {
+      ps: { options: DOCKER_PS_OPTIONS, anywhere: true, operands: { max: 0 } },
+      logs: { options: DOCKER_LOGS_OPTIONS, anywhere: true, operands: { max: 1 } },
+      inspect: { options: { ...DOCKER_FORMAT, '-f': { next: RO_TEXT } }, anywhere: true },
+      images: { options: DOCKER_PS_OPTIONS, anywhere: true },
+      stats: {
+        options: {
+          ...DOCKER_FORMAT,
+          '--no-stream': null,
+          '-a': null,
+          '--all': null,
+          '--no-trunc': null,
+        },
+        anywhere: true,
+      },
+      version: { options: { ...DOCKER_FORMAT, '-f': { next: RO_TEXT } }, operands: { max: 0 } },
+      info: { options: { ...DOCKER_FORMAT, '-f': { next: RO_TEXT } }, operands: { max: 0 } },
+      top: { options: {}, operands: { max: 1 } },
+      port: { options: {}, operands: { max: 2 } },
+      compose: {
+        options: {
+          '-f': { next: RO_PATH },
+          '--file': { next: RO_PATH },
+          '-p': { next: RO_NAME },
+          '--project-name': { next: RO_NAME },
+        },
+        verbs: {
+          ps: { options: DOCKER_PS_OPTIONS, anywhere: true },
+          logs: {
+            options: { ...DOCKER_LOGS_OPTIONS, '--no-color': null, '--no-log-prefix': null },
+            anywhere: true,
+          },
+        },
+      },
+    },
+  }),
   git: (rest) => {
     const at = gitSubcommandAt(rest);
     const sub = rest[at];
@@ -1785,147 +2077,59 @@ const READ_ONLY_PROGRAMS: Record<string, (rest: readonly string[]) => string | n
     const output = items.find((item) => abbreviates(item, 'output'));
     return output === undefined ? null : `writes a file (git ${sub} ${output})`;
   },
-  uniq: (rest) => {
-    let operands = 0;
-    for (let index = 0; index < rest.length; index += 1) {
-      const item = rest[index] ?? '';
-      if (item === '--') {
-        operands += rest.length - index - 1;
-        break;
-      }
-      if (item.startsWith('--')) {
-        const takesNext =
-          !item.includes('=') &&
-          ['skip-fields', 'skip-chars', 'check-chars'].some((option) => abbreviates(item, option));
-        index += takesNext ? 1 : 0;
-        continue;
-      }
-      if (item.length > 1 && item.startsWith('-')) {
-        const value = [...item.slice(1)].findIndex((char) => 'fsw'.includes(char));
-        index += value === item.length - 2 ? 1 : 0;
-        continue;
-      }
-      operands += 1;
-    }
-    return operands >= 2
-      ? 'writes its output to the file its second operand names (uniq INPUT OUTPUT)'
-      : null;
-  },
   curl: curlReadProblem,
-  gzip: compressorWrites('gzip'),
-  gunzip: compressorWrites('gunzip'),
-  xz: compressorWrites('xz'),
-  unxz: compressorWrites('unxz'),
-  bzip2: compressorWrites('bzip2'),
-  bunzip2: compressorWrites('bunzip2'),
-  zstd: compressorWrites('zstd'),
-  unzstd: compressorWrites('unzstd'),
-  sysctl: (rest) => {
-    const item = rest.find(
-      (entry) =>
-        (!entry.startsWith('--') && shortOptionIn(entry, 'wp')) ||
-        ['write', 'load', 'system'].some((option) => abbreviates(entry, option)) ||
-        (!entry.startsWith('-') && entry.includes('=')),
-    );
-    return item === undefined ? null : `sets kernel parameters (sysctl ${item})`;
-  },
-  date: (rest) => {
-    for (let index = 0; index < rest.length; index += 1) {
-      const item = rest[index] ?? '';
-      if (item === '--') {
-        const operand = rest.slice(index + 1).find((entry) => !entry.startsWith('+'));
-        return operand === undefined ? null : `sets the clock (date -- ${operand})`;
-      }
-      if (item.startsWith('--')) {
-        if (abbreviates(item, 'set')) {
-          return `sets the clock (date ${item})`;
-        }
-        const takesNext =
-          !item.includes('=') &&
-          ['date', 'file', 'reference'].some((option) => abbreviates(item, option));
-        index += takesNext ? 1 : 0;
-        continue;
-      }
-      if (item.length > 1 && item.startsWith('-')) {
-        if (clusterHas(item, 's', 'dfrI')) {
-          return `sets the clock (date ${item})`;
-        }
-        const value = [...item.slice(1)].findIndex((char) => 'dfr'.includes(char));
-        index += value === item.length - 2 ? 1 : 0;
-        continue;
-      }
-      if (!item.startsWith('+')) {
-        return `sets the clock (date ${item}, an operand that is not a +FORMAT)`;
-      }
-    }
-    return null;
-  },
-  ip: (rest) => {
-    let at = 0;
-    while (at < rest.length) {
-      const item = rest[at] ?? '';
-      if (!item.startsWith('-')) {
-        break;
-      }
-      if (item.length >= 2 && '-batch'.startsWith(item)) {
-        return `reads the commands it runs from a file (ip ${item})`;
-      }
-      at += IP_VALUE_OPTIONS.includes(item) ? 2 : 1;
-    }
-    const object = rest[at];
-    const command = rest[at + 1];
-    return object === undefined || command === undefined || IP_READ_COMMANDS.has(command)
-      ? null
-      : `runs ip ${object} ${command}, which changes the network configuration (read commands: ${[...IP_READ_COMMANDS].join(' ')})`;
-  },
-  systemctl: (rest) => {
-    const at = firstWord(rest, 'noptPHM', [
-      'lines',
-      'output',
-      'property',
-      'type',
-      'state',
-      'job-mode',
-      'host',
-      'machine',
-      'root',
-      'signal',
-      'kill-whom',
-    ]);
-    const verb = rest[at];
-    return verb === undefined || SYSTEMCTL_READ_VERBS.has(verb)
-      ? null
-      : `runs systemctl ${verb}, which changes the system (read verbs: ${[...SYSTEMCTL_READ_VERBS].join(' ')})`;
-  },
-  docker: (rest) => {
-    const at = firstWord(rest, 'Hcl', [
-      'host',
-      'context',
-      'config',
-      'log-level',
-      'tlscacert',
-      'tlscert',
-      'tlskey',
-    ]);
-    const verb = rest[at];
-    if (verb === undefined || DOCKER_READ_VERBS.has(verb)) {
-      return null;
-    }
-    const objectVerbs = Object.hasOwn(DOCKER_READ_OBJECT_VERBS, verb)
-      ? DOCKER_READ_OBJECT_VERBS[verb]
-      : undefined;
-    const next = rest.slice(at + 1).find((item) => !item.startsWith('-'));
-    if (objectVerbs !== undefined && next !== undefined && objectVerbs.has(next)) {
-      return null;
-    }
-    return `runs docker ${verb}${objectVerbs === undefined ? '' : ` ${next ?? ''}`}, which changes a container, an image or the daemon (read verbs: ${[...DOCKER_READ_VERBS].join(' ')})`;
-  },
+  ss: allowlist('ss', {
+    options: Object.fromEntries([...'tulnpaxw46sHoeim'].map((letter) => [`-${letter}`, null])),
+  }),
+  date: allowlist('date', {
+    options: {
+      '-u': null,
+      '--utc': null,
+      '-R': null,
+      '--debug': null,
+      '-I': { glued: { name: 'precision', shape: /^(?:date|hours|minutes|seconds|ns)?$/ } },
+      '-d': { next: RO_TEXT },
+      '--date=': { glued: RO_TEXT },
+    },
+    operands: { max: 1, shape: { name: '+FORMAT', shape: /^\+[^\n]{0,256}$/ } },
+  }),
+  hostname: allowlist('hostname', {
+    options: Object.fromEntries([...'fsiIdA'].map((letter) => [`-${letter}`, null])),
+    operands: { max: 0 },
+  }),
+  ip: allowlist('ip', {
+    options: Object.fromEntries(
+      ['-j', '-br', '-4', '-6', '-s', '-d', '-c', '-o'].map((option) => [option, null]),
+    ),
+    noClusters: true,
+    verbs: {
+      ...Object.fromEntries(
+        ['addr', 'address', 'link', 'route', 'rule', 'neigh'].map((object) => [
+          object,
+          IP_READ_COMMANDS,
+        ]),
+      ),
+      netns: { options: {}, verbs: { list: { options: {}, operands: { max: 0 } } } },
+    },
+  }),
+  sysctl: allowlist('sysctl', {
+    options: Object.fromEntries([...'aneNqb'].map((letter) => [`-${letter}`, null])),
+    operands: { shape: { name: 'NAME (no =)', shape: /^[A-Za-z0-9_./-]{1,256}$/ } },
+  }),
+  crontab: allowlist('crontab', {
+    options: { '-l': null, '-u': { next: { name: 'user', shape: SUDO_USER } } },
+    operands: { max: 0 },
+    check: (read) =>
+      read.options.includes('-l')
+        ? null
+        : 'runs crontab without -l (only crontab [-u <user>] -l reads)',
+  }),
 };
 
 /** Why `argv` writes a file or changes the host (decision D2), or `null`: the program its
- *  wrappers start is a known writer, or one with a writing option, verb or subcommand. When that
- *  program is not one READ_ONLY_PROGRAMS reads, any of its items naming a writer counts, since it
- *  may start the program it is handed (`ionice -c3 rm ...`, `flock /tmp/l rm ...`). */
+ *  wrappers start is a known writer. When that program is not one READ_ONLY_PROGRAMS reads, any of
+ *  its items naming a writer counts, since it may start the program it is handed (`ionice -c3 rm
+ *  ...`, `flock /tmp/l rm ...`); one it reads is held to its allowlist (`readOnlyProgramProblem`). */
 function writerProblem(argv: readonly string[]): string | null {
   const at = Math.min(wrappedProgram(argv).at, argv.length - 1);
   const program = programName(argv[at] ?? '');
@@ -1936,11 +2140,8 @@ function writerProblem(argv: readonly string[]): string | null {
   if (SIGNAL_PROGRAMS.has(program)) {
     return `runs ${program}, which signals processes`;
   }
-  const check = Object.hasOwn(READ_ONLY_PROGRAMS, program)
-    ? READ_ONLY_PROGRAMS[program]
-    : undefined;
-  if (check !== undefined) {
-    return check(rest);
+  if (Object.hasOwn(READ_ONLY_PROGRAMS, program)) {
+    return null;
   }
   const writer = rest.find(
     (item) =>
@@ -1952,6 +2153,18 @@ function writerProblem(argv: readonly string[]): string | null {
   }
   const name = programName(writer);
   return `runs ${program}, which may start the ${name} it is handed, and ${name} ${SIGNAL_PROGRAMS.has(name) ? 'signals processes' : 'writes files'}`;
+}
+
+/** Why the items after the READ_ONLY_PROGRAMS program `argv`'s wrappers start fall outside its
+ *  allowlist (fix Q), or `null`. Held even under `allow_shell`: that vouches for code a def runs,
+ *  never for a `mutating = false` def that writes. */
+function readOnlyProgramProblem(argv: readonly string[]): string | null {
+  const at = Math.min(wrappedProgram(argv).at, argv.length - 1);
+  const program = programName(argv[at] ?? '');
+  const check = Object.hasOwn(READ_ONLY_PROGRAMS, program)
+    ? READ_ONLY_PROGRAMS[program]
+    : undefined;
+  return check === undefined ? null : check(argv.slice(at + 1));
 }
 
 /** The only variables a `mutating = false` definition may set through `env` or `sudo` `NAME=value`
@@ -2067,7 +2280,12 @@ function wrapperTakes(name: string, table: ReadOnlyWrapper): string {
 function readOnlyWrapperProblem(argv: readonly string[]): string | null {
   let at = 0;
   for (;;) {
-    const name = programName(argv[at] ?? '');
+    const raw = argv[at] ?? '';
+    const name = programName(raw);
+    const listed = Object.hasOwn(WRAPPERS, name) || Object.hasOwn(READ_ONLY_PROGRAMS, name);
+    if (raw.includes('/') && listed) {
+      return `runs ${raw} by its path; a read-only definition names each program, wrappers included, by its bare name, since a path can name any program whose basename merely spells a listed one (give the bare program name, or set mutating = true / allow_shell)`;
+    }
     if (!Object.hasOwn(WRAPPERS, name)) {
       return null;
     }
@@ -2157,7 +2375,7 @@ function readOnlyProblem(argv: readonly string[]): string | null {
     return null;
   }
   const item = argv[walk.at] ?? '';
-  if (Object.hasOwn(READ_ONLY_PROGRAMS, programName(item))) {
+  if (Object.hasOwn(READ_ONLY_PROGRAMS, item)) {
     return null;
   }
   return `runs ${item}, which is not a program sshepherd reads for writers, so whatever it starts or writes is unseen (a read-only definition runs only ${Object.keys(READ_ONLY_PROGRAMS).join(' ')}, alone or after ${Object.keys(
@@ -2728,6 +2946,16 @@ function checkPolicy(def: ExecDef, alias: string): void {
         `'${def.name}' ${writes}, but it is declared mutating = false; mark it mutating (then it needs --yes and is audited)`,
         {
           hint: `A human sets mutating = true on [${def.name}] in ${fileLabel(alias)}; it then runs through sshepherd exec change ${alias} ${def.name} --yes (profile deploy).`,
+        },
+      );
+    }
+    const unlisted = readOnlyProgramProblem(def.argv);
+    if (unlisted !== null) {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `'${def.name}' ${unlisted}, but it is declared mutating = false; mark it mutating (then it needs --yes and is audited)`,
+        {
+          hint: `A human should set mutating = true if this def is meant to change something ([${def.name}] in ${fileLabel(alias)}; it then runs through sshepherd exec change ${alias} ${def.name} --yes); references/exec.md "What a read-only definition can run" lists every program, verb and option a read-only definition takes.`,
         },
       );
     }

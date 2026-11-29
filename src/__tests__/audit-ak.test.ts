@@ -147,6 +147,8 @@ describe('auditor AK: fix K git, sudo and D2', () => {
     ['curl', '-s', '--output', '/tmp/x', 'file:///etc/hostname'],
     ['curl', '-s', '-O', 'file:///srv/in.txt'],
     ['gzip', '-k', '/srv/in.txt'],
+    ['gzip', '-c', '/srv/in.txt'],
+    ['tar', '-tf', '/srv/t.tar'],
     ['kill', '1234'],
     ['pkill', '-f', 'sleep 900'],
     ['sysctl', '-w', 'vm.swappiness=10'],
@@ -175,9 +177,7 @@ describe('auditor AK: fix K git, sudo and D2', () => {
   // Controls: the shapes fix K meant to allow still run.
   for (const [argv, params, values] of [
     [['git', '-C', '/opt/r', 'log', '-n', '{n}'], { n: 'type = "int"\nmin = 1\nmax = 5' }, ['n=1']],
-    [['gzip', '-c', '/srv/in.txt'], {}, []],
     [['ip', 'addr', 'show'], {}, []],
-    [['tar', '-tf', '/srv/t.tar'], {}, []],
   ] as [string[], Record<string, string>, string[]][]) {
     test(`control runs: ${argv.join(' ')}`, async () => {
       const outcome = await drive(argv, params, values);
