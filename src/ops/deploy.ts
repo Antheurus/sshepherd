@@ -8,11 +8,13 @@ import {
   LOG_TIMEOUT_SEC,
   optBool,
   optStr,
+  optStrOrNull,
   reqStr,
   shapeComposePsEntry,
 } from '../op-args.ts';
 import { shellJoin, shq } from '../quote.ts';
 import {
+  bindRecipe,
   buildMigrateScript,
   buildRollbackCommand,
   buildRunScript,
@@ -20,6 +22,7 @@ import {
   loadRecipe,
   parseFailedStepMarker,
   planRecipe,
+  type Recipe,
 } from '../recipes.ts';
 import type { OpContext, OpSpec, RawResult } from '../types.ts';
 
@@ -30,6 +33,26 @@ import type { OpContext, OpSpec, RawResult } from '../types.ts';
 function loadRecipeFromCtx(ctx: OpContext): ReturnType<typeof loadRecipe> {
   return loadRecipe(reqStr(ctx, 'recipe'));
 }
+
+/** The recipe with this call's alias and `--param` values filled in; `forRun` when the steps are
+ *  about to execute rather than be shown as a plan. */
+function boundRecipeFromCtx(ctx: OpContext, forRun: boolean): Recipe {
+  return bindRecipe(loadRecipeFromCtx(ctx), ctx.alias, optStrOrNull(ctx, 'param'), forRun);
+}
+
+const ALIAS_ARG = arg(
+  'alias',
+  'flag',
+  false,
+  'The ssh alias to run on; required when a format-2 recipe names several (hosts = [...] or alias = "*"), and must match the recipe.',
+);
+
+const PARAM_ARG = arg(
+  'param',
+  'flag',
+  false,
+  'name=value for a format-2 recipe param, repeatable; a list param takes comma-separated items.',
+);
 
 /** Attributes a `COMMAND_FAILED` deploy/migrate failure to the step that actually failed,
  *  by recovering the `STEP_FAILURE_MARKER` line `buildRunScript` wraps each step to echo. */
@@ -50,6 +73,8 @@ const deployRun: OpSpec<DeployPlan | { output: string }> = {
       false,
       'Print the resolved plan; execute nothing, no confirmation needed.',
     ),
+    ALIAS_ARG,
+    PARAM_ARG,
   ],
   mutating: true,
   exposes: 'content',
@@ -61,15 +86,15 @@ const deployRun: OpSpec<DeployPlan | { output: string }> = {
     if (optBool(ctx, 'dry-run', false)) {
       return null;
     }
-    const recipe = loadRecipeFromCtx(ctx);
+    const recipe = boundRecipeFromCtx(ctx, true);
     return buildRunScript(recipe.steps, recipe.workdir);
   },
   shape: (parsed) => ({ output: (parsed as string).trim() }),
   shapeError: shapeDeployError,
-  runLocal: (ctx) => planRecipe(loadRecipeFromCtx(ctx)),
+  runLocal: (ctx) => planRecipe(boundRecipeFromCtx(ctx, false)),
   ownDryRun: true,
   plan: (ctx) => {
-    const recipe = loadRecipeFromCtx(ctx);
+    const recipe = boundRecipeFromCtx(ctx, false);
     return {
       remote_command: buildRunScript(recipe.steps, recipe.workdir),
       undo: recipe.rollback
@@ -83,7 +108,7 @@ const deployStatus: OpSpec<ComposePsEntry[]> = {
   group: 'deploy',
   name: 'status',
   summary: 'docker compose ps for the recipe workdir — live image tag/health per service.',
-  args: [arg('recipe', 'positional', true, 'Recipe name.')],
+  args: [arg('recipe', 'positional', true, 'Recipe name.'), ALIAS_ARG],
   mutating: false,
   exposes: 'metadata',
   timeoutSec: DEFAULT_TIMEOUT_SEC,
@@ -102,7 +127,7 @@ const deployRollback: OpSpec<{ output: string }> = {
   group: 'deploy',
   name: 'rollback',
   summary: 'Roll back using the recipe [rollback] block — refuses when the recipe declares none.',
-  args: [arg('recipe', 'positional', true, 'Recipe name.'), DRY_RUN_ARG],
+  args: [arg('recipe', 'positional', true, 'Recipe name.'), DRY_RUN_ARG, ALIAS_ARG],
   mutating: true,
   exposes: 'content',
   timeoutSec: DEPLOY_TIMEOUT_SEC,
@@ -124,6 +149,7 @@ const deployLogs: OpSpec<{ output: string }> = {
   args: [
     arg('recipe', 'positional', true, 'Recipe name.'),
     arg('tail', 'flag', false, `Number of lines (default ${DEFAULT_LOG_TAIL}).`),
+    ALIAS_ARG,
   ],
   mutating: false,
   exposes: 'content',
@@ -146,7 +172,7 @@ const deployMigrate: OpSpec<{ output: string }> = {
   group: 'deploy',
   name: 'migrate',
   summary: 'Run only the migrate-kind steps of a recipe, in resolved order.',
-  args: [arg('recipe', 'positional', true, 'Recipe name.'), DRY_RUN_ARG],
+  args: [arg('recipe', 'positional', true, 'Recipe name.'), DRY_RUN_ARG, ALIAS_ARG, PARAM_ARG],
   mutating: true,
   exposes: 'content',
   timeoutSec: DEPLOY_TIMEOUT_SEC,
@@ -154,11 +180,11 @@ const deployMigrate: OpSpec<{ output: string }> = {
   maskEnvBlocks: true,
   output: 'raw',
   buildRemote: (ctx) => {
-    const recipe = loadRecipeFromCtx(ctx);
+    const recipe = boundRecipeFromCtx(ctx, true);
     return buildMigrateScript(recipe.steps, recipe.workdir);
   },
   plan: (ctx) => {
-    const recipe = loadRecipeFromCtx(ctx);
+    const recipe = boundRecipeFromCtx(ctx, false);
     return {
       remote_command: buildMigrateScript(recipe.steps, recipe.workdir),
       undo: "sshepherd never reverses a migration; the application's own down migration (or a db backup taken first with sshepherd db backup) is the way back.",

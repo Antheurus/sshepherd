@@ -1,9 +1,11 @@
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: recipe text carries literal ${name} references
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HTTP_CONNECT_TIMEOUT_SEC, RECIPE_HTTP_PROBE_TIMEOUT_SEC } from '../limits.ts';
 import {
+  bindRecipe,
   buildDeployOpContext,
   buildMigrateScript,
   buildRollbackCommand,
@@ -15,8 +17,12 @@ import {
   resolveStepOrder,
   STEP_FAILURE_MARKER,
 } from '../recipes.ts';
+import { OpError } from '../types.ts';
 
 const FIXTURE_PATH = join(import.meta.dir, 'fixtures', 'deploy.demo.toml');
+
+const GOLDEN_DEMO_PLAN =
+  '{"recipe":"demo","alias":"lms-server","workdir":"/opt/lms","steps":[{"name":"pull-code","kind":"shell","mutates":true,"depends_on":null,"remote_command":"\'sh\' \'-c\' \'cd \'\\\\\'\'/opt/lms\'\\\\\'\' && git pull --ff-only\'"},{"name":"build-image","kind":"compose","mutates":true,"depends_on":null,"remote_command":"\'sh\' \'-c\' \'cd \'\\\\\'\'/opt/lms\'\\\\\'\' && docker compose build app\'"},{"name":"up","kind":"compose","mutates":true,"depends_on":null,"remote_command":"\'sh\' \'-c\' \'cd \'\\\\\'\'/opt/lms\'\\\\\'\' && docker compose up -d\'"},{"name":"migrate","kind":"migrate","mutates":true,"depends_on":"up","remote_command":"\'sh\' \'-c\' \'cd \'\\\\\'\'/opt/lms\'\\\\\'\' && docker compose run --rm app php artisan migrate --force\'"},{"name":"verify","kind":"healthcheck","mutates":false,"depends_on":null,"remote_command":"\'sh\' \'-c\' \'to=60; el=0; while true; do st=$(docker inspect --format \'\\\\\'\'{{.State.Health.Status}}\'\\\\\'\' \'\\\\\'\'app\'\\\\\'\' 2>/dev/null || echo unknown); if [ \\"$st\\" = healthy ]; then exit 0; fi; el=$((el+2)); if [ \\"$el\\" -ge \\"$to\\" ]; then echo healthcheck-timeout >&2; exit 1; fi; sleep 2; done\'"}]}';
 
 function writeRecipe(lines: string[]): string {
   const dir = mkdtempSync(join(tmpdir(), 'sshepherd-recipe-test-'));
@@ -365,5 +371,314 @@ describe('buildRollbackCommand — injection safety on rollback fields (real sh 
     };
     const command = buildRollbackCommand(recipe);
     assertShellParsesSafely(command, marker);
+  });
+});
+
+const V2_FIXTURE_PATH = join(import.meta.dir, 'fixtures', 'deploy.v2-demo.toml');
+
+function packed(...pairs: string[]): string {
+  return JSON.stringify(pairs);
+}
+
+function opErrorOf(run: () => unknown): OpError {
+  try {
+    run();
+  } catch (err) {
+    if (err instanceof OpError) {
+      return err;
+    }
+    throw err;
+  }
+  throw new Error('expected an OpError, nothing was thrown');
+}
+
+function v2Recipe(lines: string[]): string {
+  return writeRecipe(['format = 2', 'name = "p"', 'alias = "app-a"', 'workdir = "/tmp"', ...lines]);
+}
+
+describe('format 1 — unchanged by format 2', () => {
+  test('golden: the demo plan JSON is byte-identical to the pre-format-2 loader', () => {
+    const recipe = loadRecipe('demo', FIXTURE_PATH);
+    expect(JSON.stringify(planRecipe(bindRecipe(recipe, 'lms-server', null, false)))).toBe(
+      GOLDEN_DEMO_PLAN,
+    );
+    expect(JSON.stringify(planRecipe(recipe))).toBe(GOLDEN_DEMO_PLAN);
+  });
+
+  test('(f) a literal ${x} in a format-1 run is not substituted', () => {
+    const path = writeRecipe([
+      'name = "f1"',
+      'alias = "app-a"',
+      'workdir = "/opt/app"',
+      '[[step]]',
+      'name = "a"',
+      'kind = "shell"',
+      'run = "echo ${x} $${y}"',
+    ]);
+    const recipe = loadRecipe('f1', path);
+    expect(recipe.format).toBe(1);
+    const bound = bindRecipe(recipe, 'app-a', null, true);
+    expect(bound).toBe(recipe);
+    expect(planRecipe(bound).steps[0]?.remote_command).toBe(
+      "'sh' '-c' 'cd '\\''/opt/app'\\'' && echo ${x} $${y}'",
+    );
+  });
+
+  test('a --param given to a format-1 recipe is INVALID_ARGS', () => {
+    const err = opErrorOf(() =>
+      bindRecipe(loadRecipe('demo', FIXTURE_PATH), 'lms-server', packed('tag=x'), false),
+    );
+    expect(err.code).toBe('INVALID_ARGS');
+    expect(err.message).toContain('format-1 recipes take no params');
+  });
+
+  test('--alias on a format-1 recipe must equal its alias', () => {
+    expect(buildDeployOpContext('demo', { alias: 'lms-server' }, FIXTURE_PATH).alias).toBe(
+      'lms-server',
+    );
+    const err = opErrorOf(() => buildDeployOpContext('demo', { alias: 'other' }, FIXTURE_PATH));
+    expect(err.code).toBe('INVALID_ARGS');
+  });
+});
+
+describe('format 2 — fixture v2-demo', () => {
+  test('loads typed params and a multi-alias header', () => {
+    const recipe = loadRecipe('v2-demo', V2_FIXTURE_PATH);
+    expect(recipe.format).toBe(2);
+    expect(recipe.hosts).toEqual(['smoke-debian', 'smoke-alpine']);
+    expect(recipe.params.map((param) => [param.name, param.spec.type, param.default])).toEqual([
+      ['tag', 'string', null],
+      ['services', 'list', 'api,web'],
+      ['settle', 'duration', '5s'],
+      ['port', 'int', '8080'],
+    ]);
+  });
+
+  test('substitutes at plan time: list items as separate quoted words, $${} as a literal, $HOME left alone', () => {
+    const recipe = loadRecipe('v2-demo', V2_FIXTURE_PATH);
+    const plan = planRecipe(
+      bindRecipe(recipe, 'smoke-alpine', packed('tag=v1.2', 'services=api,worker'), false),
+    );
+    expect(plan.alias).toBe('smoke-alpine');
+    const inner = plan.steps.map((step) => step.remote_command);
+    expect(inner[0]).toContain("docker compose pull '\\''api'\\'' '\\''worker'\\''");
+    expect(inner[1]).toContain(
+      "IMAGE_TAG='\\''v1.2'\\'' docker compose up -d --no-deps '\\''api'\\'' '\\''worker'\\'' && echo ${literal} $HOME",
+    );
+    expect(inner[2]).toContain("sleep '\\''5s'\\''");
+    expect(inner[3]).toContain('http://127.0.0.1:8080/health');
+  });
+
+  test('the alias must be given for a multi-alias recipe and must be one it names', () => {
+    expect(opErrorOf(() => buildDeployOpContext('v2-demo', {}, V2_FIXTURE_PATH)).code).toBe(
+      'INVALID_ARGS',
+    );
+    expect(
+      opErrorOf(() => buildDeployOpContext('v2-demo', { alias: 'nope' }, V2_FIXTURE_PATH)).code,
+    ).toBe('INVALID_ARGS');
+    expect(buildDeployOpContext('v2-demo', { alias: 'smoke-debian' }, V2_FIXTURE_PATH).alias).toBe(
+      'smoke-debian',
+    );
+  });
+
+  test('alias = "*" takes any alias given on the CLI', () => {
+    const path = writeRecipe([
+      'format = 2',
+      'name = "any"',
+      'alias = "*"',
+      'workdir = "/opt/app"',
+      '[[step]]',
+      'name = "a"',
+      'kind = "shell"',
+      'run = "true"',
+    ]);
+    expect(buildDeployOpContext('any', { alias: 'app-z' }, path).alias).toBe('app-z');
+    expect(opErrorOf(() => buildDeployOpContext('any', {}, path)).code).toBe('INVALID_ARGS');
+  });
+});
+
+describe('format 2 — param value rules', () => {
+  test('(a) a value goes through shq only: quote, $(...), ;, space and backtick stay one word (real sh drive)', () => {
+    const marker = freshMarkerPath();
+    const value = `it's $(touch ${marker}); a \`touch ${marker}\` b`;
+    const path = v2Recipe([
+      '[params.v]',
+      'type = "string"',
+      'pattern = "^.+$"',
+      '[[step]]',
+      'name = "show"',
+      'kind = "shell"',
+      'run = "printf \'%s\\\\n\' ${v}"',
+    ]);
+    const bound = bindRecipe(loadRecipe('p', path), 'app-a', packed(`v=${value}`), true);
+    const script = buildRunScript(bound.steps, bound.workdir);
+    const result = Bun.spawnSync(['sh', '-c', script], { stdout: 'pipe', stderr: 'ignore' });
+    expect(result.stdout.toString()).toBe(`${value}\n`);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test('(b) a missing required param is INVALID_ARGS naming it', () => {
+    const err = opErrorOf(() =>
+      bindRecipe(loadRecipe('v2-demo', V2_FIXTURE_PATH), 'smoke-debian', null, false),
+    );
+    expect(err.code).toBe('INVALID_ARGS');
+    expect(err.message).toContain('--param tag=');
+  });
+
+  test('(c) a value failing its type or pattern is INVALID_ARGS naming the param and the type', () => {
+    const recipe = loadRecipe('v2-demo', V2_FIXTURE_PATH);
+    const cases: Array<[string, string]> = [
+      ['tag=bad tag', 'string matching'],
+      ['port=+80', 'int from 1 to 65535'],
+      ['port=080', 'int from 1 to 65535'],
+      ['port=70000', 'int from 1 to 65535'],
+      ['settle=10d', 'duration'],
+      ['settle=25h', 'duration'],
+      ['services=api,db', 'one of api, web, worker'],
+      ['services=api,,web', 'comma-separated list'],
+    ];
+    for (const [pair, expected] of cases) {
+      const err = opErrorOf(() =>
+        bindRecipe(
+          recipe,
+          'smoke-debian',
+          pair.startsWith('tag=') ? packed(pair) : packed('tag=ok', pair),
+          false,
+        ),
+      );
+      expect({ pair, code: err.code }).toEqual({ pair, code: 'INVALID_ARGS' });
+      const name = pair.slice(0, pair.indexOf('='));
+      expect(err.message).toContain(`--param ${name}:`);
+      expect(err.message).toContain(expected);
+    }
+  });
+
+  test('a value starting with -, holding a line break or NUL, or over the byte cap is refused', () => {
+    const path = v2Recipe([
+      '[params.v]',
+      'type = "string"',
+      'pattern = "^[\\\\s\\\\S]+$"',
+      '[[step]]',
+      'name = "a"',
+      'kind = "shell"',
+      'run = "echo ${v}"',
+    ]);
+    const recipe = loadRecipe('p', path);
+    for (const value of ['-rf', 'a\nb', 'a\rb', 'a\0b', 'x'.repeat(513)]) {
+      expect(opErrorOf(() => bindRecipe(recipe, 'app-a', packed(`v=${value}`), false)).code).toBe(
+        'INVALID_ARGS',
+      );
+    }
+  });
+
+  test('(d) an unknown --param name is INVALID_ARGS listing the declared names', () => {
+    const err = opErrorOf(() =>
+      bindRecipe(loadRecipe('v2-demo', V2_FIXTURE_PATH), 'smoke-debian', packed('tga=x'), false),
+    );
+    expect(err.code).toBe('INVALID_ARGS');
+    expect(err.message).toContain("declares no param 'tga'");
+    expect(err.extras.hint).toContain('tag, services, settle, port');
+  });
+
+  test('a path-under-workdir param is shown in a plan but refused for a run', () => {
+    const path = v2Recipe([
+      '[params.file]',
+      'type = "path-under-workdir"',
+      '[[step]]',
+      'name = "a"',
+      'kind = "shell"',
+      'run = "cat ${file}"',
+    ]);
+    const recipe = loadRecipe('p', path);
+    const plan = planRecipe(bindRecipe(recipe, 'app-a', packed('file=conf/app.env'), false));
+    expect(plan.steps[0]?.remote_command).toContain("cat '\\''conf/app.env'\\''");
+    const err = opErrorOf(() => bindRecipe(recipe, 'app-a', packed('file=conf/app.env'), true));
+    expect(err.message).toContain('path params arrive in the next release step');
+    expect(
+      opErrorOf(() => bindRecipe(recipe, 'app-a', packed('file=../etc/passwd'), false)).code,
+    ).toBe('INVALID_ARGS');
+  });
+});
+
+describe('format 2 — load-time refusals', () => {
+  test('(e) ${name} naming an undeclared param names the recipe, the step and the name', () => {
+    const path = v2Recipe([
+      '[[step]]',
+      'name = "deploy-it"',
+      'kind = "shell"',
+      'run = "echo ${nope}"',
+    ]);
+    expect(() => loadRecipe('p', path)).toThrow(/recipe 'p' step 'deploy-it' run uses \$\{nope\}/);
+  });
+
+  test('${env:KEY} is not a param and stays as written', () => {
+    const path = v2Recipe([
+      '[[step]]',
+      'name = "a"',
+      'kind = "shell"',
+      'run = "echo ${env:TOKEN}"',
+    ]);
+    const bound = bindRecipe(loadRecipe('p', path), 'app-a', null, false);
+    expect(bound.steps[0]).toMatchObject({ run: 'echo ${env:TOKEN}' });
+  });
+
+  test('a string param needs an anchored pattern', () => {
+    for (const pattern of ['', '[a-z]+', '^[a-z]+', '[a-z]+$', '^[a-z]+\\\\$']) {
+      const path = v2Recipe([
+        '[params.v]',
+        'type = "string"',
+        `pattern = "${pattern}"`,
+        '[[step]]',
+        'name = "a"',
+        'kind = "shell"',
+        'run = "echo ${v}"',
+      ]);
+      expect(() => loadRecipe('p', path)).toThrow(/pattern/);
+    }
+  });
+
+  test('a list param in a url, a bad default, an unknown field and a bad format are refused', () => {
+    const list = v2Recipe([
+      '[params.s]',
+      'type = "list"',
+      'items = { type = "int" }',
+      'default = "1"',
+      '[[step]]',
+      'name = "a"',
+      'kind = "http-probe"',
+      'url = "http://127.0.0.1:${s}/"',
+    ]);
+    expect(() => loadRecipe('p', list)).toThrow(/a list fills only a run command/);
+    const badDefault = v2Recipe([
+      '[params.n]',
+      'type = "int"',
+      'max = 5',
+      'default = 9',
+      '[[step]]',
+      'name = "a"',
+      'kind = "shell"',
+      'run = "echo ${n}"',
+    ]);
+    expect(() => loadRecipe('p', badDefault)).toThrow(/default is refused/);
+    const unknown = v2Recipe([
+      '[params.n]',
+      'type = "int"',
+      'pattern = "^1$"',
+      '[[step]]',
+      'name = "a"',
+      'kind = "shell"',
+      'run = "echo ${n}"',
+    ]);
+    expect(() => loadRecipe('p', unknown)).toThrow(/unknown field/);
+    const format = writeRecipe([
+      'format = 3',
+      'alias = "a"',
+      'workdir = "/tmp"',
+      '[[step]]',
+      'name = "a"',
+      'kind = "shell"',
+      'run = "true"',
+    ]);
+    expect(() => loadRecipe('p', format)).toThrow(/expected 1 or 2/);
   });
 });

@@ -15,6 +15,11 @@
         "name": "recipe",
         "kind": "positional",
         "required": true
+      },
+      {
+        "name": "alias",
+        "kind": "flag",
+        "required": false
       }
     ]
   },

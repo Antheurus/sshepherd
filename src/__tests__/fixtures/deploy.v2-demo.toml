@@ -1,0 +1,51 @@
+# Format-2 fixture recipe: typed params, ${name} substitution, a multi-alias header and a list
+# param that merges a paired "swap one service" recipe into one. Generic names only.
+format = 2
+name = "v2-demo"
+hosts = ["smoke-debian", "smoke-alpine"]
+workdir = "/opt/app"
+description = "Pull a tagged image for the named services, recreate them, wait, probe"
+
+[params.tag]
+type = "string"
+pattern = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+required = true
+
+[params.services]
+type = "list"
+items = { type = "enum", values = ["api", "web", "worker"] }
+default = "api,web"
+
+[params.settle]
+type = "duration"
+default = "5s"
+
+[params.port]
+type = "int"
+min = 1
+max = 65535
+default = 8080
+
+[[step]]
+name = "pull"
+kind = "compose"
+run = "pull ${services}"
+
+[[step]]
+name = "up"
+kind = "shell"
+run = "IMAGE_TAG=${tag} docker compose up -d --no-deps ${services} && echo $${literal} $HOME"
+depends_on = "pull"
+
+[[step]]
+name = "settle"
+kind = "shell"
+run = "sleep ${settle}"
+mutates = false
+depends_on = "up"
+
+[[step]]
+name = "probe"
+kind = "http-probe"
+url = "http://127.0.0.1:${port}/health"
+depends_on = "settle"

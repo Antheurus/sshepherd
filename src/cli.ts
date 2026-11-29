@@ -372,7 +372,7 @@ function applyConfigPutFromFlag(group: string, action: string, flags: FlagMap): 
  *  into one JSON list, which `exec` unpacks (a value keeps any character, so nothing is lost). */
 function applyExecParamFlags(group: string, flags: FlagMap): void {
   const values = flags.get('param');
-  if (group === 'exec' && values !== undefined) {
+  if ((group === 'exec' || group === 'deploy') && values !== undefined) {
     flags.set('param', [JSON.stringify(values)]);
   }
 }

@@ -338,6 +338,20 @@ export const HTTP_BODY_SCRUB_MARGIN_BYTES = 16_384;
 /** curl `--max-time` of one recipe `http-probe` attempt: a health endpoint that has not answered in
  *  10 s is failing, and the step's `retries` and `interval` decide how long it keeps trying. */
 export const RECIPE_HTTP_PROBE_TIMEOUT_SEC = 10;
+/** Params one format-2 recipe declares and one `deploy` call passes: a deploy takes a tag, a
+ *  service list and a few switches; 16 matches `EXEC_MAX_PARAMS`, the same bound on caller input. */
+export const RECIPE_MAX_PARAMS = 16;
+/** Bytes of one recipe param value (a whole list param included): a tag, a ref or a service list
+ *  fits in 512, matching `EXEC_MAX_PARAM_BYTES`, while a smuggled script does not. */
+export const RECIPE_MAX_PARAM_BYTES = 512;
+/** Items of one `list` param: a compose project rarely names more than a dozen services, and 32
+ *  keeps one substituted command line readable in a `--dry-run` plan. */
+export const RECIPE_MAX_LIST_ITEMS = 32;
+/** Largest `duration` param value: a deploy wait or timeout past 24 hours is a typo, never a plan. */
+export const RECIPE_MAX_DURATION_SEC = 86_400;
+/** Aliases one `hosts = [...]` header names: a recipe shared by a staging and a few prod boxes;
+ *  64 refuses a pasted inventory, which is fan-out, not this header's job. */
+export const RECIPE_MAX_HOSTS = 64;
 
 /** Age at which a `sshepherd_verify_<epoch>_<hex>` database is a leftover the next
  *  `db backup-verify` drops before it starts: the longest budget a verify can run
