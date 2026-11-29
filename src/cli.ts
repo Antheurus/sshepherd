@@ -368,9 +368,10 @@ function applyConfigPutFromFlag(group: string, action: string, flags: FlagMap): 
   flags.set('content-base64', [contentBase64]);
 }
 
-/** `exec --param` repeats once per param, while an op arg holds one string: every value is packed
- *  into one JSON list, which `exec` unpacks (a value keeps any character, so nothing is lost). */
-function applyExecParamFlags(group: string, flags: FlagMap): void {
+/** `--param` (exec, deploy) repeats once per param, while an op arg holds one string: every value
+ *  is packed into one JSON list, which the op unpacks (a value keeps any character, so nothing is
+ *  lost). */
+function packParamFlags(group: string, flags: FlagMap): void {
   const values = flags.get('param');
   if ((group === 'exec' || group === 'deploy') && values !== undefined) {
     flags.set('param', [JSON.stringify(values)]);
@@ -579,7 +580,7 @@ export async function run(argv: string[], baseDeps: ExecuteDeps = {}): Promise<v
 
   rejectUnknownFlags(op, flags);
   applyConfigPutFromFlag(group, action, flags);
-  applyExecParamFlags(group, flags);
+  packParamFlags(group, flags);
   const ctx = resolveContext(group, action, op, positionals, flags);
   const global = parseGlobalOptions(flags);
   if (global.problem !== undefined) {

@@ -3,6 +3,13 @@ import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { describeError } from '../errors.ts';
 import {
+  GIT_READ_OVERRIDES,
+  GIT_SIGNER_OVERRIDES,
+  gitConfigWords,
+  gitDriverAwk,
+  gitReadExport,
+} from '../git-safety.ts';
+import {
   EXEC_DEF_MAX_TIMEOUT_SEC,
   EXEC_MAX_ARGV_ITEMS,
   EXEC_MAX_DEF_FILE_BYTES,
@@ -16,6 +23,14 @@ import { arg, DRY_RUN_ARG, optStrOrNull, reqStr } from '../op-args.ts';
 import { capLines, recountLines } from '../parsers/logs-shape.ts';
 import { shellJoinExact, shq } from '../quote.ts';
 import { maskPemBodyChunks, maskPemLines } from '../scrub.ts';
+import {
+  hasControlChar,
+  insideRoot,
+  ownerWalkHelpers,
+  pathUnderRoot,
+  realpathRead,
+  SHELL_METACHARS,
+} from '../shell-values.ts';
 import { didYouMean } from '../suggest.ts';
 import { declaredContainers } from '../targets.ts';
 import { parseTomlFile } from '../toml-parse.ts';
@@ -2397,18 +2412,6 @@ function readOnlyProblem(argv: readonly string[]): string | null {
     .join(' ')})`;
 }
 
-/** Characters a remote shell (or a shell the command itself starts) gives meaning to. Quoting makes
- *  each harmless on sshepherd's own command line; refusing them keeps a value from becoming code
- *  in whatever the declared command hands it to next. */
-const SHELL_METACHARS = /[;&|`$<>(){}[\]*?!~#'"\\]/;
-/** A NUL, line break, tab, escape or any other C0 control character, or DEL. */
-function hasControlChar(value: string): boolean {
-  return [...value].some((char) => {
-    const code = char.codePointAt(0) ?? 0;
-    return code <= 0x1f || code === 0x7f;
-  });
-}
-
 /** The remote guard's own exit status and markers: a `path` param that is missing on the host or
  *  resolves outside its root stops the script before the declared command starts. */
 const GUARD_EXIT = 97;
@@ -2994,26 +2997,11 @@ function checkPolicy(def: ExecDef, alias: string): void {
 }
 
 /** Command-valued git config keys with a fixed name, each switched off on every read-only git
- *  subcommand a def runs: the same set the git ops use (`FIXED_OVERRIDES` in git.ts), plus every
+ *  subcommand a def runs: the same set the git ops use (`GIT_READ_OVERRIDES`), plus every
  *  signature verifier's program, which `--format=%G?` would start. */
 const GIT_FIXED = [
   '--no-pager',
-  ...[
-    'core.fsmonitor=false',
-    'core.hooksPath=/dev/null',
-    'core.pager=cat',
-    'log.showSignature=false',
-    'diff.external=',
-    'credential.helper=',
-    'core.askPass=',
-    'core.sshCommand=',
-    'core.alternateRefsCommand=',
-    'protocol.allow=never',
-    'gpg.program=false',
-    'gpg.openpgp.program=false',
-    'gpg.x509.program=false',
-    'gpg.ssh.program=false',
-  ].flatMap((entry) => ['-c', shq(entry)]),
+  ...gitConfigWords([...GIT_READ_OVERRIDES, ...GIT_SIGNER_OVERRIDES]),
 ];
 
 /** Options sshepherd adds right after a git subcommand that diffs or reads the worktree: no
@@ -3025,18 +3013,6 @@ const GIT_INJECTED: Record<string, string[]> = {
   status: ['--ignore-submodules=all'],
   blame: ['--no-textconv'],
 };
-
-/** The command-valued keys whose name a repository chooses (`filter.<driver>.clean|smudge|process`,
- *  `diff.<driver>.textconv|command`), listed from `git config --list --name-only` (every scope git
- *  reads, includes followed) and each emptied, `filter.<driver>.required=false` beside them: the
- *  awk program of the git ops (`DRIVER_OVERRIDES_AWK` in git.ts). A `-c` splits at the first `=`,
- *  so a driver whose name holds one cannot be switched off and the run is refused. */
-const GIT_DRIVER_AWK = String.raw`
-/^filter\..+\.(clean|smudge|process)$/ || /^diff\..+\.(textconv|command)$/ { k = $0 "=" }
-/^filter\..+\.required$/ { k = $0 "=false" }
-k != "" { if (index($0, "=") > 0) bad = 1; else print k; k = "" }
-END { if (bad) print "${GIT_CONFIG_MARK}" }
-`;
 
 /** The lines before a read-only git subcommand runs: no optional index lock (`git status` would
  *  rewrite the index), no pager, no system or global config, no external diff from the
@@ -3051,10 +3027,10 @@ function gitPrelude(program: string, globals: readonly string[]): string[] {
   const fail = `{ echo ${GIT_CONFIG_MARK} >&2; exit ${GUARD_EXIT}; }`;
   return [
     'set -f',
-    'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL= GIT_NO_LAZY_FETCH=1',
+    gitReadExport('ignored'),
     'unset GIT_EXTERNAL_DIFF GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT',
     `names=$(${[program, ...GIT_FIXED, ...globals].join(' ')} config --list --name-only 2>/dev/null) || ${fail}`,
-    `ov=$(printf '%s\n' "$names" | awk ${shq(GIT_DRIVER_AWK)})`,
+    `ov=$(printf '%s\n' "$names" | awk ${shq(gitDriverAwk(GIT_CONFIG_MARK))})`,
     `case "$ov" in *${GIT_CONFIG_MARK}*) ${fail} ;; esac`,
     "nl='\n'",
     'set --',
@@ -3098,12 +3074,8 @@ function execRemote(def: ExecDef, values: Map<string, string>): string {
   }
   const fail = (marker: string, param: ParamDef): string =>
     `{ echo ${marker} ${shq(param.name)} >&2; exit ${GUARD_EXIT}; }`;
-  const resolve = (name: string, call: string, param: ParamDef): string[] => [
-    `${name}=$(${call} && echo x) || ${fail(PATH_MISSING, param)}`,
-    `${name}=\${${name}%x}`,
-    `${name}=\${${name}%"$nl"}`,
-    `case "$${name}" in *"$nl"*) ${fail(PATH_NEWLINE, param)} ;; esac`,
-  ];
+  const resolve = (name: string, call: string, param: ParamDef): string[] =>
+    realpathRead(name, call, fail(PATH_MISSING, param), fail(PATH_NEWLINE, param));
   const lines: string[] = ["nl='\n'"];
   if (lead > 0 && !git) {
     const asUser = [...prefix, ...def.argv.slice(0, lead)].map(shq).join(' ');
@@ -3114,48 +3086,23 @@ function execRemote(def: ExecDef, values: Map<string, string>): string {
       `{ printf '%s %s %s\\n' ${PATH_WRITABLE} ${shq(param.name)} ${component} >&2; exit ${GUARD_EXIT}; }`;
     lines.push(
       'set -f',
-      `tu=$(${inPlace}id -u ${target}) || ${writable(pathParams[0] as ParamDef, "'(the target user: id failed)'")}`,
-      'gt() {',
-      `  e=$(${inPlace}getent group "$1" 2>/dev/null) && [ -n "$e" ] || return 1`,
-      `  a=$(${inPlace}getent group 2>/dev/null) || return 1`,
-      `  printf '%s\\n%s\\n' "$e" "$a" | { while IFS= read -r l; do`,
-      `    r=\${l#*:}; r=\${r#*:}; [ "\${r%%:*}" = "$1" ] || continue`,
-      `    case "$r" in *:*) m=\${r#*:} ;; *) m= ;; esac`,
-      `    IFS=,; for w in $m; do [ "$w" = ${target} ] || exit 1; done`,
-      '  done; exit 0; } || return 1',
-      `  p=$(${inPlace}getent passwd 2>/dev/null) || return 1`,
-      `  printf '%s\\n' "$p" | while IFS=: read -r w x u g x; do [ "$g" != "$1" ] || [ "$u" = "$tu" ] || exit 1; done`,
-      '}',
-      'ck() {',
-      `  if m=$(${inPlace}ls -ldn -- "$1" 2>/dev/null); then :; else`,
-      '    [ -n "$pm" ] || return 1',
-      '    case "$pm" in ?????????[xt]*) ;; ??????[xs]*) gt "$pg" && return 2 ;; *) return 2 ;; esac',
-      `    m=$(${asUser} ls -ldn -- "$1" 2>/dev/null) || return 1`,
-      '  fi',
-      '  set -- $m',
-      '  pm=$1; pg=$4',
-      '  case "$1" in ????????w*|??????????+*) return 1 ;; esac',
-      '  [ "$3" = 0 ] || [ "$3" = "$tu" ] || return 1',
-      '  case "$1" in ?????w*) gt "$4" || return 1 ;; esac',
-      '}',
+      ...ownerWalkHelpers(
+        inPlace,
+        asUser,
+        target,
+        writable(pathParams[0] as ParamDef, "'(the target user: id failed)'"),
+      ),
     );
     pathParams.forEach((param, index) => {
       const under = param.spec.type === 'path' ? param.spec.under : '';
       const value = values.get(param.name) ?? '';
       lines.push(
-        ...resolve(`u${index}`, `${asUser} realpath -e -- ${shq(under)}`, param),
-        ...resolve(`r${index}`, `${asUser} realpath -e -- ${shq(value)}`, param),
-        `case "$r${index}" in "$u${index}"|"$u${index}"/*) ;; *) ${fail(PATH_ESCAPE, param)} ;; esac`,
-        'pm=; pg=; k=0',
-        'ck / || k=$?',
-        `[ "$k" = 1 ] && ${writable(param, '/')}`,
-        `c=; s=\${r${index}#/}`,
-        'while [ "$k" = 0 ] && [ -n "$s" ]; do',
-        `  c=$c/\${s%%/*}`,
-        '  ck "$c" || k=$?',
-        `  [ "$k" = 1 ] && ${writable(param, '"$c"')}`,
-        `  case "$s" in */*) s=\${s#*/} ;; *) s= ;; esac`,
-        'done',
+        ...pathUnderRoot(under, value, `u${index}`, `r${index}`, asUser, {
+          missing: fail(PATH_MISSING, param),
+          newline: fail(PATH_NEWLINE, param),
+          escape: fail(PATH_ESCAPE, param),
+          writable: (component) => writable(param, component),
+        }),
       );
     });
     const words = command.map((item) => {
@@ -3178,12 +3125,12 @@ function execRemote(def: ExecDef, values: Map<string, string>): string {
     lines.push(
       `test -e ${value} || ${fail(PATH_MISSING, param)}`,
       ...resolve(`r${index}`, `realpath ${value}`, param),
-      `case "$r${index}" in "$u${index}"|"$u${index}"/*) ;; *) ${fail(PATH_ESCAPE, param)} ;; esac`,
+      insideRoot(`"$r${index}"`, `u${index}`, fail(PATH_ESCAPE, param)),
       `a${index}=$r${index}`,
       'if [ -d /proc/self/fd ]; then',
       `  if [ -d "$r${index}" ]; then d${index}=$r${index}; l${index}=.; else d${index}=\${r${index}%/*}; l${index}=\${r${index}##*/}; fi`,
       `  command exec ${3 + index}<"$d${index}" || ${fail(PATH_MISSING, param)}`,
-      `  case "$(readlink /proc/self/fd/${3 + index})" in "$u${index}"|"$u${index}"/*) ;; *) ${fail(PATH_ESCAPE, param)} ;; esac`,
+      `  ${insideRoot(`"$(readlink /proc/self/fd/${3 + index})"`, `u${index}`, fail(PATH_ESCAPE, param))}`,
       `  a${index}=/proc/self/fd/${3 + index}/$l${index}`,
       'fi',
     );

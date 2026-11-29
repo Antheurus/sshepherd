@@ -1,4 +1,11 @@
 import {
+  GIT_PULL_COMMAND,
+  GIT_READ_OVERRIDES,
+  gitConfigWords,
+  gitDriverAwk,
+  gitReadExport,
+} from '../git-safety.ts';
+import {
   GIT_DIFF_STAT_MAX_FILES,
   GIT_LOG_DEFAULT_COMMITS,
   GIT_LOG_MAX_COMMITS,
@@ -17,39 +24,9 @@ const CONFIG_UNREADABLE = '__CONFIG_UNREADABLE__';
 const UNNAMEABLE_DRIVER = '__UNNAMEABLE_DRIVER__';
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
-/** Command-valued keys with a fixed name, each switched off on every git call. What the git read
- *  ops (rev-parse, symbolic-ref, log, status, rev-list, remote, diff --numstat) can otherwise start:
- *  the fsmonitor hook or daemon, hooks (post-index-change), a pager, the signature verifier `log`
- *  runs under log.showSignature, an external diff, and — never reached offline, closed anyway — a
- *  credential helper, askpass, ssh command, alternate-refs command and any remote transport. */
-const FIXED_OVERRIDES = [
-  'core.fsmonitor=false',
-  'core.hooksPath=/dev/null',
-  'core.pager=cat',
-  'log.showSignature=false',
-  'diff.external=',
-  'credential.helper=',
-  'core.askPass=',
-  'core.sshCommand=',
-  'core.alternateRefsCommand=',
-  'protocol.allow=never',
-];
-
-/** The command-valued keys whose name a repository chooses (`filter.<driver>.clean|smudge|process`,
- *  which `status` and `diff` run on worktree files; `diff.<driver>.textconv|command`), read from
- *  `git config --list --name-only` (every scope, includes followed) and each emptied, plus
- *  `filter.<driver>.required=false` so an emptied filter is skipped rather than fatal. A `-c` splits
- *  at the first `=`, so a driver whose name holds one cannot be named: the op refuses instead. */
-const DRIVER_OVERRIDES_AWK = String.raw`
-/^filter\..+\.(clean|smudge|process)$/ || /^diff\..+\.(textconv|command)$/ { k = $0 "=" }
-/^filter\..+\.required$/ { k = $0 "=false" }
-k != "" { if (index($0, "=") > 0) bad = 1; else print k; k = "" }
-END { if (bad) print "${UNNAMEABLE_DRIVER}" }
-`;
-
 /** Every git call runs read-only and starts no command a repository's config names: no optional
- *  index lock (`git status` would otherwise rewrite the index), `FIXED_OVERRIDES`, and the
- *  repository's own filter and diff drivers emptied (`DRIVER_OVERRIDES_AWK`); submodules are never
+ *  index lock (`git status` would otherwise rewrite the index), `GIT_READ_OVERRIDES`, and the
+ *  repository's own filter and diff drivers emptied (`gitDriverAwk`); submodules are never
  *  entered, since their config would name drivers of its own. The path must be the repository's
  *  root, so an allowlisted directory never reads a repository above it. */
 function gitPrelude(path: string): string[] {
@@ -58,15 +35,12 @@ function gitPrelude(path: string): string[] {
     `[ -d "$p" ] || { echo ${NOT_FOUND}; exit 0; }`,
     'command -v git >/dev/null 2>&1 || exit 127',
     'set -f',
-    // An empty GIT_ALLOW_PROTOCOL outranks every protocol.<name>.allow a repository sets, so a
-    // partial clone's lazy fetch of a missing blob (which would run the repository's uploadpack or
-    // an ext:: URL) fails instead; GIT_NO_LAZY_FETCH stops it earlier on git 2.44 and newer.
-    'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat GIT_ALLOW_PROTOCOL= GIT_NO_LAZY_FETCH=1',
-    `gb() { git --no-pager ${FIXED_OVERRIDES.map((entry) => `-c ${shq(entry)}`).join(' ')} -C "$p" "$@"; }`,
+    gitReadExport('trusted'),
+    `gb() { git --no-pager ${gitConfigWords(GIT_READ_OVERRIDES).join(' ')} -C "$p" "$@"; }`,
     `top=$(gb rev-parse --show-toplevel 2>&1) || { case "$top" in *"dubious ownership"*) echo ${UNSAFE_OWNER} ;; *) echo ${NOT_A_REPO} ;; esac; exit 0; }`,
     `[ "$top" = "$(cd "$p" && pwd -P)" ] || { echo ${NOT_REPO_ROOT}; exit 0; }`,
     `names=$(gb config --list --name-only 2>/dev/null) || { echo ${CONFIG_UNREADABLE}; exit 0; }`,
-    `ov=$(printf '%s\n' "$names" | awk ${shq(DRIVER_OVERRIDES_AWK)})`,
+    `ov=$(printf '%s\n' "$names" | awk ${shq(gitDriverAwk(UNNAMEABLE_DRIVER))})`,
     `case "$ov" in *${UNNAMEABLE_DRIVER}*) echo ${UNNAMEABLE_DRIVER}; exit 0 ;; esac`,
     "nl='\n'",
     'g() {',
@@ -359,7 +333,7 @@ const PULL_URL_KEYS =
  *  not one of the refusals below. */
 function gitPullBody(): string[] {
   return [
-    'gp() { GIT_TERMINAL_PROMPT=0 git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= -c protocol.ext.allow=never -c protocol.fd.allow=never -C "$p" "$@"; }',
+    `gp() { ${GIT_PULL_COMMAND} -C "$p" "$@"; }`,
     `b=$(gb symbolic-ref --short -q HEAD) || { echo ${DETACHED}; exit 0; }`,
     `u=$(gb rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || { echo ${NO_UPSTREAM}; exit 0; }`,
     'lk() { s=$1; shift; gb config "$s" --includes "$@"; c=$?; [ "$c" -le 1 ] || [ "$s" = --worktree ]; }',
