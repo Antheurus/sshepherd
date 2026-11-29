@@ -352,6 +352,19 @@ export const RECIPE_MAX_DURATION_SEC = 86_400;
 /** Aliases one `hosts = [...]` header names: a recipe shared by a staging and a few prod boxes;
  *  64 refuses a pasted inventory, which is fan-out, not this header's job. */
 export const RECIPE_MAX_HOSTS = 64;
+/** Bytes of one recipe `upload` or `image-load` source: every byte travels base64 in staging calls
+ *  of `FILES_SYNC_CHUNK_BYTES`, so 128 MiB is 2,048 calls, about two minutes over a warm ssh
+ *  master; a small app image fits, and a bigger one belongs in a registry. */
+export const RECIPE_UPLOAD_MAX_BYTES = 128 * 1_024 * 1_024;
+/** Bytes of one recipe `script` file: its text rides inside the deploy script's one `sh -c`
+ *  argument, whose 131,072-byte limit (MAX_ARG_STRLEN) it shares with every other step. */
+export const RECIPE_SCRIPT_MAX_BYTES = 32_768;
+/** Seconds one upload staging call may take: it carries 87 KiB of base64 into a file under /tmp,
+ *  which a healthy link does in well under a second; 30 s is a stalled connection. */
+export const RECIPE_STAGE_CALL_TIMEOUT_SEC = 30;
+/** `snapshot-tag` records kept per recipe in `runs/<recipe>.json`: rollback goes back a few
+ *  deploys at most, and 20 bounds the file at a few KiB while covering a busy week of deploys. */
+export const RECIPE_RUNS_KEEP = 20;
 
 /** Age at which a `sshepherd_verify_<epoch>_<hex>` database is a leftover the next
  *  `db backup-verify` drops before it starts: the longest budget a verify can run

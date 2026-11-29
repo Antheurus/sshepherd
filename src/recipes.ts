@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   HTTP_CONNECT_TIMEOUT_SEC,
   RECIPE_HTTP_PROBE_TIMEOUT_SEC,
@@ -9,6 +9,8 @@ import {
   RECIPE_MAX_LIST_ITEMS,
   RECIPE_MAX_PARAM_BYTES,
   RECIPE_MAX_PARAMS,
+  RECIPE_SCRIPT_MAX_BYTES,
+  RECIPE_UPLOAD_MAX_BYTES,
 } from './limits.ts';
 import { shellJoin, shq } from './quote.ts';
 import { didYouMean } from './suggest.ts';
@@ -29,6 +31,8 @@ export interface ShellStep {
   run: string;
   mutates: boolean;
   depends_on?: string;
+  /** Format 2: `run` was read from this file (`script = "..."`), pinned by its sha256. */
+  script?: LocalFile;
 }
 
 export interface ComposeStep {
@@ -41,7 +45,61 @@ export interface ComposeStep {
 export interface MigrateStep {
   kind: 'migrate';
   name: string;
+  /** Shell text; empty for the `service` + `args` form. */
   run: string;
+  depends_on?: string;
+  script?: LocalFile;
+  /** Format 2: `docker compose run --rm <service> <args...>` in place of `run`. */
+  service?: string;
+  args?: string[];
+}
+
+/** A file under the recipe's directory, read when the recipe loads and pinned by its sha256. */
+export interface LocalFile {
+  /** As the recipe wrote it, relative to the recipe file's directory. */
+  path: string;
+  abs: string;
+  sha256: string;
+  size_bytes: number;
+}
+
+export interface UploadStep {
+  kind: 'upload';
+  name: string;
+  source: LocalFile;
+  /** A path under `workdir`: relative to it, or absolute inside it. */
+  dest: string;
+  /** Octal permission bits; null keeps an overwritten file's bits, or 0644 for a new one. */
+  mode: string | null;
+  depends_on?: string;
+}
+
+export interface ImageLoadStep {
+  kind: 'image-load';
+  name: string;
+  source: LocalFile;
+  depends_on?: string;
+}
+
+export interface SnapshotTagStep {
+  kind: 'snapshot-tag';
+  name: string;
+  /** An image reference with its tag (`repo:tag`), or a compose service name. */
+  image: string;
+  depends_on?: string;
+}
+
+export interface RecreateStep {
+  kind: 'recreate';
+  name: string;
+  services: string[];
+  depends_on?: string;
+}
+
+export interface BuildStep {
+  kind: 'build';
+  name: string;
+  services: string[];
   depends_on?: string;
 }
 
@@ -76,7 +134,25 @@ export type RecipeStep =
   | MigrateStep
   | HealthcheckStep
   | HttpProbeStep
-  | WaitStep;
+  | WaitStep
+  | UploadStep
+  | ImageLoadStep
+  | SnapshotTagStep
+  | RecreateStep
+  | BuildStep;
+
+/** Step kinds that need this run's id or files staged on the host, so `deploy run` drives them
+ *  itself (staging calls, then the script under the lock) instead of one plain remote command. */
+const RUNTIME_KINDS = new Set<RecipeStep['kind']>([
+  'upload',
+  'image-load',
+  'snapshot-tag',
+  'build',
+]);
+
+export function recipeNeedsRuntime(steps: RecipeStep[]): boolean {
+  return steps.some((step) => RUNTIME_KINDS.has(step.kind));
+}
 
 export type RollbackSpec =
   | { strategy: 'previous-tag'; tag: string }
@@ -121,6 +197,10 @@ export interface PlanStep {
   mutates: boolean;
   depends_on: string | null;
   remote_command: string;
+  /** `upload` / `image-load`: the local file sent, by sha256 and size, never its contents. */
+  source?: { path: string; sha256: string; size_bytes: number };
+  /** A step whose `run` came from a `script` file. */
+  script?: { path: string; sha256: string };
 }
 
 export interface DeployPlan {
@@ -181,6 +261,15 @@ interface RawStep {
   retries?: unknown;
   interval?: unknown;
   seconds?: unknown;
+  script?: unknown;
+  sha256?: unknown;
+  source?: unknown;
+  dest?: unknown;
+  mode?: unknown;
+  image?: unknown;
+  services?: unknown;
+  service?: unknown;
+  args?: unknown;
 }
 
 function readDependsOn(raw: RawStep): string | undefined {
@@ -189,7 +278,214 @@ function readDependsOn(raw: RawStep): string | undefined {
     : undefined;
 }
 
-function readStep(raw: unknown): RecipeStep {
+/** What reading a step needs beyond the step itself: format 2 alone has the new kinds and fields,
+ *  and their files resolve against the recipe file's directory. */
+interface StepReadContext {
+  format: 1 | 2;
+  recipeDir: string;
+}
+
+function sha256Hex(bytes: Buffer): string {
+  return new Bun.CryptoHasher('sha256').update(bytes).digest('hex');
+}
+
+/** Reads a step's local file (`source`, `script`): relative to the recipe's directory, inside it
+ *  after every symlink is resolved, a regular file within `maxBytes`, and equal to `sha256` when
+ *  the step pins one. */
+function readLocalFile(
+  where: string,
+  field: string,
+  raw: unknown,
+  pin: unknown,
+  recipeDir: string,
+  maxBytes: number,
+): { file: LocalFile; bytes: Buffer } {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    throw new Error(`${where} needs '${field}', a file path relative to the recipe's directory`);
+  }
+  if (isAbsolute(raw) || raw.includes('${')) {
+    throw new Error(
+      `${where} ${field} '${raw}' must be a literal path relative to the recipe's directory`,
+    );
+  }
+  let abs: string;
+  let root: string;
+  try {
+    root = realpathSync(recipeDir);
+    abs = realpathSync(resolve(recipeDir, raw));
+  } catch {
+    throw new Error(`${where} ${field} '${raw}' does not exist next to the recipe`);
+  }
+  const rel = relative(root, abs);
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`${where} ${field} '${raw}' resolves outside the recipe's directory`);
+  }
+  const stat = statSync(abs);
+  if (!stat.isFile()) {
+    throw new Error(`${where} ${field} '${raw}' is not a regular file`);
+  }
+  if (stat.size > maxBytes) {
+    throw new Error(`${where} ${field} '${raw}' is ${stat.size} bytes; the limit is ${maxBytes}`);
+  }
+  const bytes = readFileSync(abs);
+  const sha256 = sha256Hex(bytes);
+  if (pin !== undefined && (typeof pin !== 'string' || pin.toLowerCase() !== sha256)) {
+    throw new Error(
+      `${where} ${field} '${raw}' has sha256 ${sha256}, not the pinned ${String(pin)}; refusing a changed file`,
+    );
+  }
+  return { file: { path: raw, abs, sha256, size_bytes: bytes.length }, bytes };
+}
+
+/** A step's `run`, or (format 2) the text of its `script` file: exactly one of them. */
+function readRunOrScript(
+  r: RawStep,
+  where: string,
+  kind: string,
+  ctx: StepReadContext,
+): { run: string; script?: LocalFile } {
+  if (ctx.format === 2 && r.script !== undefined) {
+    if (r.run !== undefined) {
+      throw new Error(`${where} sets both 'run' and 'script'; use one`);
+    }
+    const { file, bytes } = readLocalFile(
+      where,
+      'script',
+      r.script,
+      r.sha256,
+      ctx.recipeDir,
+      RECIPE_SCRIPT_MAX_BYTES,
+    );
+    const text = bytes.toString('utf8');
+    if (text.includes('\0') || !Buffer.from(text, 'utf8').equals(bytes)) {
+      throw new Error(`${where} script '${file.path}' is not UTF-8 text`);
+    }
+    return { run: text, script: file };
+  }
+  const run = typeof r.run === 'string' ? r.run : '';
+  if (!run) {
+    throw new Error(`step '${r.name}': ${kind} step needs 'run'`);
+  }
+  return { run };
+}
+
+/** A list of non-empty words (`services`, `args`); `optionsOk` lets a word start with `-`. */
+function readWords(where: string, field: string, raw: unknown, optionsOk: boolean): string[] {
+  if (
+    !Array.isArray(raw) ||
+    raw.length === 0 ||
+    raw.length > RECIPE_MAX_LIST_ITEMS ||
+    raw.some(
+      (item) =>
+        typeof item !== 'string' ||
+        item.length === 0 ||
+        hasControlChar(item) ||
+        (!optionsOk && item.startsWith('-')),
+    )
+  ) {
+    throw new Error(
+      `${where} needs '${field}', a list of 1 to ${RECIPE_MAX_LIST_ITEMS} non-empty words${optionsOk ? '' : ', none starting with -'}`,
+    );
+  }
+  return raw as string[];
+}
+
+function readWord(where: string, field: string, raw: unknown): string {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.startsWith('-') || hasControlChar(raw)) {
+    throw new Error(`${where} needs '${field}', a non-empty word not starting with -`);
+  }
+  return raw;
+}
+
+/** A destination path under the workdir: no `.`/`..`/`.git` segment, and an absolute one inside
+ *  the workdir. Checked on the written path at load and again on the filled one at bind. */
+function destProblem(dest: string, workdir: string): string | null {
+  const segments = dest.split('/');
+  if (segments.some((part) => part === '..' || part === '.')) {
+    return 'must not contain a . or .. segment';
+  }
+  if (segments.some((part) => part.toLowerCase() === '.git')) {
+    return 'must not be inside a .git directory';
+  }
+  const root = workdir.replace(/\/+$/, '');
+  if (dest.startsWith('/') && !dest.startsWith(`${root}/`)) {
+    return `must be under the workdir ${workdir}`;
+  }
+  if (dest.endsWith('/')) {
+    return 'must name a file, not a directory';
+  }
+  return null;
+}
+
+function readNewKind(
+  kind: string,
+  name: string,
+  r: RawStep,
+  dependsOn: string | undefined,
+  ctx: StepReadContext,
+): RecipeStep | null {
+  const where = `step '${name}'`;
+  if (!RUNTIME_KINDS.has(kind as RecipeStep['kind']) && kind !== 'recreate') {
+    return null;
+  }
+  if (ctx.format !== 2) {
+    throw new Error(`${where}: kind '${kind}' needs format = 2`);
+  }
+  switch (kind) {
+    case 'upload': {
+      const { file } = readLocalFile(
+        where,
+        'source',
+        r.source,
+        r.sha256,
+        ctx.recipeDir,
+        RECIPE_UPLOAD_MAX_BYTES,
+      );
+      if (typeof r.dest !== 'string' || r.dest.length === 0 || hasControlChar(r.dest)) {
+        throw new Error(`${where} needs 'dest', a path under the workdir`);
+      }
+      if (r.mode !== undefined && (typeof r.mode !== 'string' || !/^0?[0-7]{3}$/.test(r.mode))) {
+        throw new Error(`${where} mode must be octal permission bits such as "0644"`);
+      }
+      const mode = typeof r.mode === 'string' ? r.mode : null;
+      return { kind: 'upload', name, source: file, dest: r.dest, mode, depends_on: dependsOn };
+    }
+    case 'image-load': {
+      const { file } = readLocalFile(
+        where,
+        'source',
+        r.source,
+        r.sha256,
+        ctx.recipeDir,
+        RECIPE_UPLOAD_MAX_BYTES,
+      );
+      return { kind: 'image-load', name, source: file, depends_on: dependsOn };
+    }
+    case 'snapshot-tag':
+      return {
+        kind: 'snapshot-tag',
+        name,
+        image: readWord(where, 'image', r.image),
+        depends_on: dependsOn,
+      };
+    case 'recreate':
+      return {
+        kind: 'recreate',
+        name,
+        services: readWords(where, 'services', r.services, false),
+        depends_on: dependsOn,
+      };
+    default:
+      return {
+        kind: 'build',
+        name,
+        services: readWords(where, 'services', r.services, false),
+        depends_on: dependsOn,
+      };
+  }
+}
+
+function readStep(raw: unknown, ctx: StepReadContext): RecipeStep {
   if (typeof raw !== 'object' || raw === null) {
     throw new Error('recipe step is not a table');
   }
@@ -200,15 +496,23 @@ function readStep(raw: unknown): RecipeStep {
   }
   const kind = typeof r.kind === 'string' ? r.kind : '';
   const dependsOn = readDependsOn(r);
+  const newKind = readNewKind(kind, name, r, dependsOn, ctx);
+  if (newKind !== null) {
+    return newKind;
+  }
 
   switch (kind) {
     case 'shell': {
-      const run = typeof r.run === 'string' ? r.run : '';
-      if (!run) {
-        throw new Error(`step '${name}': shell step needs 'run'`);
-      }
+      const { run, script } = readRunOrScript(r, `step '${name}'`, 'shell', ctx);
       const mutates = typeof r.mutates === 'boolean' ? r.mutates : true;
-      return { kind: 'shell', name, run, mutates, depends_on: dependsOn };
+      return {
+        kind: 'shell',
+        name,
+        run,
+        mutates,
+        depends_on: dependsOn,
+        ...(script === undefined ? {} : { script }),
+      };
     }
     case 'compose': {
       const run = typeof r.run === 'string' ? r.run : '';
@@ -218,11 +522,31 @@ function readStep(raw: unknown): RecipeStep {
       return { kind: 'compose', name, run, depends_on: dependsOn };
     }
     case 'migrate': {
-      const run = typeof r.run === 'string' ? r.run : '';
-      if (!run) {
-        throw new Error(`step '${name}': migrate step needs 'run'`);
+      const where = `step '${name}'`;
+      if (ctx.format === 2 && r.service !== undefined) {
+        if (r.run !== undefined || r.script !== undefined) {
+          throw new Error(`${where} sets 'service' beside 'run' or 'script'; use one form`);
+        }
+        return {
+          kind: 'migrate',
+          name,
+          run: '',
+          depends_on: dependsOn,
+          service: readWord(where, 'service', r.service),
+          args: r.args === undefined ? [] : readWords(where, 'args', r.args, true),
+        };
       }
-      return { kind: 'migrate', name, run, depends_on: dependsOn };
+      if (ctx.format === 2 && r.args !== undefined) {
+        throw new Error(`${where} sets 'args' without 'service'`);
+      }
+      const { run, script } = readRunOrScript(r, where, 'migrate', ctx);
+      return {
+        kind: 'migrate',
+        name,
+        run,
+        depends_on: dependsOn,
+        ...(script === undefined ? {} : { script }),
+      };
     }
     case 'healthcheck': {
       const target = typeof r.target === 'string' ? r.target : '';
@@ -386,11 +710,131 @@ function httpProbeScript(
   );
 }
 
+/** What a runtime step's script needs from the run it is part of: its id (the remote lock's and
+ *  the audit row's) and the host directory its files were staged into. */
+export interface RunInfo {
+  runId: string;
+  stage: string;
+}
+
+export function deployStageDir(runId: string): string {
+  return `/tmp/sshepherd-deploy-${runId}`;
+}
+
+/** The run a `--dry-run` plan shows: the id is only known once the run starts. */
+const PLAN_RUN: RunInfo = { runId: '<run_id>', stage: deployStageDir('<run_id>') };
+
+/** Prefix of the line a runtime step prints on success with what it produced
+ *  (`<marker> <index> key=value ...`), read back into the step's result. */
+export const STEP_RESULT_MARKER = '__SSHEPHERD_STEP_RESULT__';
+/** The last line of a detached `build` step's log: the build's exit status. */
+export const BUILD_EXIT_MARKER = '__SSHEPHERD_BUILD_EXIT__';
+
+/** Checks the staged copy of a step's source against its pinned sha256, leaving its path in `$f`. */
+function stagedFileLines(step: UploadStep | ImageLoadStep, index: number, run: RunInfo): string[] {
+  return [
+    `f=${shq(`${run.stage}/${index}`)}`,
+    `[ -f "$f" ] || { echo ${step.kind}-stage-missing >&2; exit 1; }`,
+    `set -- $(sha256sum < "$f"); [ "$1" = ${step.source.sha256} ] || { echo ${step.kind}-sha256-mismatch >&2; exit 1; }`,
+  ];
+}
+
+/** The repository of an image reference (`host:5000/app:v1@sha256:...` -> `host:5000/app`), from `$i` into `$r`. */
+const IMAGE_REPO_LINE = `r=\${i%%@*}; case \${r##*/} in *:*) r=\${r%:*} ;; esac`;
+
+/** The runtime kinds, each in a subshell so its own `exit 1` fails only the step (the wrapper
+ *  then prints the failure marker). */
+function runtimeStepScript(
+  step: UploadStep | ImageLoadStep | SnapshotTagStep | BuildStep,
+  workdir: string,
+  index: number,
+  run: RunInfo,
+): string {
+  const result = `${STEP_RESULT_MARKER} ${index}`;
+  let lines: string[];
+  switch (step.kind) {
+    case 'upload':
+      lines = [
+        ...stagedFileLines(step, index, run),
+        `${cdPrefix(workdir)} || exit 1`,
+        'w=$(pwd -P)',
+        `d=${shq(step.dest)}`,
+        'mkdir -p -- "$(dirname -- "$d")" || exit 1',
+        'p=$(cd -P -- "$(dirname -- "$d")" && pwd) || exit 1',
+        'case "$p/" in "$w"/*) ;; *) echo upload-dest-outside-workdir >&2; exit 1 ;; esac',
+        `t="$p/\${d##*/}"`,
+        'if [ -L "$t" ] || [ -d "$t" ]; then echo upload-dest-not-a-file >&2; exit 1; fi',
+        step.mode === null
+          ? 'if [ -e "$t" ]; then m=$(stat -c %a -- "$t") || exit 1; else m=644; fi'
+          : `m=${step.mode}`,
+        'n=$(mktemp "$p/.sshepherd-XXXXXXXX") || exit 1',
+        'if cat -- "$f" > "$n" && chmod -- "$m" "$n" && mv -f -- "$n" "$t"; then :; else rm -f -- "$n"; exit 1; fi',
+        `set -- $(sha256sum < "$t"); [ "$1" = ${step.source.sha256} ] || { echo upload-verify-failed >&2; exit 1; }`,
+        `echo "${result} sha256=$1 dest=$t"`,
+      ];
+      break;
+    case 'image-load':
+      lines = [
+        ...stagedFileLines(step, index, run),
+        'docker load -i "$f" || exit 1',
+        `echo "${result} sha256=${step.source.sha256}"`,
+      ];
+      break;
+    case 'snapshot-tag': {
+      const isReference = step.image.includes(':') || step.image.includes('/');
+      lines = isReference
+        ? [
+            `i=${shq(step.image)}`,
+            `if ! id=$(docker image inspect --format '{{.Id}}' "$i"); then exit 1; fi`,
+          ]
+        : [
+            `${cdPrefix(workdir)} || exit 1`,
+            `c=$(docker compose ps -q ${shq(step.image)}) || exit 1`,
+            'set -- $c; [ -n "$1" ] || { echo snapshot-tag-no-container >&2; exit 1; }',
+            `if ! id=$(docker inspect --format '{{.Image}}' "$1") || ! i=$(docker inspect --format '{{.Config.Image}}' "$1"); then exit 1; fi`,
+          ];
+      lines.push(
+        `${IMAGE_REPO_LINE}; t="$r:"${shq(`pre-${run.runId}`)}`,
+        'docker tag "$id" "$t" || exit 1',
+        `echo "${result} image_id=$id tag=$t"`,
+      );
+      break;
+    }
+    case 'build':
+      lines = [
+        `${cdPrefix(workdir)} || exit 1`,
+        `L="$HOME/.local/state/sshepherd/runs/"${shq(run.runId)}`,
+        'mkdir -p -- "$L" || exit 1',
+        `l="$L/step-${index}.build.log"`,
+        'if command -v setsid >/dev/null 2>&1; then s=setsid; else s=; fi',
+        `$s nohup sh -c 'docker compose build "$@"; echo "${BUILD_EXIT_MARKER} $?"' sshepherd-build ${step.services.map(shq).join(' ')} > "$l" 2>&1 < /dev/null &`,
+        `echo "${result} pid=$! log=$l"`,
+      ];
+      break;
+    default: {
+      const exhaustiveCheck: never = step;
+      throw new Error(`unhandled step kind: ${JSON.stringify(exhaustiveCheck)}`);
+    }
+  }
+  return `(\n${lines.join('\n')}\n)`;
+}
+
 /** The unwrapped shell fragment for one step — combined with `&&` for a multi-step script. */
-function buildStepInnerScript(step: RecipeStep, workdir: string): string {
+function buildStepInnerScript(
+  step: RecipeStep,
+  workdir: string,
+  index = 0,
+  run: RunInfo = PLAN_RUN,
+): string {
   switch (step.kind) {
     case 'shell':
     case 'migrate':
+      if (step.kind === 'migrate' && step.service !== undefined) {
+        return `${cdPrefix(workdir)} && docker compose run --rm ${shellJoin([step.service, ...(step.args ?? [])])}`;
+      }
+      if (step.script !== undefined) {
+        return `${cdPrefix(workdir)} && sh -c ${shq(step.run)} ${shq(`sshepherd-script-${index}`)}`;
+      }
       return `${cdPrefix(workdir)} && ${step.run}`;
     case 'compose':
       return `${cdPrefix(workdir)} && docker compose ${step.run}`;
@@ -400,6 +844,13 @@ function buildStepInnerScript(step: RecipeStep, workdir: string): string {
       return httpProbeScript(step.url, step.expect_status, step.retries, step.interval);
     case 'wait':
       return `sleep ${step.seconds}`;
+    case 'recreate':
+      return `${cdPrefix(workdir)} && docker compose up -d --no-deps --force-recreate ${shellJoin(step.services)}`;
+    case 'upload':
+    case 'image-load':
+    case 'snapshot-tag':
+    case 'build':
+      return runtimeStepScript(step, workdir, index, run);
     default: {
       const exhaustiveCheck: never = step;
       throw new Error(`unhandled step kind: ${JSON.stringify(exhaustiveCheck)}`);
@@ -413,6 +864,11 @@ function stepMutates(step: RecipeStep): boolean {
       return step.mutates;
     case 'compose':
     case 'migrate':
+    case 'upload':
+    case 'image-load':
+    case 'snapshot-tag':
+    case 'recreate':
+    case 'build':
       return true;
     case 'healthcheck':
     case 'http-probe':
@@ -464,13 +920,60 @@ export function parseFailedStepMarker(stdout: string): FailedStep | undefined {
 
 /** One ssh round trip for the whole recipe: every step wrapped + joined with `&&` so the
  *  first failure stops the rest and echoes a `STEP_FAILURE_MARKER` line identifying itself. */
-export function buildRunScript(steps: RecipeStep[], workdir: string): string {
+export function buildRunScript(
+  steps: RecipeStep[],
+  workdir: string,
+  run: RunInfo = PLAN_RUN,
+): string {
   const combined = steps
     .map((step, index) =>
-      wrapStepScript(buildStepInnerScript(step, workdir), index, step.kind, step.name),
+      wrapStepScript(buildStepInnerScript(step, workdir, index, run), index, step.kind, step.name),
     )
     .join(' && ');
-  return shellJoin(['sh', '-c', combined]);
+  const staged = steps.some((step) => step.kind === 'upload' || step.kind === 'image-load');
+  const cleanup = staged ? `trap ${shq(`rm -rf -- ${shq(run.stage)}`)} EXIT; ` : '';
+  return shellJoin(['sh', '-c', `${cleanup}${combined}`]);
+}
+
+/** One `--dry-run` plan step's file fields: what is sent, by sha256 and size. */
+function planFiles(step: RecipeStep): Pick<PlanStep, 'source' | 'script'> {
+  if (step.kind === 'upload' || step.kind === 'image-load') {
+    const { path, sha256, size_bytes } = step.source;
+    return { source: { path, sha256, size_bytes } };
+  }
+  if ((step.kind === 'shell' || step.kind === 'migrate') && step.script !== undefined) {
+    return { script: { path: step.script.path, sha256: step.script.sha256 } };
+  }
+  return {};
+}
+
+/** Every file a recipe sends (`script`, `source`), read again just before the run: one changed
+ *  since the recipe was loaded and planned is refused, never sent. */
+export function assertPinnedFiles(recipe: Recipe): void {
+  for (const step of recipe.steps) {
+    const file =
+      step.kind === 'upload' || step.kind === 'image-load'
+        ? step.source
+        : step.kind === 'shell' || step.kind === 'migrate'
+          ? step.script
+          : undefined;
+    if (file === undefined) {
+      continue;
+    }
+    let now = '';
+    try {
+      now = sha256Hex(readFileSync(file.abs));
+    } catch {
+      // an unreadable file is a changed one
+    }
+    if (now !== file.sha256) {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `recipe '${recipe.name}' step '${step.name}': '${file.path}' changed since the recipe was planned (sha256 ${file.sha256}); nothing was sent`,
+        { hint: 'Run deploy run --dry-run again to see the new sha256, then run it.' },
+      );
+    }
+  }
 }
 
 /** Runs only the `migrate`-kind steps, in their already-resolved order (LMS: after `up`, never a bare `artisan migrate`). */
@@ -506,12 +1009,13 @@ export function planRecipe(recipe: Recipe): DeployPlan {
     recipe: recipe.name,
     alias: recipe.alias,
     workdir: recipe.workdir,
-    steps: recipe.steps.map((step) => ({
+    steps: recipe.steps.map((step, index) => ({
       name: step.name,
       kind: step.kind,
       mutates: stepMutates(step),
       depends_on: step.depends_on ?? null,
-      remote_command: shellJoin(['sh', '-c', buildStepInnerScript(step, recipe.workdir)]),
+      remote_command: shellJoin(['sh', '-c', buildStepInnerScript(step, recipe.workdir, index)]),
+      ...planFiles(step),
     })),
   };
 }
@@ -854,16 +1358,41 @@ function parseTemplate(text: string, where: string): TemplatePart[] {
 
 /** The fields of a step that take `${name}`: `run` is shell text, so each word lands `shq`-quoted;
  *  `target` and `url` are quoted whole later, so a scalar value lands inside that one word. */
-function templateFields(step: RecipeStep): Array<{ field: string; text: string; shell: boolean }> {
+/** `shell`: a `run`, scanned for where each `${name}` stands; `word`: a field quoted whole, so a
+ *  scalar lands inside it; `item`: one word of a list field (`services`, `args`), where a list
+ *  param may stand only as the whole item and fills one word per value. */
+type TemplateMode = 'shell' | 'word' | 'item';
+
+function templateFields(
+  step: RecipeStep,
+): Array<{ field: string; text: string; mode: TemplateMode }> {
+  const items = (field: string, list: string[]) =>
+    list.map((text, at) => ({ field: `${field}[${at}]`, text, mode: 'item' as const }));
+  const runField = (script: LocalFile | undefined) =>
+    script === undefined ? 'run' : `script '${script.path}'`;
   switch (step.kind) {
     case 'shell':
+      return [{ field: runField(step.script), text: step.run, mode: 'shell' }];
     case 'compose':
+      return [{ field: 'run', text: step.run, mode: 'shell' }];
     case 'migrate':
-      return [{ field: 'run', text: step.run, shell: true }];
+      return step.service === undefined
+        ? [{ field: runField(step.script), text: step.run, mode: 'shell' }]
+        : [
+            { field: 'service', text: step.service, mode: 'word' },
+            ...items('args', step.args ?? []),
+          ];
     case 'healthcheck':
-      return [{ field: 'target', text: step.target, shell: false }];
+      return [{ field: 'target', text: step.target, mode: 'word' }];
     case 'http-probe':
-      return [{ field: 'url', text: step.url, shell: false }];
+      return [{ field: 'url', text: step.url, mode: 'word' }];
+    case 'upload':
+      return [{ field: 'dest', text: step.dest, mode: 'word' }];
+    case 'snapshot-tag':
+      return [{ field: 'image', text: step.image, mode: 'word' }];
+    case 'recreate':
+    case 'build':
+      return items('services', step.services);
     default:
       return [];
   }
@@ -885,6 +1414,47 @@ const REPARSING_COMMANDS = new Set(['eval', 'ssh', 'xargs', 'watch']);
 const RUNS_COMMAND_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
 const SUDO_SHELL_FLAG = /^-[A-Za-z]*[si][A-Za-z]*$/;
 const PARAM_MARK = '\u0000';
+const PARAM_MARK_END = '\u0001';
+const PARAM_IN_WORD = new RegExp(`${PARAM_MARK}([^${PARAM_MARK_END}]*)${PARAM_MARK_END}`);
+/** Words that come before a simple command's name without being it. */
+const COMMAND_LEAD_WORDS = new Set([
+  '!',
+  '{',
+  'if',
+  'then',
+  'else',
+  'elif',
+  'do',
+  'while',
+  'until',
+  'time',
+]);
+/** Commands whose next word (after their options) names a program or file the shell runs. */
+const COMMAND_RUNNERS = new Set(['.', 'source', 'exec', 'command', 'env']);
+const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/** The param standing where a simple command's program name is read (its first word, or the one
+ *  after `.`/`source`/`exec`/`command`/`env` and their options), or null. */
+function commandPositionParam(words: string[]): string | null {
+  let afterRunner = false;
+  for (const word of words) {
+    if (ASSIGNMENT_WORD.test(word) || (!afterRunner && COMMAND_LEAD_WORDS.has(word))) {
+      continue;
+    }
+    if (afterRunner && word.startsWith('-')) {
+      continue;
+    }
+    const param = PARAM_IN_WORD.exec(word)?.[1];
+    if (param !== undefined) {
+      return param;
+    }
+    if (!COMMAND_RUNNERS.has(word.slice(word.lastIndexOf('/') + 1))) {
+      return null;
+    }
+    afterRunner = true;
+  }
+  return null;
+}
 
 /** Why a simple command hands its words to a second shell parse, or null when it does not. */
 function reparseReason(words: string[]): string | null {
@@ -928,7 +1498,7 @@ function reparseReason(words: string[]): string | null {
  * part of a plain unquoted word, and refuses it anywhere in a field whose command re-parses an
  * argument as shell. Anything the scan does not follow (an unterminated quote, a heredoc) refuses.
  */
-function checkShellPlacement(parts: TemplatePart[], where: string): void {
+function checkShellPlacement(parts: TemplatePart[], where: string, leadWords: string[]): void {
   const cells: Array<string | { param: string }> = [];
   for (const part of parts) {
     if ('param' in part) {
@@ -945,7 +1515,7 @@ function checkShellPlacement(parts: TemplatePart[], where: string): void {
     );
   }
   const frames: Array<{ kind: ShellFrameKind; depth: number }> = [];
-  const commands: string[][] = [[]];
+  const commands: string[][] = [[...leadWords]];
   const savedWords: string[] = [];
   let word = '';
   const endWord = (): void => {
@@ -979,7 +1549,7 @@ function checkShellPlacement(parts: TemplatePart[], where: string): void {
           `has \${${cell.param}} ${SHELL_FRAME_LABEL[frame.kind]}, where the shell would read its value as code`,
         );
       }
-      word += PARAM_MARK;
+      word += `${PARAM_MARK}${cell.param}${PARAM_MARK_END}`;
       continue;
     }
     const frame = frames[frames.length - 1];
@@ -1098,15 +1668,24 @@ function checkShellPlacement(parts: TemplatePart[], where: string): void {
       refuse(`uses ${named} in a command that ${reason}, which re-parses its arguments as shell`);
     }
   }
+  for (const command of commands) {
+    const param = commandPositionParam(command);
+    if (param !== null) {
+      refuse(
+        `has \${${param}} in command position, where its value would name the program or file the shell runs`,
+      );
+    }
+  }
 }
 
 /** Load-time check: every `${name}` names a declared param, and a list fills only a `run`. */
 function checkTemplates(recipeName: string, steps: RecipeStep[], params: RecipeParam[]): void {
   const byName = new Map(params.map((param) => [param.name, param]));
   for (const step of steps) {
-    for (const { field, text, shell } of templateFields(step)) {
+    for (const { field, text, mode } of templateFields(step)) {
       const where = `recipe '${recipeName}' step '${step.name}' ${field}`;
       const parts = parseTemplate(text, where);
+      const wholeItem = mode === 'item' && soleParam(parts) !== null;
       for (const part of parts) {
         if (!('param' in part)) {
           continue;
@@ -1117,14 +1696,14 @@ function checkTemplates(recipeName: string, steps: RecipeStep[], params: RecipeP
             `${where} uses \${${part.param}}, which [params] does not declare (declared: ${[...byName.keys()].join(', ') || 'none'})`,
           );
         }
-        if (!shell && param.spec.type === 'list') {
+        if (mode !== 'shell' && !wholeItem && param.spec.type === 'list') {
           throw new Error(
-            `${where} uses list param \${${part.param}}; a list fills only a run command`,
+            `${where} uses list param \${${part.param}}; a list fills only a run command or a whole list item`,
           );
         }
       }
-      if (shell && parts.some((part) => 'param' in part)) {
-        checkShellPlacement(parts, where);
+      if (mode === 'shell' && parts.some((part) => 'param' in part)) {
+        checkShellPlacement(parts, where, step.kind === 'compose' ? ['docker', 'compose'] : []);
       }
     }
   }
@@ -1142,16 +1721,54 @@ function renderTemplate(text: string, words: Map<string, string[]>, shell: boole
     .join('');
 }
 
-function renderStep(step: RecipeStep, words: Map<string, string[]>): RecipeStep {
+/** The param a template is made of alone (`${name}` with no text around it), or null. */
+function soleParam(parts: TemplatePart[]): string | null {
+  const filled = parts.filter((part) => !('text' in part) || part.text !== '');
+  const only = filled[0];
+  return filled.length === 1 && only !== undefined && 'param' in only ? only.param : null;
+}
+
+/** A list field's words: an item that is one whole param fills one word per value, any other
+ *  item is one word with its scalars placed inside. Each word is quoted later, by `shellJoin`. */
+function renderItems(items: string[], words: Map<string, string[]>): string[] {
+  return items.flatMap((item) => {
+    const sole = soleParam(parseTemplate(item, item));
+    return sole === null ? [renderTemplate(item, words, false)] : (words.get(sole) ?? []);
+  });
+}
+
+function renderStep(step: RecipeStep, words: Map<string, string[]>, workdir: string): RecipeStep {
   switch (step.kind) {
     case 'shell':
     case 'compose':
-    case 'migrate':
       return { ...step, run: renderTemplate(step.run, words, true) };
+    case 'migrate':
+      return step.service === undefined
+        ? { ...step, run: renderTemplate(step.run, words, true) }
+        : {
+            ...step,
+            service: renderTemplate(step.service, words, false),
+            args: renderItems(step.args ?? [], words),
+          };
     case 'healthcheck':
       return { ...step, target: renderTemplate(step.target, words, false) };
     case 'http-probe':
       return { ...step, url: renderTemplate(step.url, words, false) };
+    case 'upload': {
+      const dest = renderTemplate(step.dest, words, false);
+      const problem = destProblem(dest, workdir);
+      if (problem !== null) {
+        throw new OpError('INVALID_ARGS', `step '${step.name}': upload dest '${dest}' ${problem}`, {
+          hint: 'Pass param values that keep the destination a file path under the workdir.',
+        });
+      }
+      return { ...step, dest };
+    }
+    case 'snapshot-tag':
+      return { ...step, image: renderTemplate(step.image, words, false) };
+    case 'recreate':
+    case 'build':
+      return { ...step, services: renderItems(step.services, words) };
     default:
       return step;
   }
@@ -1261,7 +1878,11 @@ export function bindRecipe(
       },
     );
   }
-  return { ...recipe, alias, steps: recipe.steps.map((step) => renderStep(step, words)) };
+  return {
+    ...recipe,
+    alias,
+    steps: recipe.steps.map((step) => renderStep(step, words, recipe.workdir)),
+  };
 }
 
 /** The alias a call runs a recipe on: the CLI's `--alias` when given, which must be one the recipe
@@ -1370,7 +1991,14 @@ export function loadRecipe(name: string, path?: string): Recipe {
   if (rawSteps.length === 0) {
     throw new Error(`recipe '${name}' has no steps`);
   }
-  const steps = rawSteps.map(readStep);
+  const stepContext: StepReadContext = { format, recipeDir: dirname(resolvedPath) };
+  const steps = rawSteps.map((raw) => readStep(raw, stepContext));
+  for (const step of steps) {
+    const problem = step.kind === 'upload' ? destProblem(step.dest, workdir) : null;
+    if (problem !== null) {
+      throw new Error(`recipe '${name}' step '${step.name}': upload dest ${problem}`);
+    }
+  }
 
   const seenNames = new Set<string>();
   for (const step of steps) {
