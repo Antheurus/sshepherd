@@ -1558,7 +1558,7 @@ function syncStderrTail(stderr: string): string {
     : tail;
 }
 
-/** A failed step with the remote exit and stderr tail it ended with (in `error.data`, scrubbed with
+/** A failed step with the remote exit and stderr tail it ended with (top-level `error.remote_exit` and `error.stderr_tail`, scrubbed with
  *  the rest of the envelope). A non-zero exit well inside the budget is a kill or a lost connection,
  *  not a timeout, whatever its exit code (137 reads as one to the transport). */
 function syncStepError(
@@ -1573,7 +1573,7 @@ function syncStepError(
     throw new Error('syncStepError: the step did not fail');
   }
   const raw = result.raw;
-  const data = {
+  const ended = {
     remote_exit: error.remote_exit ?? raw.code,
     stderr_tail: syncStderrTail(raw.commandStderr),
   };
@@ -1590,15 +1590,15 @@ function syncStepError(
         hint:
           hint ??
           'Run it again once the host is reachable; nothing past the staging area was written.',
-        data,
+        ...ended,
       },
     );
   }
   return new OpError(error.code, `files sync: the ${step} step failed: ${error.message}`, {
     hint:
       hint ??
-      'The step exited non-zero: read error.data.remote_exit and error.data.stderr_tail, fix the cause, and run it again.',
-    data,
+      'The step exited non-zero: read error.remote_exit and error.stderr_tail, fix the cause, and run it again.',
+    ...ended,
   });
 }
 
@@ -1722,7 +1722,7 @@ async function runFilesSync(
         result,
         Date.now() - applyStartedAtMs,
         FILES_SYNC_APPLY_TIMEOUT_SEC,
-        'Some files may already be in place; read error.data.remote_exit and error.data.stderr_tail, run it again (unchanged files are skipped), and read the host with files ls.',
+        'Some files may already be in place; read error.remote_exit and error.stderr_tail, run it again (unchanged files are skipped), and read the host with files ls.',
       );
     }
     const stdout = result.raw.stdout;

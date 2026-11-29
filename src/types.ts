@@ -109,6 +109,8 @@ export interface ErrorExtras {
   hint?: string;
   next?: string;
   did_you_mean?: string[];
+  remote_exit?: number;
+  stderr_tail?: string;
   /** Structured detail for `ErrorInfo.data` (`LOCK_HELD`: the holder's run_id). */
   data?: Record<string, unknown>;
 }

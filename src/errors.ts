@@ -183,6 +183,12 @@ export function describeError(
   if (extras.did_you_mean !== undefined && extras.did_you_mean.length > 0) {
     info.did_you_mean = extras.did_you_mean;
   }
+  if (extras.remote_exit !== undefined) {
+    info.remote_exit = extras.remote_exit;
+  }
+  if (extras.stderr_tail !== undefined) {
+    info.stderr_tail = extras.stderr_tail;
+  }
   if (extras.data !== undefined) {
     info.data = extras.data;
   }

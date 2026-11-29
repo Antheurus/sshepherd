@@ -337,12 +337,13 @@ const LOCAL_CONFIG_UNREADABLE = '__LOCAL_CONFIG_UNREADABLE__';
  *  trust anchor: the remote's upload-pack, the ssh command and git proxy, the alternate-refs
  *  command, askpass and the editors, filter, diff and merge drivers, gpg programs, uploadpack hooks,
  *  every credential key (a `!cmd` helper runs on a 401), protocol allows, include and includeIf
- *  paths, and http's sslCAInfo/sslCAPath. The machine's global and system config stay trusted.
+ *  paths, http's sslCAInfo/sslCAPath, and core.worktree (it points the checkout's writes outside the
+ *  repository). The machine's global and system config stay trusted.
  *  Matched by `git config --get-regexp` against names it lowercases in section and key, so a family
  *  matches in any case; a subsection keeps its case and is matched by `.+`. Left out on purpose:
  *  core.fsmonitor, core.hooksPath, core.pager and diff.external, which `gp`'s own `-c` outranks. */
 const PULL_COMMAND_KEYS =
-  '^(remote\\..+\\.(uploadpack|receivepack)|core\\.(sshcommand|gitproxy|alternaterefscommand|askpass|editor)|sequence\\.editor|filter\\..+\\.(smudge|clean|process)|diff\\..+\\.(command|textconv)|merge\\..+\\.driver|gpg\\.(.+\\.)?program|uploadpack\\..+|credential\\..+|protocol\\.(.+\\.)?allow|include\\.path|includeif\\..+\\.path|http\\.(.+\\.)?(sslcainfo|sslcapath))$';
+  '^(remote\\..+\\.(uploadpack|receivepack)|core\\.(sshcommand|gitproxy|alternaterefscommand|askpass|editor|worktree)|sequence\\.editor|filter\\..+\\.(smudge|clean|process)|diff\\..+\\.(command|textconv)|merge\\..+\\.driver|gpg\\.(.+\\.)?program|uploadpack\\..+|credential\\..+|protocol\\.(.+\\.)?allow|include\\.path|includeif\\..+\\.path|http\\.(.+\\.)?(sslcainfo|sslcapath))$';
 /** Keys read with their values: remote URLs and their rewrites (an `ext::` or `fd::` URL runs a
  *  command) and `http[.<url>].sslVerify`, refused when it is false (TLS verification off). */
 const PULL_URL_KEYS =

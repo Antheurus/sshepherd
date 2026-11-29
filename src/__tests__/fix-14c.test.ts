@@ -7,7 +7,7 @@ import type { SpawnOutcome, SshRunner } from '../transport.ts';
 import type { Envelope, OpSpec } from '../types.ts';
 
 const ALIAS = 'fix-14c-box';
-const REPO_NAMES = ['cred', 'credurl', 'tls', 'tlsurl', 'tlson', 'alt', 'families'];
+const REPO_NAMES = ['cred', 'credurl', 'tls', 'tlsurl', 'tlson', 'alt', 'families', 'wt', 'wtout'];
 const ok = (stdout: string): SpawnOutcome => ({ code: 0, stdout, stderr: '', timedOut: false });
 
 let scratch = '';
@@ -374,6 +374,26 @@ describe('fix 14c N2/N3 — git pull refuses repo config that runs a helper or w
       ok: false,
       keys: ['core.alternaterefscommand'],
       marker: false,
+    });
+  });
+
+  test('a local core.worktree is refused: named when it is the root, refused anyway outside it', async () => {
+    const root = cloneBehind('wt');
+    git(root, 'config', 'core.worktree', root);
+    const outside = cloneBehind('wtout');
+    git(outside, 'config', 'core.worktree', join(scratch, 'home'));
+    const named = await pull(root);
+    const away = await pull(outside);
+    expect({
+      namedOk: named.ok,
+      keys: (named.error?.data as { keys?: string[] } | undefined)?.keys,
+      awayOk: away.ok,
+      awayCode: away.error?.code,
+    }).toEqual({
+      namedOk: false,
+      keys: ['core.worktree'],
+      awayOk: false,
+      awayCode: 'VALIDATION_ERROR',
     });
   });
 
