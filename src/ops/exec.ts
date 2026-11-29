@@ -1989,11 +1989,157 @@ const READ_ONLY_ENV: Record<string, string | null> = {
   SYSTEMD_PAGER: 'cat',
 };
 
+/** The shape a wrapper option's value or operand must have in a read-only definition. */
+interface WrapperValue {
+  name: string;
+  shape: RegExp;
+}
+const WRAPPER_USER: WrapperValue = { name: 'user', shape: SUDO_USER };
+const WRAPPER_COUNT: WrapperValue = { name: 'count', shape: /^\d{1,6}$/ };
+const WRAPPER_NICENESS: WrapperValue = { name: 'niceness', shape: /^-?\d{1,2}$/ };
+const WRAPPER_SIGNAL: WrapperValue = { name: 'signal', shape: /^(?:(?:SIG)?[A-Z]{2,10}|\d{1,2})$/ };
+const WRAPPER_DURATION: WrapperValue = {
+  name: 'duration',
+  shape: /^\d{1,6}(?:\.\d{1,3})?[smhd]?$/,
+};
+const WRAPPER_BUFFERING: WrapperValue = { name: 'mode', shape: /^(?:L|\d{1,9}[KMG]?)$/ };
+
+/** Per wrapper, the only options a `mutating = false` definition without `allow_shell` may pass it
+ *  (fix O2), each by exact spelling: an abbreviation or a cluster is not read. `values` take the
+ *  next item, or the rest of the item after a key ending `=` (`--adjustment=5`) or after a short
+ *  option `glued` lists (`-oL`); `operands` come before the program; `whole` is a complete argv
+ *  after the wrapper that starts no program; `refused` says why the wrapper is never read-only. */
+interface ReadOnlyWrapper {
+  flags: readonly string[];
+  values: Readonly<Record<string, WrapperValue>>;
+  glued?: readonly string[];
+  operands?: readonly WrapperValue[];
+  assignments?: true;
+  whole?: readonly (readonly string[])[];
+  refused?: string;
+}
+const READ_ONLY_WRAPPERS: Record<string, ReadOnlyWrapper> = {
+  env: { flags: [], values: {}, assignments: true },
+  nice: { flags: [], values: { '-n': WRAPPER_NICENESS, '--adjustment=': WRAPPER_NICENESS } },
+  timeout: {
+    flags: ['--preserve-status', '--foreground'],
+    values: { '-s': WRAPPER_SIGNAL, '-k': WRAPPER_DURATION },
+    operands: [WRAPPER_DURATION],
+  },
+  stdbuf: {
+    flags: [],
+    values: { '-i': WRAPPER_BUFFERING, '-o': WRAPPER_BUFFERING, '-e': WRAPPER_BUFFERING },
+    glued: ['-i', '-o', '-e'],
+  },
+  nohup: { flags: [], values: {} },
+  setsid: { flags: ['-w'], values: {} },
+  xargs: { flags: ['-0', '-r'], values: { '-n': WRAPPER_COUNT } },
+  sudo: {
+    flags: ['-n'],
+    values: { '-u': WRAPPER_USER },
+    assignments: true,
+    whole: [['-n', '-l']],
+  },
+  doas: { flags: ['-n'], values: { '-u': WRAPPER_USER } },
+  chroot: {
+    flags: [],
+    values: {},
+    refused: 'which changes what every path after it names, so no read-only definition runs it',
+  },
+};
+
+function wrapperTakes(name: string, table: ReadOnlyWrapper): string {
+  const taken = [
+    ...table.flags,
+    ...Object.entries(table.values).map(([option, value]) =>
+      option.endsWith('=') ? `${option}<${value.name}>` : `${option} <${value.name}>`,
+    ),
+    ...(table.operands ?? []).map((operand) => `<${operand.name}>`),
+    ...(table.assignments === true ? ['NAME=value'] : []),
+    ...(table.whole ?? []).map((form) => `exactly ${name} ${form.join(' ')}`),
+  ];
+  return taken.length === 0 ? `${name} takes no option` : `${name} takes only ${taken.join(', ')}`;
+}
+
+/** Why the wrappers before a read-only definition's program pass an option or value READ_ONLY_WRAPPERS
+ *  does not list (fix O2), or `null`. It reads each listed option with the arity `wrappedProgram`
+ *  gives it, so where it passes, that walk reaches the same program. */
+function readOnlyWrapperProblem(argv: readonly string[]): string | null {
+  let at = 0;
+  for (;;) {
+    const name = programName(argv[at] ?? '');
+    if (!Object.hasOwn(WRAPPERS, name)) {
+      return null;
+    }
+    const table = Object.hasOwn(READ_ONLY_WRAPPERS, name) ? READ_ONLY_WRAPPERS[name] : undefined;
+    if (table === undefined || table.refused !== undefined) {
+      return `runs ${name}, ${table?.refused ?? 'which no read-only definition runs'}`;
+    }
+    const rest = argv.slice(at + 1);
+    if ((table.whole ?? []).some((form) => form.join('\0') === rest.join('\0'))) {
+      return null;
+    }
+    at += 1;
+    const operands = [...(table.operands ?? [])];
+    while (at < argv.length) {
+      const item = argv[at] ?? '';
+      if (item === '--') {
+        at += 1;
+        break;
+      }
+      if (item.length > 1 && item.startsWith('-')) {
+        if (table.flags.includes(item)) {
+          at += 1;
+          continue;
+        }
+        const separate = Object.hasOwn(table.values, item) ? table.values[item] : undefined;
+        const joined = Object.keys(table.values).find(
+          (option) =>
+            (option.endsWith('=') || (table.glued ?? []).includes(option)) &&
+            item.startsWith(option) &&
+            item.length > option.length,
+        );
+        const option = separate === undefined ? joined : item;
+        const shape = option === undefined ? undefined : table.values[option];
+        if (option === undefined || shape === undefined) {
+          return `passes ${item} to ${name}, which a read-only definition may not (${wrapperTakes(name, table)}; an abbreviation or a cluster is not read)`;
+        }
+        const value = separate === undefined ? item.slice(option.length) : (argv[at + 1] ?? '');
+        if (!shape.shape.test(value)) {
+          return `passes ${option.replace(/=$/, '')} ${value || '(nothing)'} to ${name}, which is not a ${shape.name} a read-only definition takes`;
+        }
+        at += separate === undefined ? 1 : 2;
+        continue;
+      }
+      if (table.assignments === true && /^[A-Za-z_][A-Za-z0-9_]*=/.test(item)) {
+        at += 1;
+        continue;
+      }
+      const operand = operands.shift();
+      if (operand !== undefined) {
+        if (!operand.shape.test(item)) {
+          return `passes ${item} to ${name} as its ${operand.name}, which is not a ${operand.name} a read-only definition takes`;
+        }
+        at += 1;
+        continue;
+      }
+      break;
+    }
+    if (at >= argv.length) {
+      return null;
+    }
+  }
+}
+
 /** Why a `mutating = false` definition without `allow_shell` cannot be confirmed read-only (fix
  *  O), or `null`: a wrapper sets a variable READ_ONLY_ENV does not allow, or the program its
  *  wrappers start is not one READ_ONLY_PROGRAMS reads for writers. Its writers are found by
  *  `writerProblem`, which runs first; `allow_shell` vouches for the rest, as for a script. */
 function readOnlyProblem(argv: readonly string[]): string | null {
+  const wrapperProblem = readOnlyWrapperProblem(argv);
+  if (wrapperProblem !== null) {
+    return wrapperProblem;
+  }
   const walk = wrappedProgram(argv);
   for (const item of walk.assignments) {
     const name = item.slice(0, item.indexOf('='));
@@ -2014,7 +2160,11 @@ function readOnlyProblem(argv: readonly string[]): string | null {
   if (Object.hasOwn(READ_ONLY_PROGRAMS, programName(item))) {
     return null;
   }
-  return `runs ${item}, which is not a program sshepherd reads for writers, so whatever it starts or writes is unseen (a read-only definition runs only ${Object.keys(READ_ONLY_PROGRAMS).join(' ')}, alone or after ${Object.keys(WRAPPERS).join(' ')})`;
+  return `runs ${item}, which is not a program sshepherd reads for writers, so whatever it starts or writes is unseen (a read-only definition runs only ${Object.keys(READ_ONLY_PROGRAMS).join(' ')}, alone or after ${Object.keys(
+    READ_ONLY_WRAPPERS,
+  )
+    .filter((name) => READ_ONLY_WRAPPERS[name]?.refused === undefined)
+    .join(' ')})`;
 }
 
 /** Characters a remote shell (or a shell the command itself starts) gives meaning to. Quoting makes

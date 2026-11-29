@@ -312,8 +312,8 @@ definition vouches for what its script does. The program checked is the one argv
 
 **Only programs sshepherd reads (fix O).** Without `allow_shell`, a `mutating = false` definition
 runs only one of these programs, alone or after the wrappers `env` `nice` `timeout` `stdbuf`
-`nohup` `xargs` `setsid` `sudo` `doas` `chroot` (read as in
-[Code runners](#code-runners-need-allow_shell)); every other program is refused (`VALIDATION_ERROR`,
+`nohup` `xargs` `setsid` `sudo` `doas`, each passed only the options on its table below (fix O2);
+every other program is refused (`VALIDATION_ERROR`,
 no ssh call, naming it, with "set mutating = true, or allow_shell, if this def is meant to change
 something"), because behind a program sshepherd does not parse (`ionice -c3 curl -o x`, `flock
 /tmp/l sort -o x`, `taskset 1 gzip x`, `php artisan cache:clear`, a site's own script) any writer
@@ -330,6 +330,28 @@ runs unseen. The one table is `READ_ONLY_PROGRAMS` in `src/ops/exec.ts`:
 A wrapper that starts no program (`["env"]`, `["sudo", "-n", "-l"]`) runs. Behind a program not in
 the table, in an `allow_shell = true` definition, any item naming a writer program still counts
 (`ionice -c3 rm ...`).
+
+**Only listed wrapper options (fix O2).** Without `allow_shell`, a `mutating = false` definition
+passes each wrapper only these options, spelled exactly (an abbreviation such as `nice --adj=5` or
+a cluster such as `sudo -nE` is not read), each value in the shape named; any other option, or a
+value of another shape, is refused (`VALIDATION_ERROR`, no ssh call, naming the wrapper and the
+option, with the same "set mutating = true, or allow_shell" hint), because an unread option can
+change what the wrapper does (`sudo -e cat /etc/x` is sudoedit, which writes `/etc/x`; `env -C` and
+`sudo -D` move the directory every relative path names; `sudo -E` keeps the caller's whole
+environment). The table is `READ_ONLY_WRAPPERS` in `src/ops/exec.ts`:
+
+| Wrapper | Takes | Refused examples |
+|---|---|---|
+| `sudo` | `-n`, `-u <user>` (a separate literal user, the sudo param rule's shape: no `-u<user>`), `--`, `NAME=value` from the variable list below, or exactly `sudo -n -l` (lists privileges, starts nothing) | `-e`/`--edit`, `-s`, `-i`, `-E`, `--preserve-env`, `-H`, `-g`, `-C`, `-D`/`--chdir`, `-R`/`--chroot`, `-l` in any other form |
+| `doas` | `-n`, `-u <user>`, `--` | `-C`, `-s` |
+| `env` | `NAME=value` from the variable list below, `--` | `-i`, `-u`, `-0`, `-S`/`--split-string` (re-parses a string, already refused as a code runner), `-C`/`--chdir`, `-P`, `-a`/`--argv0` |
+| `nice` | `-n <niceness>`, `--adjustment=<niceness>` (an integer, at most two digits), `--` | `--adj=5`, `-5` |
+| `timeout` | `-s <signal>` (`KILL`, `SIGTERM`, `9`), `-k <duration>`, `--preserve-status`, `--foreground`, `--`, then a `<duration>` operand (`5`, `2.5`, `30s`, `1m`) | the long value forms `--signal=`, `--kill-after=`, `-v`, a duration of any other shape |
+| `stdbuf` | `-i`/`-o`/`-e <mode>`, separate or glued (`-oL`, `-o 0`, `-o 4K`), `--` | `--output=L` and the other long forms |
+| `nohup` | `--` only | any option |
+| `setsid` | `-w`, `--` | `-f`, `-c` |
+| `xargs` | `-0`, `-r`, `-n <count>`, `--` (sshepherd starts the command with stdin closed, so xargs appends nothing) | `-a`/`--arg-file` (appends arguments read from a host file the writer check never sees), `-I`, `-i`, `-d`, `-E`, `-P`, `-s`, `-p`, `-o` |
+| `chroot` | never in a read-only definition: it changes what every later path names | every form |
 
 **Only listed variables (fix O).** Without `allow_shell`, a `NAME=value` that `env` or `sudo` sets in
 a `mutating = false` definition must be one of `LANG` `LANGUAGE` `LC_ALL` `LC_CTYPE` `LC_COLLATE`
@@ -393,6 +415,13 @@ site's own script such as `/opt/app/bin/report`, and every other unlisted progra
 whose `env`/`sudo` sets a variable outside `READ_ONLY_ENV` (`env POSIXLY_CORRECT=1 cat ...`,
 `env A=1 ...`). Decision A10 now reads every group line sharing the gid, and accepts musl's
 member-less `name:!:gid` line instead of refusing it.
+
+**Behaviour change (fix O2).** A `mutating = false` definition without `allow_shell` that passes a
+wrapper an option outside `READ_ONLY_WRAPPERS` now needs `mutating = true` (or `allow_shell = true`):
+`sudo -e`/`--edit`, `sudo -E`, `sudo -H`, `sudo -D`, `sudo -n -l cat` (a `-l` anywhere but exactly
+`sudo -n -l`), `env -i`, `env -u`, `env -C`, `nice --adj=5` and every other abbreviation,
+`timeout --kill-after=1 5 ...` (write `-k 1`), `timeout --signal=KILL ...` (write `-s KILL`),
+`stdbuf --output=L` (write `-oL`), `xargs -a <file>` and `xargs -I`, and `chroot` in any form.
 
 ## What every value passes first
 

@@ -609,4 +609,91 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
       }
     });
   });
+
+  describe('fix O2: a read-only def passes each wrapper only the options on its table', () => {
+    for (const [argv, named] of [
+      [['sudo', '-e', 'cat', '/etc/x'], 'passes -e to sudo'],
+      [['sudo', '--edit', '/etc/x'], 'passes --edit to sudo'],
+      [['sudo', '-s', 'cat'], 'sudo -s starts a shell'],
+      [['sudo', '-E', 'cat', '/etc/x'], 'passes -E to sudo'],
+      [['sudo', '-D', '/tmp', 'cat', '/etc/x'], 'passes -D to sudo'],
+      [['sudo', '-n', '-l', 'cat'], 'passes -l to sudo'],
+      [['sudo', '-u', '../x', 'cat', '/etc/hostname'], 'passes -u ../x to sudo'],
+      [['env', '-S', 'cat x'], 'runs env with an option that executes code'],
+      [['env', '-C', '/', 'cat', '/etc/hostname'], 'passes -C to env'],
+      [['env', '-i', 'cat', '/etc/hostname'], 'passes -i to env'],
+      [['nice', '--adj=5', 'cat', '/etc/hostname'], 'passes --adj=5 to nice'],
+      [
+        ['timeout', '--kill-after=1', '5', 'cat', '/etc/hostname'],
+        'passes --kill-after=1 to timeout',
+      ],
+      [['timeout', 'soon', 'cat', '/etc/hostname'], 'passes soon to timeout as its duration'],
+      [['stdbuf', '-oL', '-x', 'tail', '/var/log/syslog'], 'passes -x to stdbuf'],
+      [['xargs', '-a', '/tmp/l', 'sort'], 'passes -a to xargs'],
+      [['doas', '-C', '/tmp/c', 'cat', '/etc/hostname'], 'passes -C to doas'],
+      [['chroot', '/', 'cat', '/etc/hostname'], 'runs chroot, which changes what every path'],
+      [['nice', '-n', '5', 'sudo', '-E', 'cat', '/etc/hostname'], 'passes -E to sudo'],
+    ] as const) {
+      test(`refused, naming ${named}: ${argv.join(' ')}`, async () => {
+        const outcome = await drive([...argv]);
+        expect({ code: outcome.code, runs: outcome.runs }).toEqual({
+          code: 'VALIDATION_ERROR',
+          runs: 0,
+        });
+        expect(outcome.message).toContain(named);
+      });
+    }
+
+    for (const argv of [
+      ['sudo', '-n', 'cat', '/etc/hostname'],
+      ['sudo', '-n', '-u', 'svc', 'cat', '/etc/hostname'],
+      ['sudo', '-n', '-l'],
+      ['sudo', '--', 'cat', '/etc/hostname'],
+      ['nice', '-n', '5', 'du', '-sh', '/srv'],
+      ['nice', '--adjustment=5', 'du', '-sh', '/srv'],
+      ['timeout', '5', 'cat', '/etc/hostname'],
+      ['timeout', '-s', 'KILL', '-k', '2', '--preserve-status', '5', 'cat', '/etc/hostname'],
+      ['env', 'LC_ALL=C', 'ls', '/srv'],
+      ['stdbuf', '-oL', 'tail', '-n', '5', '/var/log/syslog'],
+      ['stdbuf', '-o', '0', 'tail', '-n', '5', '/var/log/syslog'],
+      ['nohup', 'cat', '/etc/hostname'],
+      ['setsid', '-w', 'cat', '/etc/hostname'],
+      ['xargs', '-r', '-n', '1', 'cat'],
+      ['doas', '-n', '-u', 'svc', 'cat', '/etc/hostname'],
+    ]) {
+      test(`runs: ${argv.join(' ')}`, async () => {
+        const outcome = await drive(argv);
+        expect({ code: outcome.code, message: outcome.message, runs: outcome.runs }).toEqual({
+          code: 'OK',
+          message: '',
+          runs: 1,
+        });
+      });
+    }
+
+    test('an unlisted wrapper option carries the mutating / allow_shell hint', async () => {
+      const path = join(execDir, `${ALIAS}.toml`);
+      writeFileSync(path, '[w]\nargv = ["sudo", "-e", "cat", "/etc/x"]\nmutating = false\n');
+      chmodSync(path, 0o600);
+      const runner: SshRunner = async () => ({
+        code: 0,
+        stdout: 'hostname 10.0.0.9\n',
+        stderr: '',
+        timedOut: false,
+      });
+      const refused = await executeOp(
+        getOp('exec', 'run') as OpSpec,
+        { alias: ALIAS, args: { name: 'w', param: '[]' } },
+        {
+          transport: { runner },
+          sshConfigPath: join(scratch, 'ssh_config'),
+          auditLogPath: join(scratch, 'audit.jsonl'),
+        },
+      );
+      expect(refused.error?.code).toBe('VALIDATION_ERROR');
+      expect(refused.error?.hint).toContain(
+        'set mutating = true, or allow_shell, if this def is meant to change something',
+      );
+    });
+  });
 });
