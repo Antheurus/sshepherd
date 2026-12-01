@@ -38,6 +38,8 @@ const ERROR_MESSAGES: Record<SshErrorCode, string> = {
   PROFILE_DENIED: 'This op needs a higher SSHEPHERD_PROFILE than the caller holds',
   DDL_REFUSED: 'The SQL changes the schema or privileges and --allow-ddl was not given',
   LOCK_HELD: "Another sshepherd run holds this alias's remote lock, so nothing ran",
+  PROBE_NOT_READ_ONLY: 'The probe holds a command that changes something, so nothing ran',
+  LINT_FINDINGS: 'The lint found errors in the recipes it checked',
   INTERNAL_ERROR: 'sshepherd failed while running the op',
 };
 
@@ -139,6 +141,14 @@ const GUIDANCE: Record<SshErrorCode, Guidance> = {
   LOCK_HELD: {
     hint: "Another session is changing this host right now (error.data.holder_run_id names its run, the run_id of its audit row on the machine that started it); run this again once it is done. A lock its holder left behind is reclaimed on its own once it is older than the holder's timeout plus 60 s.",
     retryable: true,
+  },
+  PROBE_NOT_READ_ONLY: {
+    hint: 'A probe only reads; run a change through a deploy recipe with --yes.',
+    retryable: false,
+  },
+  LINT_FINDINGS: {
+    hint: 'Fix the error findings in data.findings, then lint again; --max-bytes raises the output cap.',
+    retryable: false,
   },
   INTERNAL_ERROR: {
     hint: 'This is a bug in sshepherd or an unexpected reply from the host; re-running rarely helps, report the command.',

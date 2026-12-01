@@ -10,6 +10,8 @@ import { gitOps } from './ops/git.ts';
 import { hostsOps } from './ops/hosts.ts';
 import { httpOps } from './ops/http.ts';
 import { logsOps } from './ops/logs.ts';
+import { probeOps } from './ops/probe.ts';
+import { recipeOps } from './ops/recipe.ts';
 import { securityOps } from './ops/security.ts';
 import { servicesOps } from './ops/services.ts';
 import { tunnelOps } from './ops/tunnel.ts';
@@ -33,6 +35,8 @@ const REGISTRY: OpSpec[] = [
   ...waitOps,
   ...gitOps,
   ...execOps,
+  ...probeOps,
+  ...recipeOps,
 ];
 
 export function getOp(group: string, name: string): OpSpec | undefined {

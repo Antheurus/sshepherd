@@ -12,6 +12,7 @@ import {
   MIN_MAX_BYTES,
 } from './limits.ts';
 import { execDefIsMutating } from './ops/exec.ts';
+import { buildProbeOpContext } from './ops/probe.ts';
 import { buildEnvelope, parseFieldPaths, printJson, printPretty } from './output.ts';
 import { buildDeployOpContext } from './recipes.ts';
 import {
@@ -63,6 +64,8 @@ const GROUP_FIRST_POSITIONAL_NOTE: Record<string, string> = {
     'First positional (except `list`, and optional for `disconnect`): <alias> — the ssh alias from ~/.ssh/config.',
   db: 'First positional (except `list`): <target> — a pg-target name declared in targets.toml.',
   deploy: 'First positional: <recipe> — a deploy recipe name (see recipes.md).',
+  probe: 'First positional: <probe> — a read-only probe file name in ~/.config/sshepherd/probes/.',
+  recipe: 'First positional (optional): <recipe> — a recipe name; or --all.',
   tunnel:
     'First positional (open only): <alias>. `list` takes no positional; `close` takes <id> (from `tunnel open`) instead of an alias.',
   http: 'First positional: <alias>. Shorthand: `http <alias> GET <url>` (= http get), `http <alias> POST <url> --yes` (= http send).',
@@ -119,6 +122,8 @@ const USER_ERROR_CODES: ReadonlySet<SshErrorCode> = new Set([
   'PROFILE_DENIED',
   'HOST_KEY_FINGERPRINT_MISMATCH',
   'KNOWN_HOSTS_UNWRITABLE',
+  'PROBE_NOT_READ_ONLY',
+  'LINT_FINDINGS',
 ]);
 
 /** Prints an envelope the CLI built itself (doctor, an argument error, the catch-all), which never
@@ -296,6 +301,16 @@ function buildOpContext(
   if (group === 'audit') {
     return { alias: '', args: mapArgsToCtx(op, positionals, flags) };
   }
+  if (group === 'recipe') {
+    return { alias: '', args: mapArgsToCtx(op, positionals, flags) };
+  }
+  if (group === 'probe') {
+    const args = mapArgsToCtx(op, positionals, flags);
+    if (typeof args.probe !== 'string') {
+      throw usageError("missing required positional argument 'probe'", 'sshepherd probe --help');
+    }
+    return buildProbeOpContext(args.probe, args);
+  }
   if (group === 'db' && action === 'list') {
     return { alias: '', args: mapArgsToCtx(op, positionals, flags) };
   }
@@ -368,12 +383,12 @@ function applyConfigPutFromFlag(group: string, action: string, flags: FlagMap): 
   flags.set('content-base64', [contentBase64]);
 }
 
-/** `--param` (exec, deploy) repeats once per param, while an op arg holds one string: every value
+/** `--param` (exec, deploy, probe) repeats once per param, while an op arg holds one string: every value
  *  is packed into one JSON list, which the op unpacks (a value keeps any character, so nothing is
  *  lost). */
 function packParamFlags(group: string, flags: FlagMap): void {
   const values = flags.get('param');
-  if ((group === 'exec' || group === 'deploy') && values !== undefined) {
+  if ((group === 'exec' || group === 'deploy' || group === 'probe') && values !== undefined) {
     flags.set('param', [JSON.stringify(values)]);
   }
 }

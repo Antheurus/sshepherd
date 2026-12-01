@@ -96,6 +96,8 @@ describe('registry — getOp/listOps', () => {
     ['git', 'diff-stat'],
     ['exec', 'run'],
     ['exec', 'list'],
+    ['probe', 'run'],
+    ['recipe', 'lint'],
   ];
 
   const MUTATING: Array<[string, string]> = [

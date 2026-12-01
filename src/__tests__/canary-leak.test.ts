@@ -275,6 +275,8 @@ function explicitDrives(alias: string): Record<string, Record<string, string | b
     ],
     'exec change': [{ name: 'canary-show' }],
     'exec list': [{}],
+    'probe run': [{ probe: 'canary-probe' }],
+    'recipe lint': [{ recipe: 'lint-clean' }, { all: true }],
     'git head': [{ path: CANARY_REPO }],
     'git log': [{ path: CANARY_REPO }],
     'git diff-stat': [{ path: CANARY_REPO }],
@@ -382,6 +384,8 @@ const ENV_KEYS = [
   'SSHEPHERD_AUDIT_PATH',
   'SSHEPHERD_TUNNEL_STATE_DIR',
   'SSHEPHERD_EXEC_DIR',
+  'SSHEPHERD_PROBES_DIR',
+  'SSHEPHERD_RECIPES_DIR',
 ] as const;
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -476,6 +480,29 @@ function writeFixtureConfig(): void {
   writeFileSync(join(scratch, 'files-allowlist.toml'), allowlist);
   writeFileSync(join(scratch, 'config-allowlist.toml'), allowlist);
   writeFileSync(join(scratch, 'reveal-allowlist.toml'), '');
+  mkdirSync(join(scratch, 'probes'));
+  writeFileSync(
+    join(scratch, 'probes', 'canary-probe.toml'),
+    [
+      'format = 2',
+      'alias = "*"',
+      'workdir = "/opt/canary"',
+      '',
+      '[[step]]',
+      'name = "show"',
+      'kind = "shell"',
+      `run = "cat .env prod.env config.json; docker logs --tail 50 ${CANARY_CONTAINER} 2>&1"`,
+      '',
+    ].join('\n'),
+  );
+  mkdirSync(join(scratch, 'lint'));
+  const lintRecipe = (name: string, run: string): void =>
+    writeFileSync(
+      join(scratch, 'lint', `${name}.toml`),
+      `alias = "web-01"\nworkdir = "/opt/canary"\ndescription = "lint drive"\n\n[[step]]\nname = "look"\nkind = "shell"\nrun = "${run}"\nmutates = false\n`,
+    );
+  lintRecipe('lint-clean', 'uptime');
+  lintRecipe('lint-leaky', `API_TOKEN=${canary}rl ./report`);
   mkdirSync(join(scratch, 'exec'), { mode: 0o700 });
   for (const alias of aliases) {
     writeFileSync(join(scratch, 'exec', `${alias}.toml`), execDefs(), { mode: 0o600 });
@@ -880,6 +907,8 @@ describe.skipIf(!FIXTURE_UP)('canary leak gate (smoke fixture)', () => {
     process.env.SSHEPHERD_AUDIT_PATH = join(scratch, 'audit-tail-source.jsonl');
     process.env.SSHEPHERD_TUNNEL_STATE_DIR = join(scratch, 'tunnels');
     process.env.SSHEPHERD_EXEC_DIR = join(scratch, 'exec');
+    process.env.SSHEPHERD_PROBES_DIR = join(scratch, 'probes');
+    process.env.SSHEPHERD_RECIPES_DIR = join(scratch, 'lint');
     delete process.env.SSHEPHERD_PROFILE;
     runPlant('plant', canary, digits, identity.user, identity.host, identity.port);
     plantPullAndSync();

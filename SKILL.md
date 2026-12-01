@@ -8,8 +8,8 @@ description: >-
   "server gua kenapa", "servernya down", "disk penuh", "restart service", "liat log server", "deploy ke
   server", "ssh ke", "cek RAM server", "kenapa lemot servernya", "port apa aja yang kebuka". Keeps the
   agent zero-knowledge about credentials — no password, private key, or host/user/port ever reaches the
-  agent context or a tool response. Covers all 16 registry-driven command groups (hosts, check, logs,
-  services, files, env, config, db, deploy, security, tunnel, audit, http, wait, git, exec) via a single compiled
+  agent context or a tool response. Covers all 18 registry-driven command groups (hosts, check, logs,
+  services, files, env, config, db, deploy, security, tunnel, audit, http, wait, git, exec, probe, recipe) via a single compiled
   Bun/TypeScript CLI that shells out to the system ssh binary; the agent only ever passes an ssh alias, a pg-target name, or a recipe
   name. setup is a separate group that writes sshepherd own local config files; every setup action is
   agent-invocable except setup ssh-alias install, which opens a one-shot browser form only a human can
@@ -107,7 +107,7 @@ sshepherd <group> <action> [positionals...] [--flag value]
 ```
 
 ```bash
-sshepherd --help                # lists 15 registry groups + the setup group
+sshepherd --help                # lists 18 registry groups + the setup group
 sshepherd <group> --help        # lists that group's actions + args/flags
 sshepherd <group> <action> --help   # shows one action's args
 ```
@@ -121,6 +121,8 @@ The **first positional** differs by group:
 | `hosts list`, `db list` | *(none — host-local, no ssh)* | — |
 | `tunnel list`, `tunnel close` | *(none — `list` is host-local; `close` takes `<id>` instead)* | — |
 | `audit tail` | *(none — reads the local audit log, no ssh)* | — |
+| `probe run` | `<probe>` — a file name in `~/.config/sshepherd/probes/` (alias from the file or `--alias`) | `recipes.ts` |
+| `recipe lint` | `<recipe>`, or none with `--all` (reads local files, no ssh) | `recipes.ts` |
 | every other group | `<alias>` — an ssh alias from `~/.ssh/config` | — |
 
 ## Global flags
@@ -157,7 +159,7 @@ Exit codes: `0` success, `1` the op ran and failed (transport/command error, or 
 `CONFIRMATION_REQUIRED`), `2` a usage error (unknown group/action, missing required
 argument — no ssh connection was attempted).
 
-## Quick reference — 16 registry-driven groups (81 ops) + 1 `setup` group (7 sub-groups, 16 actions)
+## Quick reference — 18 registry-driven groups (83 ops) + 1 `setup` group (7 sub-groups, 16 actions)
 
 ```bash
 # hosts
@@ -288,6 +290,15 @@ sshepherd exec list web-01                                                      
 sshepherd exec run web-01 app-artisan --param cmd=migrate:status                  # shorthand: exec web-01 app-artisan ...
 sshepherd exec change web-01 restart-worker --param c=worker --yes                # mutating = true: --yes, profile deploy
 # a def whose argv runs a shell or interpreter (perl, python, node, awk, find -exec, env perl, ...) needs allow_shell = true
+
+# probe (read-only recipe-format files in ~/.config/sshepherd/probes/; no --yes. A command known to write is
+# PROBE_NOT_READ_ONLY before ssh; one sshepherd cannot vouch for runs with PROBE_READONLY_UNVERIFIED)
+sshepherd probe run disk-usage --alias web-01
+sshepherd probe run app-health --alias web-01 --param service=app    # steps: shell, compose, healthcheck, http-probe, wait
+
+# recipe (checks recipe files, runs nothing; error findings are LINT_FINDINGS, exit 2, with data.findings)
+sshepherd recipe lint myapp-deploy
+sshepherd recipe lint --all --max-bytes 2097152                          # SSHEPHERD_RECIPES_DIR lints another directory
 
 # setup — agent-invocable; install's credential boundary is the one exception (see Gotchas #9)
 sshepherd setup ssh-alias register myserver --host 1.2.3.4 --user deploy --yes

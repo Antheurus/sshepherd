@@ -99,6 +99,8 @@ export const OP_PROFILES: Record<string, Profile> = {
   'exec run': 'read',
   'exec change': 'deploy',
   'exec list': 'read',
+  'probe run': 'read',
+  'recipe lint': 'read',
 };
 
 export function isProfile(value: string): value is Profile {

@@ -169,7 +169,10 @@
         "type": "object",
         "properties": {
           "code": {
-            "const": "AUDIT_UNWRITABLE"
+            "enum": [
+              "AUDIT_UNWRITABLE",
+              "PROBE_READONLY_UNVERIFIED"
+            ]
           },
           "message": {
             "type": "string"
@@ -186,10 +189,16 @@
           },
           "errno": {
             "type": "string"
+          },
+          "step": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
           }
         }
       },
-      "description": "Present only when something beside the op failed; the op result still stands."
+      "description": "Present only when there is something to say beside the result, which still stands."
     }
   },
   "additionalProperties": true

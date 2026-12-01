@@ -2159,7 +2159,7 @@ const READ_ONLY_PROGRAMS: Record<string, (rest: readonly string[]) => string | n
  *  wrappers start is a known writer. When that program is not one READ_ONLY_PROGRAMS reads, any of
  *  its items naming a writer counts, since it may start the program it is handed (`ionice -c3 rm
  *  ...`, `flock /tmp/l rm ...`); one it reads is held to its allowlist (`readOnlyProgramProblem`). */
-function writerProblem(argv: readonly string[]): string | null {
+export function writerProblem(argv: readonly string[]): string | null {
   const at = Math.min(wrappedProgram(argv).at, argv.length - 1);
   const program = programName(argv[at] ?? '');
   const rest = argv.slice(at + 1);
