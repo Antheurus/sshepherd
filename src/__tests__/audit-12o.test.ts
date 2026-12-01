@@ -102,11 +102,11 @@ describe('audit 12O: the read-only program and wrapper tables', () => {
   test('12O-1 warns on sed --file=, the long spelling', async () => {
     expectWarned(await drive(['sed', '-n', '--file=/tmp/a12o.sed', '/etc/hostname']));
   });
-  test('12O-2 warns on tar --index-file, which writes the listing to a file', async () => {
-    expectWarned(await drive(['tar', '-tvf', '/tmp/a12o.tar', '--index-file=/tmp/a12o-m-tar']));
+  test('12O-2 refuses tar --index-file, which writes the listing to a file', async () => {
+    refused(await drive(['tar', '-tvf', '/tmp/a12o.tar', '--index-file=/tmp/a12o-m-tar']));
   });
-  test('12O-3 warns on zstd -c -o FILE, where -o wins and writes FILE', async () => {
-    expectWarned(await drive(['zstd', '-d', '-c', '-o', '/tmp/a12o-m-zstd', '/tmp/a12o.zst']));
+  test('12O-3 refuses zstd -c -o FILE, where -o wins and writes FILE', async () => {
+    refused(await drive(['zstd', '-d', '-c', '-o', '/tmp/a12o-m-zstd', '/tmp/a12o.zst']));
   });
   test('12O-4 refuses sysctl -f, procps-ng alias of -p (load and write settings)', async () => {
     refused(await drive(['sysctl', '-f', '/tmp/a12o-sysctl.conf']));

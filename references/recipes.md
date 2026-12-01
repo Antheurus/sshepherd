@@ -21,9 +21,10 @@ A **probe** is a file in this recipe format kept in `~/.config/sshepherd/probes/
 
 - Refused before ssh with `PROBE_NOT_READ_ONLY`: a command known to write (`rm`, `tee`, `mv`, a
   redirection to anything but `/dev/null|stdout|stderr`, `git push`, `docker restart`,
-  `systemctl restart`, `curl -d`, SQL that writes, ...), a shell step saying `mutates = true`, and
-  the `migrate`, `upload`, `image-load`, `snapshot-tag`, `recreate`, `build`, write `sql` and POST
-  `http` kinds.
+  `systemctl restart`, `curl -d`, `tar -x`, SQL that writes, ...; the full list is under "Warn by
+  default" in `references/exec.md`, the same table a `mutating = false` exec definition is held to),
+  a shell step saying `mutates = true`, and the `migrate`, `upload`, `image-load`, `snapshot-tag`,
+  `recreate`, `build`, write `sql` and POST `http` kinds.
 - Runs with a `PROBE_READONLY_UNVERIFIED` warning: anything sshepherd cannot vouch for (a script, an
   interpreter, `psql` with a SELECT).
 - Step kinds a probe can run: `shell`, `compose`, `healthcheck`, `http-probe`, `wait`.

@@ -329,10 +329,13 @@ refused as well.
 
 A definition with `mutating = false` whose argv writes a file or changes the host is refused
 (`VALIDATION_ERROR`, no ssh call) with "mark it mutating (then it needs --yes and is audited)", with
-a param or without. An `allow_shell = true` definition's script is not read for writers: `["sh",
-"-c", "touch /srv/x"]` passes this check, so a human who sets `allow_shell` on a read-only
-definition vouches for what its script does. The program checked is the one argv's wrappers start
-(`nice rm ...`, `sudo rm ...`).
+a param or without. What counts as a write is one table, `KNOWN_WRITE_FORMS` in
+`src/known-writes.ts`, which `probe run` and `recipe lint` read too, so the same command gets the same
+verdict in each. The program checked is the one argv's wrappers start (`nice rm ...`, `sudo rm ...`,
+`ionice -c3 rm ...`, `flock /tmp/l rm ...`), and the same reading follows `sh -c "<script>"`,
+`docker exec <c> ...` and `find -exec ...`. `allow_shell = true` does not lift it: `["sh", "-c",
+"touch /srv/x"]` is refused. It lifts the warnings only, so a script that hides what it does
+(`python3 -c ...`, a script file) runs, and the human who set `allow_shell` vouches for it.
 
 **Only programs sshepherd reads (fixes O and Q).** Without `allow_shell`, a `mutating = false`
 definition runs without a warning only a program of `READ_ONLY_PROGRAMS` (see "What a read-only
@@ -342,9 +345,8 @@ program draws the warning naming it, because behind a program sshepherd does not
 (`ionice -c3 curl -o x`, `flock /tmp/l sort -o x`, `taskset 1 gzip x`, `php artisan cache:clear`,
 a site's own script) any writer runs unseen.
 
-A wrapper that starts no program (`["env"]`, `["sudo", "-n", "-l"]`) runs. Behind a program not in
-the table, in an `allow_shell = true` definition, any item naming a writer program still counts
-(`ionice -c3 rm ...`).
+A wrapper that starts no program (`["env"]`, `["sudo", "-n", "-l"]`) runs. Behind a program sshepherd
+does not know, any item naming a writer program counts as a write (`nsenter -t 1 -m rm ...`).
 
 **Only listed wrapper options (fix O2).** Without `allow_shell`, a `mutating = false` definition
 passes each wrapper without a warning only these options, spelled exactly (an abbreviation such as
@@ -409,19 +411,34 @@ carries `warning_codes`, and the exit code is the command's own. The warning doe
 `strict_readonly = true` on the definition turns the same finding into `VALIDATION_ERROR` with no ssh
 call.
 
-A **known write is refused either way** (`VALIDATION_ERROR`): the writer and signal programs above,
-alone, behind a wrapper or handed to an unlisted program, and these forms of the programs in the
-table below: `sed -i` and a script with `w`/`W`/`e`; `sort -o`/`--compress-program`; a second `uniq`
-operand; `find -delete`/`-exec*`/`-ok*`/`-f*`; `journalctl --vacuum-*`/`--rotate`/`--flush`/
-`--sync`/`--cursor-file`; a state-changing `systemctl` verb (`start`, `stop`, `restart`, `enable`,
-...); a state-changing `docker` verb (`run`, `exec`, `cp`, `rm`, `restart`, `pull`, `up`, ...) and
-`docker compose config -o`; a writing `git` subcommand (`push`, `pull`, `fetch`, `commit`, `reset`,
-`checkout`, ...), `git branch`/`tag` that creates, moves or deletes, `--output`, `describe --dirty`;
-`curl` writing a file or sending a body or another method (`-o`, `-O`, `-D`, `-c`, `-T`, `-d`, `-F`,
-`-X POST`, `%output{`, ...); `ip add|del|set|flush|replace|-batch`; `sysctl -w`/`-p`/`-f`/
-`name=value`; `date -s` or a time to set; `hostname <name>`; `crontab -r`/`-e`/`<file>`; `ss -K`/`-D`;
-and `sudo -e`. That list names what sshepherd recognises, not everything that can write: a human who
-needs the guarantee sets `strict_readonly = true`.
+A **known write is refused either way** (`VALIDATION_ERROR`), alone, behind a wrapper, inside `sh -c`,
+`docker exec` or `find -exec`, or handed to an unknown program:
+
+- the writer and signal programs above, and the host changers `reboot` `shutdown` `poweroff` `halt`
+  `useradd` `userdel` `usermod` `groupadd` `groupdel` `passwd` `chpasswd` `mkfs*` `mkswap` `swapon`
+  `swapoff` `rsync` `scp`;
+- in a script, a redirection into anything but `/dev/null`, stdout or stderr;
+- `sed -i` and a script with `w`/`W`/`e`; `sort -o`/`--compress-program`; a second `uniq` operand;
+  `find -delete`/`-fprint*`/`-fls`;
+- `tar` that unpacks (except with `-O`) or creates or edits an archive file, and `--index-file`;
+  `gzip`, `bzip2`, `xz`, `zstd` and their `un*` names given a file without `-c`, `-l` or `-t`;
+  `zstd -o`;
+- a state-changing `systemctl`, `docker`, `docker compose`, `kubectl`, `pm2`, `supervisorctl` or
+  package-manager verb (`restart`, `up`, `delete`, `install`, ...), `service <name> restart`,
+  `docker compose config -o`;
+- a writing `git` subcommand (`push`, `pull`, `fetch`, `commit`, `reset`, `checkout`, ...), `git
+  stash` other than `list`/`show`, `git branch`/`tag` that creates, moves or deletes, `--output`,
+  `describe --dirty`;
+- `curl` writing a file or sending a body or another method (`-o`, `-O`, `-D`, `-c`, `-T`, `-d`,
+  `-F`, `-X POST`, `%output{`, ...);
+- `ip add|del|set|flush|replace|-batch`; `sysctl -w`/`-p`/`-f`/`name=value`; `date -s` or a time to
+  set; `hostname <name>`; `crontab` without `-l`, or with `-r`/`-e`; `ss -K`/`-D`; `dmesg -C`/`-c`/`-n`;
+  `journalctl --vacuum-*`/`--rotate`/`--flush`/`--sync`/`--cursor-file`;
+- SQL that writes given to `psql`, `mysql`, `mariadb` or `sqlite3`; `redis-cli` commands that change
+  data; `php artisan migrate` and its like; `nginx` without `-t`, or with `-s`; `sudo -e`.
+
+That list names what sshepherd recognises, not everything that can write: a human who needs the
+guarantee sets `strict_readonly = true`.
 
 **Behaviour change (fix O).** A `mutating = false` definition without `allow_shell` that runs a
 program outside `READ_ONLY_PROGRAMS` (`php ...`, `ionice`, `flock`, `taskset`, `chrt`, `runuser`,
@@ -489,7 +506,8 @@ still refused). A program outside the table under `allow_shell` is not read, as 
 
 `tar`, `gzip`/`gunzip`, `xz`/`unxz`, `bzip2`/`bunzip2` and `zstd`/`unzstd` left the table: each
 wrote through an option the writer list had missed (`tar --index-file`, `zstd -c -o FILE`), so a
-definition running one runs with a warning; set `strict_readonly = true` to refuse it. `zcat` stays, as a pure reader of gzip input to stdout.
+definition running one to list or stream runs with a warning (set `strict_readonly = true` to refuse
+it) and one that writes files is refused as a known write. `zcat` stays, as a pure reader of gzip input to stdout.
 
 A systemctl unit is never read as a program: `systemctl status ssh` used to be refused because
 `ssh` is on the interpreter list, which sshepherd checked against every literal item. The items

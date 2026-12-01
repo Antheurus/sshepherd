@@ -215,12 +215,22 @@ describe('audit 12N: getent parsing, curl behind unknown programs, env writers',
   for (const argv of [
     ['ionice', '-c3', 'curl', '-o', '/tmp/a12n-m', 'file:///etc/hostname'],
     ['flock', '/tmp/a12n-l', 'curl', '-o', '/tmp/a12n-m', 'file:///etc/hostname'],
-    ['ionice', '-c3', 'curl', '-s', 'file:///etc/hostname'],
   ]) {
-    test(`12N-3 curl behind an unknown program: ${argv.join(' ')} -> runs with a warning`, async () => {
-      expectWarned(await drive(argv), 'which is not a program sshepherd reads');
+    test(`12N-3 a known write behind a wrapper: ${argv.join(' ')} -> refused`, async () => {
+      const outcome = await drive(argv);
+      expect({ code: outcome.code, runs: outcome.runs }).toEqual({
+        code: 'VALIDATION_ERROR',
+        runs: 0,
+      });
     });
   }
+
+  test('12N-3 curl behind an unknown program: ionice -c3 curl -s -> runs with a warning', async () => {
+    expectWarned(
+      await drive(['ionice', '-c3', 'curl', '-s', 'file:///etc/hostname']),
+      'which is not a program sshepherd reads',
+    );
+  });
 
   // Live (debian, curl 7.88/OpenSSL): wrote the TLS key log /tmp/a12n-k under mutating = false.
   test('12N-4 env SSLKEYLOGFILE=<file> curl -> runs with a warning', async () => {

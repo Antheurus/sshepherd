@@ -84,7 +84,6 @@ const REFUSED: string[][] = [
   ['systemctl', 'enable', 'x.service'],
   // docker
   ['docker', 'cp', 'app:/etc/hostname', '/tmp/x'],
-  ['docker', 'exec', 'app', 'cat', '/etc/hostname'],
   // ss
   ['ss', '-K', 'dst', '10.0.0.1'],
   ['ss', '-D', '/tmp/x'],
@@ -109,6 +108,7 @@ const REFUSED: string[][] = [
   // crontab
   ['crontab', '-r'],
   ['crontab', '/tmp/tab'],
+  ['crontab', '-u', 'root'],
 ];
 
 const WARNED: string[][] = [
@@ -143,7 +143,7 @@ const WARNED: string[][] = [
   ['ip', 'netns', 'exec', 'x', 'cat', '/etc/hostname'],
   ['ip', '-n', 'x', 'addr', 'show'],
   ['ip', 'a'],
-  ['crontab', '-u', 'root'],
+  ['docker', 'exec', 'app', 'cat', '/etc/hostname'],
   ['tar', '-tf', '/srv/a.tar'],
   ['gzip', '-c', '/srv/in'],
   ['gunzip', '-c', '/srv/in.gz'],

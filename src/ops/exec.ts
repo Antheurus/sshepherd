@@ -9,6 +9,7 @@ import {
   gitDriverAwk,
   gitReadExport,
 } from '../git-safety.ts';
+import { abbreviates, knownWrite, sedScriptCommands, shortOptionIn } from '../known-writes.ts';
 import {
   EXEC_DEF_MAX_TIMEOUT_SEC,
   EXEC_MAX_ARGV_ITEMS,
@@ -173,101 +174,6 @@ function longOptionIn(item: string, options: readonly string[]): boolean {
   }
   const name = item.slice(2).split('=')[0] ?? '';
   return options.some((option) => option.startsWith(name));
-}
-
-/** A short-option cluster (`-xIf`) holding one of `letters`. */
-function shortOptionIn(item: string, letters: string): boolean {
-  return /^-[A-Za-z]/.test(item) && [...item.slice(1)].some((char) => letters.includes(char));
-}
-
-/** `--name[=v]` as GNU getopt_long reads it: `option` itself, or a prefix of it unless that prefix
- *  is spelled exactly as another of the program's options (`exacts`), which getopt prefers. */
-function abbreviates(item: string, option: string, exacts: readonly string[] = []): boolean {
-  if (!item.startsWith('--') || item.length < 3) {
-    return false;
-  }
-  const name = item.slice(2).split('=')[0] ?? '';
-  return (
-    name.length > 0 && (name === option || (option.startsWith(name) && !exacts.includes(name)))
-  );
-}
-
-/** What a GNU sed script does beyond editing its input: `e` runs a command (the `e` command or an
- *  `s///e` flag), `r` reads a file (`r` `R`), `w` writes one (`w` `W`, `s///w`). Read command by
- *  command so a `;` inside an `s` expression is not mistaken for a separator. A `b` `t` `T` `:`
- *  label ends at whitespace or `;`, and in GNU sed also at `}` or `#`, so the script is read both
- *  ways and what either reading finds counts. */
-function sedScriptCommands(script: string): Set<'e' | 'r' | 'w'> {
-  const found = new Set<'e' | 'r' | 'w'>();
-  let at = 0;
-  const skipDelimited = (delimiter: string): void => {
-    while (at < script.length && script[at] !== delimiter) {
-      at += script[at] === '\\' ? 2 : 1;
-    }
-    at += 1;
-  };
-  for (const labelEnd of [/[\s;}#]/, /[\s;]/]) {
-    at = 0;
-    while (at < script.length) {
-      const char = script[at] ?? '';
-      if (/[\s;{}!,~$0-9+]/.test(char)) {
-        at += 1;
-        continue;
-      }
-      if (char === '#') {
-        while (at < script.length && script[at] !== '\n') {
-          at += 1;
-        }
-        continue;
-      }
-      if (char === '/' || char === '\\') {
-        at += char === '\\' ? 2 : 1;
-        skipDelimited(char === '\\' ? (script[at - 1] ?? '') : '/');
-        continue;
-      }
-      at += 1;
-      if (char === 'e') {
-        found.add('e');
-      } else if ('rR'.includes(char)) {
-        found.add('r');
-      } else if ('wW'.includes(char)) {
-        found.add('w');
-      }
-      if (char === 's' || char === 'y') {
-        const delimiter = script[at] ?? '';
-        at += 1;
-        skipDelimited(delimiter);
-        skipDelimited(delimiter);
-        const flags = /^[A-Za-z0-9]*/.exec(script.slice(at))?.[0] ?? '';
-        at += flags.length;
-        if (char === 's' && flags.includes('e')) {
-          found.add('e');
-        }
-        if (char === 's' && flags.includes('w')) {
-          found.add('w');
-          while (at < script.length && script[at] !== '\n') {
-            at += 1;
-          }
-        }
-      } else if ('btT:'.includes(char)) {
-        while (script[at] === ' ' || script[at] === '\t') {
-          at += 1;
-        }
-        while (at < script.length && !labelEnd.test(script[at] ?? '')) {
-          at += 1;
-        }
-      } else if ('aicerRwW'.includes(char)) {
-        while (
-          at < script.length &&
-          script[at] !== '\n' &&
-          !(!'aice'.includes(char) && script[at] === ';')
-        ) {
-          at += 1;
-        }
-      }
-    }
-  }
-  return found;
 }
 
 /** sed's scripts in `mode`, read by the same exact-spelling option reader rule A7 uses: every
@@ -508,7 +414,7 @@ function wrappedProgram(argv: readonly string[]): {
  *  next item or a glued one, `optional` only a glued one (`sed -i.bak`, `tail --follow=name`),
  *  `code` a value the program runs or reads as a script, which a param may never fill, `write` a
  *  value naming a file the program writes (a param may fill it; the def must then be mutating,
- *  `writerProblem`), and `refused` an option the program's table names only to refuse it: it runs a
+ *  `knownWrite`), and `refused` an option the program's table names only to refuse it: it runs a
  *  program or writes a file (`git log --output`, `git diff --ext-diff`). */
 type OptionKind = 'flag' | 'value' | 'optional' | 'code' | 'write' | 'refused';
 
@@ -1428,38 +1334,6 @@ function gitBehindProgram(argv: readonly string[]): string | null {
     : null;
 }
 
-/** Programs whose every run writes a file or changes one's metadata (decision D2), the
- *  redirection-like `tee`, `dd` and `sponge` among them. */
-const WRITER_PROGRAMS = new Set([
-  'rm',
-  'rmdir',
-  'unlink',
-  'mv',
-  'cp',
-  'ln',
-  'link',
-  'tee',
-  'dd',
-  'sponge',
-  'truncate',
-  'touch',
-  'mkdir',
-  'mknod',
-  'mkfifo',
-  'chmod',
-  'chown',
-  'chgrp',
-  'install',
-  'shred',
-  'split',
-  'csplit',
-  'patch',
-  'wget',
-  'logrotate',
-]);
-/** Programs whose every run changes the host without writing a file: each signals processes. */
-const SIGNAL_PROGRAMS = new Set(['kill', 'pkill', 'killall']);
-
 /** The first item of `rest` that is not an option or an option's value: a subcommand or verb. */
 function firstWord(
   rest: readonly string[],
@@ -2164,35 +2038,6 @@ const READ_ONLY_PROGRAMS: Record<string, (rest: readonly string[]) => string | n
   }),
 };
 
-/** Why `argv` writes a file or changes the host (decision D2), or `null`: the program its
- *  wrappers start is a known writer. When that program is not one READ_ONLY_PROGRAMS reads, any of
- *  its items naming a writer counts, since it may start the program it is handed (`ionice -c3 rm
- *  ...`, `flock /tmp/l rm ...`); one it reads is held to its allowlist (`readOnlyProgramProblem`). */
-export function writerProblem(argv: readonly string[]): string | null {
-  const at = Math.min(wrappedProgram(argv).at, argv.length - 1);
-  const program = programName(argv[at] ?? '');
-  const rest = argv.slice(at + 1);
-  if (WRITER_PROGRAMS.has(program)) {
-    return `runs ${program}, which writes files`;
-  }
-  if (SIGNAL_PROGRAMS.has(program)) {
-    return `runs ${program}, which signals processes`;
-  }
-  if (Object.hasOwn(READ_ONLY_PROGRAMS, program)) {
-    return null;
-  }
-  const writer = rest.find(
-    (item) =>
-      !SLOT.test(item) &&
-      (WRITER_PROGRAMS.has(programName(item)) || SIGNAL_PROGRAMS.has(programName(item))),
-  );
-  if (writer === undefined) {
-    return null;
-  }
-  const name = programName(writer);
-  return `runs ${program}, which may start the ${name} it is handed, and ${name} ${SIGNAL_PROGRAMS.has(name) ? 'signals processes' : 'writes files'}`;
-}
-
 /** Why the items after the READ_ONLY_PROGRAMS program `argv`'s wrappers start fall outside its
  *  allowlist (fix Q), or `null`. Held even under `allow_shell`: that vouches for code a def runs,
  *  never for a `mutating = false` def that writes. */
@@ -2389,8 +2234,8 @@ function readOnlyWrapperProblem(argv: readonly string[]): string | null {
 
 /** Why a `mutating = false` definition without `allow_shell` cannot be confirmed read-only (fix
  *  O), or `null`: a wrapper sets a variable READ_ONLY_ENV does not allow, or the program its
- *  wrappers start is not one READ_ONLY_PROGRAMS reads for writers. Its writers are found by
- *  `writerProblem`, which runs first; `allow_shell` vouches for the rest, as for a script. */
+ *  wrappers start is not one READ_ONLY_PROGRAMS reads for writers. Known writes are found by
+ *  `knownWrite`, which `allow_shell` does not lift; it vouches for the rest, as for a script. */
 function readOnlyProblem(argv: readonly string[]): string | null {
   const wrapperProblem = readOnlyWrapperProblem(argv);
   if (wrapperProblem !== null) {
@@ -2946,274 +2791,6 @@ function readParamValues(ctx: OpContext, def: ExecDef, alias: string): Map<strin
   return values;
 }
 
-interface WriteForms {
-  /** Short option letters, alone or in a cluster. */
-  short?: string;
-  /** Long option names, abbreviations included. */
-  long?: readonly string[];
-  /** Whole items: verbs, or find's actions. */
-  words?: readonly string[];
-  rest?: (rest: readonly string[]) => boolean;
-}
-
-const isOperand = (item: string): boolean => !item.startsWith('-');
-
-/** The verbs and options of a READ_ONLY_PROGRAMS program that are known to write or change the
- *  host. It never refuses anything its allowlist passes: it only decides which of that allowlist's
- *  findings stay refusals, every other one being a warning. */
-const KNOWN_WRITE_FORMS: Record<string, WriteForms> = {
-  sed: {
-    short: 'i',
-    long: ['in-place'],
-    rest: (rest) =>
-      rest.some((item) => {
-        const found = isOperand(item) ? sedScriptCommands(item) : new Set<string>();
-        return found.has('w') || found.has('e');
-      }),
-  },
-  sort: { short: 'o', long: ['output', 'compress-program'] },
-  uniq: {
-    rest: (rest) =>
-      rest.filter((item, at) => isOperand(item) && !/^-[fsw]$/.test(rest[at - 1] ?? '')).length > 1,
-  },
-  find: {
-    words: [
-      '-delete',
-      '-exec',
-      '-execdir',
-      '-ok',
-      '-okdir',
-      '-fprint',
-      '-fprint0',
-      '-fprintf',
-      '-fls',
-    ],
-  },
-  journalctl: {
-    long: [
-      'vacuum-size',
-      'vacuum-time',
-      'vacuum-files',
-      'rotate',
-      'flush',
-      'sync',
-      'setup-keys',
-      'update-catalog',
-      'relinquish-var',
-      'smart-relinquish-var',
-      'cursor-file',
-    ],
-  },
-  systemctl: {
-    words: [
-      'start',
-      'stop',
-      'restart',
-      'try-restart',
-      'reload',
-      'reload-or-restart',
-      'enable',
-      'disable',
-      'reenable',
-      'mask',
-      'unmask',
-      'kill',
-      'daemon-reload',
-      'daemon-reexec',
-      'reset-failed',
-      'set-property',
-      'set-default',
-      'edit',
-      'isolate',
-      'reboot',
-      'poweroff',
-      'halt',
-    ],
-  },
-  docker: {
-    words: [
-      'run',
-      'exec',
-      'cp',
-      'rm',
-      'rmi',
-      'restart',
-      'stop',
-      'start',
-      'kill',
-      'pause',
-      'unpause',
-      'pull',
-      'push',
-      'build',
-      'create',
-      'commit',
-      'load',
-      'import',
-      'tag',
-      'rename',
-      'update',
-      'prune',
-      'up',
-      'down',
-    ],
-    rest: (rest) =>
-      rest.includes('config') &&
-      rest.some((item) => shortOptionIn(item, 'o') || abbreviates(item, 'output')),
-  },
-  git: {
-    long: ['output'],
-    rest: (rest) => {
-      const at = gitSubcommandAt(rest);
-      const sub = rest[at] ?? '';
-      const items = rest.slice(at + 1);
-      if (GIT_WRITE_SUBCOMMANDS.has(sub)) {
-        return true;
-      }
-      if (sub === 'stash') {
-        return !['list', 'show'].includes(items[0] ?? '');
-      }
-      if (sub === 'describe') {
-        return items.some((item) => abbreviates(item, 'dirty') || abbreviates(item, 'broken'));
-      }
-      if (sub !== 'branch' && sub !== 'tag') {
-        return false;
-      }
-      return (
-        isOperand(items[0] ?? '-') ||
-        items.some(
-          (item) =>
-            shortOptionIn(item, 'dDmMcCfu') ||
-            ['delete', 'move', 'copy', 'force', 'set-upstream-to', 'unset-upstream'].some((name) =>
-              abbreviates(item, name),
-            ),
-        )
-      );
-    },
-  },
-  curl: {
-    short: 'oODcTdF',
-    long: [
-      'output',
-      'output-dir',
-      'remote-name',
-      'remote-name-all',
-      'create-dirs',
-      'dump-header',
-      'cookie-jar',
-      'upload-file',
-      'data',
-      'data-ascii',
-      'data-binary',
-      'data-raw',
-      'data-urlencode',
-      'form',
-      'form-string',
-      'json',
-      'trace',
-      'trace-ascii',
-      'stderr',
-      'etag-save',
-      'hsts',
-      'alt-svc',
-      'libcurl',
-      'ssl-sessions',
-    ],
-    rest: (rest) =>
-      rest.some((item, at) => {
-        const next = rest[at + 1] ?? '';
-        const method = item === '-X' || item === '--request' ? next : /^-X(.+)$/.exec(item)?.[1];
-        return (
-          (method !== undefined && !['GET', 'HEAD', 'OPTIONS'].includes(method)) ||
-          item.includes('%output{')
-        );
-      }),
-  },
-  ip: {
-    words: [
-      'add',
-      'del',
-      'delete',
-      'set',
-      'flush',
-      'replace',
-      'change',
-      'append',
-      '-b',
-      '-batch',
-      '--batch',
-    ],
-  },
-  sysctl: {
-    short: 'wpf',
-    long: ['write', 'load', 'system'],
-    rest: (rest) => rest.some((item) => isOperand(item) && item.includes('=')),
-  },
-  date: {
-    short: 's',
-    long: ['set'],
-    rest: (rest) =>
-      rest.some((item, at) => /^\d{4}/.test(item) && !/^(?:-d|--date)$/.test(rest[at - 1] ?? '')),
-  },
-  hostname: { short: 'Fb', long: ['file', 'boot'], rest: (rest) => rest.some(isOperand) },
-  crontab: {
-    short: 'rei',
-    rest: (rest) => rest.some((item, at) => isOperand(item) && rest[at - 1] !== '-u'),
-  },
-  ss: { short: 'KD', long: ['kill', 'diag'] },
-};
-
-const GIT_WRITE_SUBCOMMANDS = new Set([
-  'push',
-  'pull',
-  'fetch',
-  'commit',
-  'reset',
-  'checkout',
-  'switch',
-  'restore',
-  'merge',
-  'rebase',
-  'clean',
-  'add',
-  'rm',
-  'mv',
-  'apply',
-  'am',
-  'clone',
-  'init',
-  'gc',
-  'prune',
-  'revert',
-  'cherry-pick',
-]);
-
-/** Whether `argv` is a form KNOWN_WRITE_FORMS names, or `sudo -e` (sudoedit). */
-function isKnownWrite(argv: readonly string[]): boolean {
-  const at = Math.min(wrappedProgram(argv).at, argv.length - 1);
-  const sudoEdit = argv
-    .slice(0, at)
-    .some((item) => item === '-e' || abbreviates(item, 'edit', ['env']));
-  if (sudoEdit && argv.slice(0, at).some((item) => programName(item) === 'sudo')) {
-    return true;
-  }
-  const program = programName(argv[at] ?? '');
-  const forms = Object.hasOwn(KNOWN_WRITE_FORMS, program) ? KNOWN_WRITE_FORMS[program] : undefined;
-  if (forms === undefined) {
-    return false;
-  }
-  const rest = argv.slice(at + 1);
-  return (
-    rest.some(
-      (item) =>
-        shortOptionIn(item, forms.short ?? '') ||
-        (forms.long ?? []).some((name) => abbreviates(item.replace(/^--expand-/, '--'), name)) ||
-        (forms.words ?? []).includes(item),
-    ) ||
-    (forms.rest?.(rest) ?? false)
-  );
-}
-
 /** Throws what refuses `def` before any ssh call; returns the warning it runs with, if any. */
 function checkPolicy(def: ExecDef, alias: string): EnvelopeWarning | null {
   if (!def.allowShell) {
@@ -3243,15 +2820,17 @@ function checkPolicy(def: ExecDef, alias: string): EnvelopeWarning | null {
   }
   let warning: EnvelopeWarning | null = null;
   if (!def.mutating) {
-    const writes = writerProblem(def.argv);
-    if (writes !== null) {
-      throw new OpError(
+    const write = knownWrite(def.argv);
+    const refuseWrite = (reason: string): OpError =>
+      new OpError(
         'VALIDATION_ERROR',
-        `'${def.name}' ${writes}, but it is declared mutating = false; mark it mutating (then it needs --yes and is audited)`,
+        `'${def.name}' ${reason}, but it is declared mutating = false; mark it mutating (then it needs --yes and is audited)`,
         {
           hint: `A human sets mutating = true on [${def.name}] in ${fileLabel(alias)}; it then runs through sshepherd exec change ${alias} ${def.name} --yes (profile deploy).`,
         },
       );
+    if (write?.everyRun === true) {
+      throw refuseWrite(write.reason);
     }
     const unlisted = readOnlyProgramProblem(def.argv);
     const unread = def.allowShell ? null : readOnlyProblem(def.argv);
@@ -3270,10 +2849,12 @@ function checkPolicy(def: ExecDef, alias: string): EnvelopeWarning | null {
       };
     }
     if (refusal !== null) {
-      if (def.strictReadonly || isKnownWrite(def.argv)) {
+      if (def.strictReadonly || write !== null) {
         throw new OpError('VALIDATION_ERROR', refusal.message, { hint: refusal.hint });
       }
       warning = execReadOnlyWarning(def.name, fileLabel(alias), refusal.reason);
+    } else if (write !== null) {
+      throw refuseWrite(write.reason);
     }
   }
   if (def.container !== null && !declaredContainers(alias).includes(def.container)) {

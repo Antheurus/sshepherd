@@ -125,6 +125,11 @@ describe('read-only guard', () => {
     'set -euo pipefail; umask 077; df -h',
     "sed -n '1,20p' file",
     'find /var/log -type f -mtime -1',
+    'uniq --skip-fields 1 file',
+    'uniq -cf 2 file',
+    'curl --ssl --cookie session=abc http://127.0.0.1/',
+    'curl -s -- -not-an-option',
+    'journalctl --cursor s=1',
   ];
   test.each(READS)('vouched read: %s', (script) => {
     expect(guardShell(script)).toEqual({ writes: [], unverified: [] });

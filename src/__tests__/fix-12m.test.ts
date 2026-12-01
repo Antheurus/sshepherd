@@ -499,8 +499,6 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
     }
 
     for (const [argv, named] of [
-      [['ionice', '-c3', 'sort', '-o', '/tmp/x', '/etc/hostname'], 'ionice'],
-      [['flock', '/tmp/l', 'gzip', '/tmp/x'], 'flock'],
       [['taskset', '1', 'curl', '-o', '/tmp/x', 'https://example.org/'], 'taskset'],
       [['timeout', '5', 'ionice', 'curl', '-s', 'https://example.org/'], 'ionice'],
       [['/opt/app/bin/report'], '/opt/app/bin/report'],
@@ -516,6 +514,15 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
           await drive([...argv]),
           `runs ${named}, which is not a program sshepherd reads for writers`,
         );
+      });
+    }
+
+    for (const argv of [
+      ['ionice', '-c3', 'sort', '-o', '/tmp/x', '/etc/hostname'],
+      ['flock', '/tmp/l', 'gzip', '/tmp/x'],
+    ]) {
+      test(`a known write behind a wrapper is refused: ${argv.join(' ')}`, async () => {
+        expectVerdict(await drive(argv), false);
       });
     }
 

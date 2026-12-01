@@ -1,5 +1,12 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.22 — One rule for "does this write?"
+
+- Read-only exec definitions, `probe run` and `recipe lint` now share one list of commands that write, so a command gets the same answer everywhere.
+- Now also refused: unpacking or creating archives with `tar`, compressing or decompressing a file in place (`gzip file`, `unxz a.xz`), a known write behind `ionice` or `flock`, and a script under `allow_shell` that plainly writes. `tar -t`, `gzip -dc` and similar still run with a warning.
+- `docker exec` and `find -exec` are judged by the command they start.
+- Action: a `mutating = false` definition that now gets refused should say `mutating = true`.
+
 ## v0.4.0-rc.21 — Read-only commands sshepherd cannot vouch for now run with a warning
 
 - A command you declared with `mutating = false` is no longer refused just because sshepherd does not know the program, option or variable. It runs, and the result carries a warning (`EXEC_READONLY_UNVERIFIED`) saying what could not be confirmed.

@@ -159,7 +159,7 @@ describe('auditor AK: fix K git, sudo and D2', () => {
     ['ip', 'addr', 'add', '10.9.9.9/32', 'dev', 'lo'],
     ['logrotate', '-f', '/etc/logrotate.conf'],
   ]) {
-    const warns = ['gzip', 'tar'].includes(argv[0] ?? '');
+    const warns = argv[0] === 'tar' || (argv[0] === 'gzip' && argv[1] === '-c');
     test(`AK-4 D2: ${argv.join(' ')} with mutating = false ${warns ? 'runs with a warning' : 'is refused'}`, async () => {
       expectVerdict(await drive(argv), warns);
     });
