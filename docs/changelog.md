@@ -1,5 +1,16 @@
 # sshepherd Changelog
 
+## v0.4.0 — The 0.4.0 release is installed
+
+Everything listed under the 0.4.0-rc versions below is now what you run. The changes that can affect something you already do:
+
+- Read-only exec definitions and probes run a command sshepherd cannot vouch for, with a warning. Commands that unmistakably write are refused. `strict_readonly = true` on a definition refuses anything unconfirmed.
+- `--dry-run` never runs anything. ACTION: `db exec --dry-run` no longer rehearses SQL; use `db exec ... --rollback --yes`.
+- A `healthcheck` or `http-probe` step no longer skips the steps behind it. ACTION: recipes with steps after a healthcheck now run those steps; check they are safe to run, and whether earlier deploys missed them.
+- A damaged run history stops `deploy` with `RUN_STATE_CORRUPT`. ACTION: restore the named file, or move it aside.
+- Two recipe files using one name are refused (`RECIPE_NAME_CONFLICT`). ACTION: give one of them its own `name`.
+- A guard for Claude Code now refuses raw `ssh` calls that would read a secret, pass a literal password or switch the host key check off, and names the sshepherd command to use instead. ACTION: run `sshepherd hosts trust <alias>` once for a server you reach with `StrictHostKeyChecking=no`.
+
 ## v0.4.0-rc.33 — A rollback can no longer pick up another recipe's images
 
 - Each recipe now keeps its own run history, even when two names differ only in punctuation or capitals.
