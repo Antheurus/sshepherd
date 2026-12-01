@@ -1,5 +1,11 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.32 — A mistyped command can no longer run by accident
+
+- A command with an extra word is now refused before anything touches the server. This includes `--dry-run` typed after `--`, which used to run the change for real.
+- A read-only command definition that edits files with `perl -i` is now refused, like `sed -i`.
+- Asking to run migrations on a recipe that has none now says so plainly.
+
 ## v0.4.0-rc.31 — A shorter guide that starts from what you want to do
 
 - The skill guide now opens with a list of every command beside the task it is for, and is a third of its former length.

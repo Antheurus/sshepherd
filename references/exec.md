@@ -452,7 +452,7 @@ A **known write is refused either way** (`VALIDATION_ERROR`), alone, behind a wr
   `useradd` `userdel` `usermod` `groupadd` `groupdel` `passwd` `chpasswd` `mkfs*` `mkswap` `swapon`
   `swapoff` `rsync` `scp`;
 - in a script, a redirection into anything but `/dev/null`, stdout or stderr;
-- `sed -i` and a script with `w`/`W`/`e`; `sort -o`/`--compress-program`; a second `uniq` operand;
+- `perl -i` (also in a cluster, `-pi`; any other `perl` runs with the warning); `sed -i` and a script with `w`/`W`/`e`; `sort -o`/`--compress-program`; a second `uniq` operand;
   `find -delete`/`-fprint*`/`-fls`;
 - `tar` that unpacks (except with `-O`) or creates or edits an archive file, and `--index-file`;
   `gzip`, `bzip2`, `xz`, `zstd` and their `un*` names given a file without `-c`, `-l` or `-t`;

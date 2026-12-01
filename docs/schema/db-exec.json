@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "sshepherd/db-exec",
   "title": "sshepherd db exec",
-  "description": "Governed SQL writes from a local file: one transaction as the target's write_role, per-statement row counts; --rollback rehearses it; DDL needs --allow-ddl.",
+  "description": "Governed SQL writes from a local file: one transaction as the target's write_role, per-statement row counts; --rollback runs it for real and then rolls back (not a simulation); DDL needs --allow-ddl.",
   "x-sshepherd": {
     "group": "db",
     "action": "exec",

@@ -283,7 +283,29 @@ function mapArgsToCtx(
       args[argSpec.name] = BOOLEAN_FLAG_NAMES.has(argSpec.name) ? raw !== 'false' : raw;
     }
   }
+  const surplus = positionals.slice(posIndex);
+  if (surplus.length > 0) {
+    throw new SurplusArgsError(op, surplus);
+  }
   return args;
+}
+
+/** A word no arg takes. Dropping it would run an op the caller did not ask for: a `--dry-run`
+ *  typed after `--` is a positional, not the flag. */
+class SurplusArgsError extends OpError {
+  constructor(op: OpSpec, surplus: string[]) {
+    const flagLike = surplus.find((word) => word === '--dry-run' || word === '--yes');
+    super(
+      'INVALID_ARGS',
+      `unexpected argument ${surplus.map((word) => `'${word}'`).join(', ')} for '${op.group} ${op.name}'`,
+      {
+        ...(flagLike !== undefined && {
+          hint: `Flags after -- are arguments; put ${flagLike} before --.`,
+        }),
+        next: `sshepherd ${op.group} ${op.name} --help`,
+      },
+    );
+  }
 }
 
 /**
@@ -442,7 +464,7 @@ function formatTopHelp(): string {
     '',
     'Groups:',
     ...GROUPS.map((group) => `  ${group}`),
-    '  setup             human-only — writes local config, see `sshepherd setup --help`',
+    '  setup             writes local config; agent-invocable except the credential entry of `setup ssh-alias install`',
     '  doctor            report drift: installed vs built binary, SKILL.md vs registry, db targets without a read-only role',
     '  doctor hosts      ssh aliases whose server still accepts password login (names only)',
     '',
@@ -624,7 +646,16 @@ export async function run(argv: string[], baseDeps: ExecuteDeps = {}): Promise<v
   rejectUnknownFlags(op, flags);
   applyConfigPutFromFlag(group, action, flags);
   packParamFlags(group, flags);
-  const ctx = resolveContext(group, action, op, positionals, flags);
+  let ctx: OpContext;
+  try {
+    ctx = resolveContext(group, action, op, positionals, flags);
+  } catch (err) {
+    if (!(err instanceof SurplusArgsError)) {
+      throw err;
+    }
+    printFailure(argv, err);
+    return;
+  }
   // The flag reaches executeOp for every op, declared or not, so none can drop it and run.
   if (hasFlag(flags, 'dry-run')) {
     ctx.args['dry-run'] = true;

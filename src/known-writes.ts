@@ -368,6 +368,31 @@ function judgeSed(args: readonly string[]): Finding {
   return prints ? {} : { unverified: 'sed (a script can write files)' };
 }
 
+/** perl reads switches until the first plain word; `-i` in a cluster (`-pi`, `-i.bak`) edits the
+ *  files in place, unless an earlier letter took the rest of the cluster as its value. */
+function judgePerl(args: readonly string[]): Finding {
+  for (let at = 0; at < args.length; at += 1) {
+    const item = args[at] ?? '';
+    if (item === '--' || item === '-' || !item.startsWith('-')) {
+      break;
+    }
+    const letters = item.startsWith('--') ? '' : item.slice(1);
+    for (const [position, letter] of [...letters].entries()) {
+      if (letter === 'i') {
+        return { write: '-i, which edits files in place' };
+      }
+      if ('eEIMm'.includes(letter)) {
+        at += position === letters.length - 1 ? 1 : 0;
+        break;
+      }
+      if ('CdDFVx'.includes(letter)) {
+        break;
+      }
+    }
+  }
+  return { unverified: 'perl' };
+}
+
 const CURL_SEND = ['data', 'data-ascii', 'data-binary', 'data-raw', 'data-urlencode'];
 const CURL_SENDS = [...CURL_SEND, 'form', 'form-string', 'json', 'upload-file'];
 const CURL_TO_FILE = [
@@ -839,6 +864,7 @@ export const KNOWN_WRITE_FORMS: Readonly<Record<string, WriteForm>> = {
   pm2: { verbs: PM2 },
   supervisorctl: { verbs: SUPERVISOR },
   sed: { judge: judgeSed },
+  perl: { judge: judgePerl },
   sort: {
     judge: (args) =>
       when(

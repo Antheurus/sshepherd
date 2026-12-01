@@ -1442,7 +1442,9 @@ export function buildMigrateScript(
 ): string {
   const migrateSteps = steps.filter((step): step is MigrateStep => step.kind === 'migrate');
   if (migrateSteps.length === 0) {
-    throw new Error('recipe has no migrate steps');
+    throw new OpError('VALIDATION_ERROR', 'recipe has no migrate steps', {
+      hint: 'Add a step with kind = "migrate" to the recipe, or run deploy run instead.',
+    });
   }
   return buildRunScript(migrateSteps, workdir, PLAN_RUN, pathChecks, options);
 }

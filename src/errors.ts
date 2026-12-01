@@ -142,7 +142,7 @@ const GUIDANCE: Record<SshErrorCode, Guidance> = {
     retryable: false,
   },
   DDL_REFUSED: {
-    hint: 'Nothing ran. Once a human has approved the schema change, run the same command again with --allow-ddl; review it first with --dry-run --allow-ddl.',
+    hint: 'Nothing ran. Once a human has approved the schema change, run the same command again with --allow-ddl; --dry-run --allow-ddl only shows the plan and runs no SQL, so review the file itself first.',
     retryable: false,
   },
   LOCK_HELD: {

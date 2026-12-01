@@ -81,6 +81,14 @@ const WRITES: Record<string, Example[]> = {
   pm2: runs('pm2 restart all'),
   supervisorctl: runs('supervisorctl restart all'),
   sed: [run('sed -i s/a/b/ /tmp/f'), run('sed --in-place s/a/b/ f'), run('sed -n w/tmp/o f')],
+  perl: runs(
+    'perl -i -pe s/a/b/ /tmp/f',
+    'perl -pi -e s/a/b/ /tmp/f',
+    'perl -pi.bak -e s/a/b/ f',
+    'perl -0777pi -e s/a/b/ f',
+    'perl -w -I lib -i -e s/a/b/ f',
+    'perl -e s/a/b/ -i f',
+  ),
   sort: runs('sort -o /tmp/o f', 'sort --output=/tmp/o f'),
   uniq: runs('uniq in out'),
   find: runs('find /tmp -delete', 'find . -fprint /tmp/o', 'find . -exec rm {} +'),
@@ -174,6 +182,11 @@ const NOT_WRITES: string[] = [
   'function f { (( 2 > 1 )); }; f',
   'uniq -f 1 /etc/hostname',
   'uniq -s 3 /etc/hostname',
+  "perl -ne 'print if /x/' /etc/hostname",
+  "perl -e 'print 1'",
+  'perl -Ilib -MData::Dumper -e 1',
+  'perl script.pl -i',
+  'perl -e 1 -- -i',
 ];
 
 const shellOf = (example: Example): string =>

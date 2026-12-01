@@ -851,7 +851,7 @@ function downloadBytes(
  *  zero-knowledge boundary for `files download`. Earlier versions inlined the whole file
  *  as `content_base64` in the JSON envelope (the caller's tool-result/context), which
  *  defeated `files cat`'s masking for any file downloaded this way, `.env`-shaped or not
- *  (see SKILL.md Gotchas #10). Base64 still transits the ssh channel and briefly lives in
+ *  (see references/incidents.md §10). Base64 still transits the ssh channel and briefly lives in
  *  this process's memory to decode — that's the same local-process exposure `files cat`
  *  already has before masking runs, not a new one; the fix is that raw content never
  *  crosses back into the envelope that reaches the agent. */

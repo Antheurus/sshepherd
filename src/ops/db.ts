@@ -1172,7 +1172,7 @@ const dbExec: OpSpec<DbExecResult> = {
   group: 'db',
   name: 'exec',
   summary:
-    "Governed SQL writes from a local file: one transaction as the target's write_role, per-statement row counts; --rollback rehearses it; DDL needs --allow-ddl.",
+    "Governed SQL writes from a local file: one transaction as the target's write_role, per-statement row counts; --rollback runs it for real and then rolls back (not a simulation); DDL needs --allow-ddl.",
   args: [
     arg(
       'target',

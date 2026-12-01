@@ -90,7 +90,8 @@ function argvFor(op: OpSpec): string[] {
   const argv = [op.group, op.name];
   const positionals = op.args.filter((spec) => spec.kind === 'positional');
   const first = positionals[0];
-  if (first === undefined || first.name !== 'target') {
+  // db and deploy ops name a pg-target or recipe where the others name an alias.
+  if (first === undefined || !['target', 'recipe', 'id'].includes(first.name)) {
     argv.push(ALIAS);
   }
   for (const spec of positionals) {
