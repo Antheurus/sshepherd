@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
+import { MAX_INCLUDE_DEPTH } from '../limits.ts';
 
 /**
  * Parses `Host` stanzas out of an OpenSSH client config for `hosts list`. Returns ALIAS
@@ -13,9 +14,6 @@ import { dirname, isAbsolute, join } from 'node:path';
 const HOST_LINE_PATTERN = /^Host\s+(.+)$/i;
 const MATCH_LINE_PATTERN = /^Match(\s|=)/i;
 const INCLUDE_LINE_PATTERN = /^Include(?:\s*=\s*|\s+)(.+)$/i;
-
-/** OpenSSH's own nesting limit for `Include` (READCONF_MAX_DEPTH). */
-const MAX_INCLUDE_DEPTH = 16;
 
 function isWildcardPattern(token: string): boolean {
   return token.includes('*') || token.includes('?') || token.startsWith('!');

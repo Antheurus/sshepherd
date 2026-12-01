@@ -28,8 +28,6 @@ import {
   DEPLOY_GC_REMOTE_TIMEOUT_SEC,
   DEPLOY_LIST_MAX_FILES,
   DEPLOY_LOG_TAIL_READ_BYTES,
-  DEPLOY_TAIL_STDERR_MAX_BYTES,
-  DEPLOY_TAIL_STDERR_MAX_LINES,
   DEPLOY_TIMEOUT_SEC,
   DEPLOY_WAIT_DEFAULT_TIMEOUT_SEC,
   DEPLOY_WAIT_POLL_INTERVAL_SEC,
@@ -56,6 +54,7 @@ import {
 } from '../op-args.ts';
 import { shellJoin, shq } from '../quote.ts';
 import {
+  assertOwnRecipeName,
   assertPinnedFiles,
   BUILD_EXIT_MARKER,
   bindRecipe,
@@ -63,8 +62,10 @@ import {
   buildRollbackCommand,
   buildRunScript,
   type DeployPlan,
+  declaredName,
   deployStageDir,
   type EnvCheckStep,
+  HOST_RUNS_DIR,
   type HostStep,
   type HttpStep,
   isHostStep,
@@ -74,9 +75,12 @@ import {
   parseFailedStepMarker,
   planRecipe,
   type Recipe,
+  type RecipeSource,
   type RecipeStep,
   type RunInfo,
+  recipeFileEntries,
   recipeNeedsRuntime,
+  recipeSources,
   runStateDir,
   type SqlStep,
   STEP_FAILURE_MARKER,
@@ -104,8 +108,8 @@ import {
   stripStepMarkers,
 } from '../runs.ts';
 import { maskPemBodyChunks, maskPemLines, scrub } from '../scrub.ts';
+import { stderrTail } from '../stderr-tail.ts';
 import { buildDbOpContext } from '../targets.ts';
-import { parseTomlFile } from '../toml-parse.ts';
 import { run, type TransportDeps } from '../transport.ts';
 import {
   type AuditExtra,
@@ -152,23 +156,9 @@ const PARAM_ARG = arg(
   'name=value for a format-2 recipe param, repeatable; a list param takes comma-separated items.',
 );
 
-/** The last lines of a failed run's stderr: masked first, then cut at a line (or word) boundary so
- *  a cut cannot split a `KEY=value` pair. The envelope's scrub pass runs over it again. */
+/** A failed run's stderr, masked here because the tail is cut before the envelope's scrub pass. */
 function tailStderr(stderr: string): string {
-  const masked = scrub({ stderr }, { maskAddresses: false, maskEnvBlocks: true }).value.stderr;
-  const lines = masked.trimEnd().split('\n').slice(-DEPLOY_TAIL_STDERR_MAX_LINES);
-  while (lines.length > 1 && Buffer.byteLength(lines.join('\n')) > DEPLOY_TAIL_STDERR_MAX_BYTES) {
-    lines.shift();
-  }
-  const tail = lines.join('\n');
-  const bytes = Buffer.from(tail, 'utf8');
-  if (bytes.length <= DEPLOY_TAIL_STDERR_MAX_BYTES) {
-    return tail;
-  }
-  return bytes
-    .subarray(bytes.length - DEPLOY_TAIL_STDERR_MAX_BYTES)
-    .toString('utf8')
-    .replace(/^\S*\s/, '');
+  return stderrTail(scrub({ stderr }, { maskAddresses: false, maskEnvBlocks: true }).value.stderr);
 }
 
 /** Attributes a `COMMAND_FAILED` deploy/migrate failure to the step that actually failed,
@@ -1053,6 +1043,7 @@ const deployRun: OpSpec<DeployPlan | Record<string, unknown>> = {
   maskEnvBlocks: true,
   output: 'raw',
   buildRemote: (ctx) => {
+    assertOwnRecipeName(loadRecipeFromCtx(ctx).name);
     if (optBool(ctx, 'dry-run', false) || optBool(ctx, 'detach', false)) {
       return null;
     }
@@ -1092,6 +1083,7 @@ const deployRun: OpSpec<DeployPlan | Record<string, unknown>> = {
   ownDryRun: true,
   auditFields: (ctx) => stepFileHashes(ctx),
   plan: (ctx) => {
+    assertOwnRecipeName(loadRecipeFromCtx(ctx).name);
     const { recipe: bound, resume } = runContext(ctx, false);
     const recipe = resolveHostSteps(bound, PLAN_RUN).recipe;
     return {
@@ -1154,7 +1146,8 @@ const errSentinel = (attempt: string): string => `__SSHEPHERD_ERR_${attempt}__`;
 /** Polls the detached run on the host until its log ends with the exit marker, its process is gone,
  *  or the deadline; then prints its status markers and the end of its output and stderr. */
 function waitRunScript(ctx: OpContext): string {
-  const { entry, attempt } = detachedRun(ctx);
+  const { recipe, entry, attempt } = detachedRun(ctx);
+  assertOwnRecipeName(recipe);
   const file = `f=${runStateDir(entry.run_id)}"/detach-"${shq(attempt)}`;
   const check = [
     file,
@@ -1430,6 +1423,7 @@ function snapshotRollbackScript(recipe: Recipe, records: SnapshotRecord[]): stri
  *  when the alias has none. */
 function rollbackCommand(ctx: OpContext): { command: string; records: SnapshotRecord[] } {
   const recipe = loadRecipeFromCtx(ctx);
+  assertOwnRecipeName(recipe.name);
   const records = rollbackSnapshots(recipe.name, ctx.alias, optStrOrNull(ctx, 'run'));
   return {
     command:
@@ -1478,9 +1472,16 @@ const deployRollback: OpSpec<Record<string, unknown>> = {
       .filter((line) => !line.startsWith(`${ROLLBACK_MARKER} `))
       .join('\n')
       .trim();
-    return restored.length === 0
-      ? { output }
-      : { output, run_id: rollbackCommand(ctx).records[0]?.run_id, restored };
+    if (restored.length === 0) {
+      return { output };
+    }
+    // read straight from the state: a clash that appeared during the run must not lose the report
+    const records = rollbackSnapshots(
+      loadRecipeFromCtx(ctx).name,
+      ctx.alias,
+      optStrOrNull(ctx, 'run'),
+    );
+    return { output, run_id: records[0]?.run_id, restored };
   },
   plan: (ctx) => ({
     remote_command: rollbackCommand(ctx).command,
@@ -1584,48 +1585,23 @@ interface ListedRecipe {
   unreadable?: true;
 }
 
-/** `SSHEPHERD_RECIPES_DIR` (a copy under review) replaces both places a name resolves from. */
-function recipesDirs(): Array<{ dir: string; source: ListedRecipe['source']; pattern: RegExp }> {
+/** The places `list` and `gc` read; unlike a deploy, they follow `SSHEPHERD_RECIPES_DIR`. */
+function listedSources(): RecipeSource[] {
   const override = process.env.SSHEPHERD_RECIPES_DIR;
-  if (override) {
-    if (!existsSync(override)) {
-      throw new OpError('VALIDATION_ERROR', 'SSHEPHERD_RECIPES_DIR does not exist', {
-        hint: 'Point SSHEPHERD_RECIPES_DIR at a directory of recipe .toml files, or unset it.',
-      });
-    }
-    return [{ dir: override, source: 'user', pattern: /^(.+)\.toml$/ }];
+  if (override && !existsSync(override)) {
+    throw new OpError('VALIDATION_ERROR', 'SSHEPHERD_RECIPES_DIR does not exist', {
+      hint: 'Point SSHEPHERD_RECIPES_DIR at a directory of recipe .toml files, or unset it.',
+    });
   }
-  return [
-    { dir: join(process.cwd(), '.sshepherd'), source: 'repo', pattern: /^deploy\.(.+)\.toml$/ },
-    {
-      dir: join(configDir(), 'recipes'),
-      source: 'user',
-      pattern: /^(.+)\.toml$/,
-    },
-  ];
+  return recipeSources(override);
 }
 
 function userRecipesDir(): string {
-  return recipesDirs().find((entry) => entry.source === 'user')?.dir as string;
-}
-
-/** The name a recipe records its runs under (`''`: the file's); null when it is not TOML. */
-function declaredName(path: string): string | null {
-  try {
-    const parsed = parseTomlFile(readFileSync(path, 'utf8'), 'recipe', '');
-    return typeof parsed.name === 'string' ? parsed.name : '';
-  } catch {
-    return null;
-  }
+  return listedSources().find((entry) => entry.source === 'user')?.dir as string;
 }
 
 function listRecipes(olderThanDays: number): ListedRecipe[] {
-  const found = recipesDirs().flatMap(({ dir, source, pattern }) =>
-    (existsSync(dir) ? readdirSync(dir).sort() : []).flatMap((file) => {
-      const stem = pattern.exec(file)?.[1];
-      return stem === undefined ? [] : [{ dir, source, file, stem }];
-    }),
-  );
+  const found = recipeFileEntries(listedSources());
   if (found.length > DEPLOY_LIST_MAX_FILES) {
     throw new OpError(
       'VALIDATION_ERROR',
@@ -1715,7 +1691,7 @@ const deployList: OpSpec<Record<string, unknown>> = {
  *  Only a real directory named like a run id is looked at, and one `find` cannot read is kept. */
 function pruneRunsScript(days: number, apply: boolean): string {
   const lines = [
-    'r="$HOME/.local/state/sshepherd/runs"; n=0',
+    `r="${HOST_RUNS_DIR}"; n=0`,
     'for d in "$r"/*; do',
     '  [ -d "$d" ] && [ ! -L "$d" ] || continue',
     `  b=\${d##*/}`,

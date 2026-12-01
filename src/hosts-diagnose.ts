@@ -6,6 +6,7 @@ import {
   DIAGNOSE_MASTER_CHECK_TIMEOUT_SEC,
   DIAGNOSE_SSH_TIMEOUT_SEC,
   DIAGNOSE_STAGE_TIMEOUT_SEC,
+  SSH_CONFIG_PROBE_MS,
 } from './limits.ts';
 import {
   classify,
@@ -40,7 +41,6 @@ export interface DiagnoseResult {
 const ECHO_TOKEN = 'sshepherd-ok';
 const STAGE_MS = DIAGNOSE_STAGE_TIMEOUT_SEC * 1_000;
 const SSH_BANNER = 'SSH-';
-const SSH_CONFIG_PROBE_MS = 5_000;
 
 const LIKELY_CAUSE: Record<DiagnoseStageName, string> = {
   master: 'control-master-stale',

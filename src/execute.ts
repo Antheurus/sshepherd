@@ -14,6 +14,7 @@ import {
   MAX_PARTIAL_STDOUT_CHARS,
   MAX_STDOUT_BYTES,
   MAX_TIMEOUT_SEC,
+  RECOUNT_MAX_ROUNDS,
 } from './limits.ts';
 import { RemoteLock } from './lock.ts';
 import { assertOpPositionals, optBool } from './op-args.ts';
@@ -42,6 +43,7 @@ import {
   scrub,
 } from './scrub.ts';
 import { defaultSshConfigPath } from './setup-ssh-alias.ts';
+import { stderrTail } from './stderr-tail.ts';
 import { run, type TransportDeps } from './transport.ts';
 import {
   type Envelope,
@@ -98,22 +100,6 @@ function capPartialStdout(envelope: Envelope<unknown>): Envelope<unknown> {
     ...envelope,
     data: { ...data, partial_stdout: stdout.slice(0, MAX_PARTIAL_STDOUT_CHARS) },
   };
-}
-
-/** `error.stderr_tail` is the last 20 lines of a failed command's stderr, then at most its last
- *  2 KiB: enough for the error and its context lines, never a dump of a chatty command. */
-const STDERR_TAIL_MAX_LINES = 20;
-const STDERR_TAIL_MAX_BYTES = 2_048;
-
-/** Cut after scrubbing, so a cut can never split a `KEY=value` pair into an unrecognised one. */
-function stderrTail(scrubbedStderr: string): string {
-  const lines = scrubbedStderr.trimEnd().split('\n');
-  const tail = lines.slice(-STDERR_TAIL_MAX_LINES).join('\n');
-  const bytes = Buffer.from(tail, 'utf8');
-  if (bytes.length <= STDERR_TAIL_MAX_BYTES) {
-    return tail;
-  }
-  return bytes.subarray(bytes.length - STDERR_TAIL_MAX_BYTES).toString('utf8');
 }
 
 /** Keys a `--reveal` named (already cleared by `enforceAllowlist`), the alias's own extra
@@ -280,10 +266,6 @@ function auditFor(
     deps.auditLogPath ? { logPath: deps.auditLogPath } : undefined,
   );
 }
-
-/** Rounds of cap-then-recount: a recount moves the size by a few bytes, so a re-cap settles it in
- *  a round or two; the bound only stops a pathological value from looping. */
-const RECOUNT_MAX_ROUNDS = 4;
 
 /** The line cap, `--fields`, `--limit`, then `--max-bytes`, in that order, on the scrubbed
  *  envelope: the cap measures what the caller selected, and runs last so it cannot cut ahead of

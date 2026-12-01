@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { configDir } from '../config-dir.ts';
 import { describeError } from '../errors.ts';
@@ -14,9 +14,13 @@ import { arg, optBool, optStrOrNull, reqStr } from '../op-args.ts';
 import { type MigrateReport, migrateConfig } from '../recipe-migrate.ts';
 import {
   buildRunScript,
+  clashMessage,
   loadRecipe,
   type Recipe,
   type RecipeStep,
+  recipeFileEntries,
+  recipeNameClashes,
+  recipeSources,
   resolveRecipePath,
 } from '../recipes.ts';
 import { scrub } from '../scrub.ts';
@@ -56,31 +60,33 @@ interface RecipeFile {
  *  two places `deploy` resolves a name from. */
 function recipeFiles(): RecipeFile[] {
   const override = process.env.SSHEPHERD_RECIPES_DIR;
-  const sources =
-    override && override.length > 0
-      ? [{ dir: override, pattern: /^(.+)\.toml$/ }]
-      : [
-          { dir: join(process.cwd(), '.sshepherd'), pattern: /^deploy\.(.+)\.toml$/ },
-          { dir: join(configDir(), 'recipes'), pattern: /^(.+)\.toml$/ },
-        ];
+  if (override && !existsSync(override)) {
+    throw new OpError('VALIDATION_ERROR', 'SSHEPHERD_RECIPES_DIR does not exist', {
+      hint: 'Point SSHEPHERD_RECIPES_DIR at a directory of recipe .toml files, or unset it.',
+    });
+  }
   const files = new Map<string, string>();
-  for (const { dir, pattern } of sources) {
-    if (!existsSync(dir)) {
-      if (override) {
-        throw new OpError('VALIDATION_ERROR', 'SSHEPHERD_RECIPES_DIR does not exist', {
-          hint: 'Point SSHEPHERD_RECIPES_DIR at a directory of recipe .toml files, or unset it.',
-        });
-      }
-      continue;
-    }
-    for (const file of readdirSync(dir).sort()) {
-      const name = pattern.exec(file)?.[1];
-      if (name !== undefined && !files.has(name)) {
-        files.set(name, join(dir, file));
-      }
+  for (const { dir, file, stem } of recipeFileEntries(recipeSources(override))) {
+    if (!files.has(stem)) {
+      files.set(stem, join(dir, file));
     }
   }
   return [...files].map(([name, path]) => ({ name, path }));
+}
+
+/** `duplicate-name`: files that would share one run history. A single-recipe lint reports only the
+ *  clash its file is part of. */
+function nameClashes(files: RecipeFile[], all: boolean): LintFinding[] {
+  const sources = recipeSources(process.env.SSHEPHERD_RECIPES_DIR);
+  const linted = new Set(files.map((file) => realpathSync(file.path)));
+  return [...recipeNameClashes(sources)]
+    .filter(([, paths]) => all || paths.some((path) => linted.has(realpathSync(path))))
+    .map(([name, paths]) => ({
+      recipe: name,
+      severity: 'error' as const,
+      rule: 'duplicate-name',
+      message: clashMessage(name, paths),
+    }));
 }
 
 function selectFiles(name: string | null, all: boolean): RecipeFile[] {
@@ -290,7 +296,10 @@ export function lintFile(file: RecipeFile, allowed: Record<string, string[]>[]):
 export function lintRecipes(name: string | null, all: boolean): LintReport {
   const files = selectFiles(name, all);
   const allowed = [loadFilesAllowlist(), loadConfigAllowlist()];
-  const findings = files.flatMap((file) => lintFile(file, allowed));
+  const findings = [
+    ...files.flatMap((file) => lintFile(file, allowed)),
+    ...nameClashes(files, all),
+  ];
   findings.sort((a, b) => Number(a.severity === 'warning') - Number(b.severity === 'warning'));
   const byRule = new Map<string, number>();
   for (const finding of findings) {

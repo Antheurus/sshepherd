@@ -1,9 +1,13 @@
 import type { PortMapping } from './parsers/docker-ports.ts';
 import { type ArgSpec, type OpContext, OpError } from './types.ts';
 
-export { DEFAULT_TIMEOUT_SEC, FILE_TIMEOUT_SEC, LOG_TIMEOUT_SEC } from './limits.ts';
+export {
+  DEFAULT_TIMEOUT_SEC,
+  FILE_CAT_MAX_BYTES,
+  FILE_TIMEOUT_SEC,
+  LOG_TIMEOUT_SEC,
+} from './limits.ts';
 export const DEFAULT_LOG_TAIL = 200;
-export const FILE_CAT_MAX_BYTES = 1_048_576; // 1 MiB
 
 // ---------------------------------------------------------------------------
 // Arg helpers — every buildRemote/shape reads args through these so a missing

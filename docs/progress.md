@@ -1,5 +1,11 @@
 # sshepherd Progress
 
+## Session — 2026-12-01 — v0.4.0-rc.33 (fix cross-phase)
+
+Cleared the cross-phase audit. Run state was keyed by the recipe name after a lossy sanitiser, so `web@prod` and `web_prod`, or a copied file keeping its `name`, shared one history and `deploy rollback` could restore the other recipe's images. The state file name is now the exact name with every character outside `[a-z0-9._-]` as `%XX` (uppercase included, for case-insensitive disks; over 200 characters: prefix plus sha256), and a file naming another recipe is `RUN_STATE_CORRUPT`. A name used by two recipe files is the new `RECIPE_NAME_CONFLICT` on `deploy run`/`rollback`/`wait` (both files listed) and a `duplicate-name` lint error; this includes a `.sshepherd/` recipe and a user recipe of the same name, which share one history. The recipe source directories now have one owner in `recipes.ts`; the stderr tail is one function (`src/stderr-tail.ts`) that never cuts through a mask or a multi-byte character; 16 limits moved into `limits.ts` unchanged; the host runs path is one constant; real alias names left two design docs. package.json 0.4.0-rc.33. Not deployed.
+
+---
+
 ## Session — 2026-12-01 — v0.4.0-rc.32 (fix final-audit)
 
 Cleared the final audit finding: a `--dry-run` typed after `--` became a positional, `mapArgsToCtx` silently dropped surplus positionals, and the op ran. The mapper now refuses any positional no arg takes (`INVALID_ARGS`, exit 2, before ssh), so every group convention is covered at one point; a literal `--dry-run`/`--yes` gets a hint to move it before `--`. No registry op takes a variadic tail. `perl -i` (also clustered: `-pi`, `-0777pi`, `-i.bak`) joins `sed -i` as a known write; other perl calls stay a warning. `deploy migrate` on a recipe without migrate steps is `VALIDATION_ERROR` instead of `INTERNAL_ERROR`. Stale text fixed: top help on `setup`, the `db exec` summary, the `DDL_REFUSED` hint, a comment citing SKILL.md. package.json 0.4.0-rc.32. The `audit-14a` dry-run test had been passing `deploy rollback <alias> <recipe>`, silently dropped before; its argv builder is fixed and `docs/schema/db-exec.json` regenerated. Verified: check exit 0, full suite 3782 pass / 1 opt-in skip / 0 fail, canary-leak 13/0 skip, `just smoke` 156/0, fixture drive on debian and alpine. Not deployed or installed.

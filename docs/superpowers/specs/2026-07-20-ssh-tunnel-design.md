@@ -34,7 +34,7 @@ runtime state instead of config — state lives in `~/.local/state/sshepherd/tun
 ```json
 {
   "id": "t-a1b2c3",
-  "alias": "otomasiaja-server3",
+  "alias": "web-01",
   "kind": "local",
   "localPort": 54217,
   "remoteTarget": "localhost:5432",

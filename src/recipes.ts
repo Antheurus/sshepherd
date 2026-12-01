@@ -320,29 +320,99 @@ export function resolveRecipePath(name: string): string {
   return join(configDir(), 'recipes', `${name}.toml`);
 }
 
-/** Recipe names that resolve today: `.sshepherd/deploy.<name>.toml` in the working directory
- *  and `<name>.toml` in the user recipes directory — what a misspelt name is compared against. */
-function listRecipeNames(): string[] {
-  const names: string[] = [];
-  const sources: Array<{ dir: string; pattern: RegExp }> = [
-    { dir: join(process.cwd(), '.sshepherd'), pattern: /^deploy\.(.+)\.toml$/ },
-    { dir: join(configDir(), 'recipes'), pattern: /^(.+)\.toml$/ },
-  ];
-  for (const { dir, pattern } of sources) {
-    let files: string[] = [];
-    try {
-      files = readdirSync(dir);
-    } catch {
-      // a missing recipes directory just means no candidates from it
-    }
-    for (const file of files) {
-      const name = pattern.exec(file)?.[1];
-      if (name !== undefined) {
-        names.push(name);
-      }
-    }
+export interface RecipeSource {
+  dir: string;
+  /** `repo`: `.sshepherd/` of the working directory; `user`: the recipes directory. */
+  source: 'repo' | 'user';
+  /** Its first group is the name the file is looked up by. */
+  pattern: RegExp;
+}
+
+/** Where a recipe name resolves from, in the order it resolves; `override` (a copy under review,
+ *  `SSHEPHERD_RECIPES_DIR`) replaces both places. */
+export function recipeSources(override?: string): RecipeSource[] {
+  if (override) {
+    return [{ dir: override, source: 'user', pattern: /^(.+)\.toml$/ }];
   }
-  return names;
+  return [
+    { dir: join(process.cwd(), '.sshepherd'), source: 'repo', pattern: /^deploy\.(.+)\.toml$/ },
+    { dir: join(configDir(), 'recipes'), source: 'user', pattern: /^(.+)\.toml$/ },
+  ];
+}
+
+export interface RecipeFileEntry {
+  source: RecipeSource['source'];
+  dir: string;
+  file: string;
+  /** The name the file is looked up by. */
+  stem: string;
+}
+
+/** Every recipe file of those places; a missing directory holds none. */
+export function recipeFileEntries(sources: RecipeSource[] = recipeSources()): RecipeFileEntry[] {
+  return sources.flatMap(({ dir, source, pattern }) =>
+    (existsSync(dir) ? readdirSync(dir).sort() : []).flatMap((file) => {
+      const stem = pattern.exec(file)?.[1];
+      return stem === undefined ? [] : [{ source, dir, file, stem }];
+    }),
+  );
+}
+
+/** The `name` a recipe file declares (`''`: none); null when it cannot be read as TOML. */
+export function declaredName(path: string): string | null {
+  try {
+    const parsed = parseTomlFile(readFileSync(path, 'utf8'), 'recipe', '');
+    return typeof parsed.name === 'string' ? parsed.name : '';
+  } catch {
+    return null;
+  }
+}
+
+/** The names more than one file records its runs under (its declared `name`, else the name it is
+ *  looked up by), each with those files. One file reached by two paths counts once. */
+export function recipeNameClashes(sources?: RecipeSource[]): Map<string, string[]> {
+  const byName = new Map<string, Map<string, string>>();
+  for (const { dir, file, stem } of recipeFileEntries(sources)) {
+    const path = join(dir, file);
+    const declared = declaredName(path);
+    if (declared === null) {
+      continue; // it cannot load, so it records no runs
+    }
+    const name = declared || stem;
+    byName.set(name, (byName.get(name) ?? new Map()).set(realpathSync(path), path));
+  }
+  return new Map(
+    [...byName].flatMap(([name, files]) =>
+      files.size > 1 ? [[name, [...files.values()]] as const] : [],
+    ),
+  );
+}
+
+export function clashMessage(name: string, files: string[]): string {
+  return `recipe name '${name}' is used by ${files.length} files: ${files.join(', ')}`;
+}
+
+/** Refuses an operation on run state two files would share: their histories and snapshots could not
+ *  be told apart. `SSHEPHERD_RECIPE_PATH` names one exact file, so nothing else is in play. */
+export function assertOwnRecipeName(name: string): void {
+  if (process.env.SSHEPHERD_RECIPE_PATH) {
+    return;
+  }
+  const files = recipeNameClashes().get(name);
+  if (files !== undefined) {
+    throw new OpError('RECIPE_NAME_CONFLICT', `${clashMessage(name, files)}; nothing ran`, {
+      hint: 'Give one of the files its own name = "...", or move it out of the recipes directory.',
+    });
+  }
+}
+
+/** Recipe names that resolve today, what a misspelt name is compared against. */
+function listRecipeNames(): string[] {
+  try {
+    return recipeFileEntries().map((entry) => entry.stem);
+  } catch {
+    return []; // an unlistable directory only costs the suggestion
+  }
 }
 
 interface RawStep {
@@ -1056,10 +1126,13 @@ export const STEP_RESULT_MARKER = '__SSHEPHERD_STEP_RESULT__';
 /** The last line of a detached `build` step's log: the build's exit status. */
 export const BUILD_EXIT_MARKER = '__SSHEPHERD_BUILD_EXIT__';
 
+/** Where a run keeps its files on the host: what `deploy run` writes and `deploy gc` prunes. */
+export const HOST_RUNS_DIR = '$HOME/.local/state/sshepherd/runs';
+
 /** Shell text naming this run's directory on the host, where a `build` step writes its log and an
  *  `http` step keeps its cookie jar. */
 export function runStateDir(runId: string): string {
-  return `"$HOME/.local/state/sshepherd/runs/"${shq(runId)}`;
+  return `"${HOST_RUNS_DIR}/"${shq(runId)}`;
 }
 
 /** Prefix of the line the path checks print when a `path-under-workdir` value is refused. */

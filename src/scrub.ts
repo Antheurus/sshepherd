@@ -10,12 +10,18 @@
 
 import {
   ENV_BLOCK_MIN_LINES,
+  MAX_BINARY_SHARE,
   MAX_HOSTNAME_CHARS,
   MAX_IDENTITY_GAP_CHARS,
   MAX_LABEL_HEX_TAIL_CHARS,
   MAX_NESTED_ASSIGNMENT_DEPTH,
+  MAX_PEM_BODY_LINE_CHARS,
   MAX_PEM_LONE_END_SCAN_LINES,
+  MAX_PREFIX_SLACK_CHARS,
   MAX_PSQL_TYPE_NAME_CHARS,
+  MAX_QUOTED_VALUE_CHARS,
+  MAX_SUDO_LINE_CHARS,
+  MAX_URL_PASSWORD_CHARS,
   MIN_BARE_HOSTNAME_CHARS,
   MIN_MASKED_USER_CHARS,
   SCRUB_MAX_JSON_ESCAPE_LEVELS,
@@ -190,11 +196,6 @@ export function isEnvFile(path: string): boolean {
   );
 }
 
-/** How far a quoted value may run looking for its closing quote: an unclosed quote would
- *  otherwise rescan to the end of the text from every such line. 16 KiB holds a PEM key kept
- *  in one env var (a 4096-bit RSA key is ~3.3 KB); a longer quoted value is masked to end of line. */
-const MAX_QUOTED_VALUE_CHARS = 16_384;
-
 /** A value after `=`/`:` at line start: a double-quoted string (may span lines, honours `\"`),
  *  a single-quoted string (may span lines), or the rest of the line plus any `\`-continued lines. */
 const LINE_VALUE = String.raw`"(?:[^"\\]|\\[\s\S]){0,${MAX_QUOTED_VALUE_CHARS}}"|'[^']{0,${MAX_QUOTED_VALUE_CHARS}}'|(?:[^\n]*\\\n)*[^\n]*`;
@@ -350,12 +351,6 @@ const PEM_LABEL = '[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?';
 const HAS_CONTENT = /[^\s*]/;
 const PEM_MARKER = new RegExp(`-----(BEGIN|END) (${PEM_LABEL})-----`, 'g');
 const PEM_BEGIN_MARKER = new RegExp(`-----BEGIN ${PEM_LABEL}-----`, 'g');
-
-/** How far a URL's password may run looking for the last `@` before the host: a bound keeps the
- *  rule linear on a long run with many `scheme://user:` starts and no `@`. 512 chars is far past
- *  any real password in a connection string. The password never runs across another `://` (a URL
- *  in the query string) and never starts with a port (`localhost:3000/api?email=a@b` has no userinfo). */
-const MAX_URL_PASSWORD_CHARS = 512;
 
 /** A query parameter carrying a URL signature (Azure SAS `sig`, S3 `X-Amz-Signature`, CloudFront
  *  `Signature`) — secret in a query string, while a `signature` key elsewhere is usually not. */
@@ -915,10 +910,6 @@ function isHostAfterAt(token: string): boolean {
   return !SYSTEMD_UNIT_SUFFIX.test(head);
 }
 
-/** How far a sudo log line may run from `<user> :` to its `TTY=`/`PWD=`/`COMMAND=` field: sudo's
- *  own line is far shorter, and the bound keeps the lookahead linear. */
-const MAX_SUDO_LINE_CHARS = 512;
-
 /** The alias user. A distinctive one is masked as a whole word everywhere (`ls -l`, `ps`, `/home/x`,
  *  `id`, sudo logs). A `COMMON_USER_NAMES` one only where it names who connects: `user@<host-like>`,
  *  a URL's `://user:`, `-l user`, `User user`, `user=user`, `"user":"user"`, `login: user`, sshd's
@@ -1331,8 +1322,6 @@ function maskEscapedKeyedInline(
  *  a `KEY=value` line. */
 const BASE64_BLOB =
   /(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{16,}(?:\r?\n[A-Za-z0-9+/_-]{2,})*={0,2}(?![A-Za-z0-9+/_=-])/g;
-/** Share of a decoded blob that may be non-text before it counts as binary (a key, a digest). */
-const MAX_BINARY_SHARE = 0.1;
 
 /** Whether a base64 blob decodes to text holding anything the scrubber masks — a secret, the alias
  *  identity, an address the envelope would number: an op that hands back a file base64-encoded must
@@ -1637,13 +1626,6 @@ function opensPemBlock(line: string): boolean {
 }
 
 const prefixShape = (prefix: string): string => prefix.replace(/\d+/g, '0');
-
-/** Longest run a key body line holds: PEM wraps at 64 columns, OpenSSH keys at 70. A longer run
- *  ending a line is something else (a JWT, a minified blob) and is never read as one. */
-const MAX_PEM_BODY_LINE_CHARS = 70;
-/** How far past the END line's own prefix a line's prefix may run and still be compared with it
- *  (a timestamp's digit runs vary in length: Go trims trailing zeros of its nanoseconds). */
-const MAX_PREFIX_SLACK_CHARS = 64;
 
 const isBase64Char = (code: number): boolean =>
   (code >= 65 && code <= 90) ||

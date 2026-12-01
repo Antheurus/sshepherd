@@ -1,5 +1,10 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.33 — A rollback can no longer pick up another recipe's images
+
+- Each recipe now keeps its own run history, even when two names differ only in punctuation or capitals.
+- Two recipe files using one name are refused by `deploy run`, `rollback` and `wait`, and reported by `recipe lint`. Give one of them its own `name`; this also applies to a project copy of a recipe you keep centrally.
+
 ## v0.4.0-rc.32 — A mistyped command can no longer run by accident
 
 - A command with an extra word is now refused before anything touches the server. This includes `--dry-run` typed after `--`, which used to run the change for real.

@@ -1,4 +1,5 @@
 import { describeError } from './errors.ts';
+import { PROFILE_VALUE_MAX_CHARS } from './limits.ts';
 import { optBool } from './op-args.ts';
 import type { ErrorInfo, OpContext, OpSpec } from './types.ts';
 
@@ -143,10 +144,6 @@ export const SETUP_PROFILES: Record<string, Profile> = {
   'files-allowlist scaffold': 'admin',
   'reveal-allowlist scaffold': 'admin',
 };
-
-/** Code points of an unrecognised `SSHEPHERD_PROFILE` echoed back: enough to see the typo, and cut
- *  by code point so an emoji is never split into a lone surrogate a strict JSON parser rejects. */
-const PROFILE_VALUE_MAX_CHARS = 32;
 
 function unknownProfileError(envProfile: string): ErrorInfo {
   return describeError(

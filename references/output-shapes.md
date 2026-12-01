@@ -102,6 +102,7 @@ request itself was refused. Most of these are decided before any ssh; a few need
 | `PROBE_NOT_READ_ONLY` | 2 | a probe holds a known write; nothing ran |
 | `LINT_FINDINGS` | 2 | `recipe lint` found errors; see `data.findings` |
 | `MIGRATE_MISMATCH` | 2 | a migrated probe reads differently from its recipe |
+| `RECIPE_NAME_CONFLICT` | 2 | two recipe files record their runs under one name; `deploy run`/`rollback`/`wait` refuse and `error.message` lists the files. Nothing ran. Give one its own `name`, or move it away |
 | `RUN_STATE_CORRUPT` | 2 | `runs/<recipe>.json` in the state directory cannot be read; `deploy run`/`wait`/`rollback`/`list`/`gc` refuse and leave the file alone, so no history is lost and no rollback takes another route. Restore the file `error.hint` names, or move it aside |
 | `HOST_KEY_FINGERPRINT_MISMATCH` | 2 | `hosts trust --fingerprint` named no key the host presents, while `known_hosts` trusts none yet or already trusts one it presents (a stale key beside it does not change that) |
 | `KNOWN_HOSTS_UNWRITABLE` | 2 | the alias's `known_hosts` is not writable, is `/dev/null` or not a regular file, or the write did not read back; nothing was recorded |

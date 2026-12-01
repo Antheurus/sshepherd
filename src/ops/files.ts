@@ -14,6 +14,7 @@ import {
   DEFAULT_HEAD_LINES,
   DOWNLOAD_MAX_BYTES,
   DOWNLOAD_MAX_STDOUT_BYTES,
+  DOWNLOAD_TIMEOUT_SEC,
   FILES_SYNC_APPLY_TIMEOUT_SEC,
   FILES_SYNC_CALL_MAX_BYTES,
   FILES_SYNC_CHUNK_BYTES,
@@ -58,7 +59,6 @@ import {
 } from '../types.ts';
 import { loadFilesAllowlist, loadScrubExtraPatterns, revealKeysOf } from './config.ts';
 
-const DOWNLOAD_TIMEOUT_SEC = 30;
 /** The size header's number is canonical: no sign, padding or leading zero. */
 const DOWNLOAD_HEADER_OK = /^__OK__:(0|[1-9]\d*)$/;
 const DOWNLOAD_HEADER_TOO_LARGE = /^__TOO_LARGE__:(0|[1-9]\d*)$/;

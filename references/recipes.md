@@ -13,6 +13,11 @@ Two-tier lookup, resolved in `resolveRecipePath`:
    versioned alongside the project it deploys.
 3. `~/.config/sshepherd/recipes/<name>.toml` — a central fallback.
 
+A recipe records its runs under its `name` (without one, the name it is looked up by), so each such
+name belongs to one file across tiers 2 and 3. When two files use one, `recipe lint` reports
+`duplicate-name` and `deploy run`, `rollback` and `wait` refuse with `RECIPE_NAME_CONFLICT`, naming
+both files; rename one or move it away. A copy of a recipe needs its own `name`.
+
 ## Probes and `recipe lint`
 
 A **probe** is a file in this recipe format kept in `~/.config/sshepherd/probes/<name>.toml`
@@ -35,7 +40,7 @@ A **probe** is a file in this recipe format kept in `~/.config/sshepherd/probes/
 `sshepherd recipe lint <name>|--all` reads recipe files (format 1 and 2) and runs nothing.
 `SSHEPHERD_RECIPES_DIR` lints another directory. Errors: `load-error`, `mutates-unset`,
 `mutates-false-writes`, `sql-write-unflagged`, `step-too-long` (over 1,500 characters inline),
-`literal-secret`. Warnings: `hardcoded-sha`, `missing-description`, `no-rollback` (say
+`literal-secret`, `duplicate-name`. Warnings: `hardcoded-sha`, `missing-description`, `no-rollback` (say
 `rollback = "none: <reason>"` above the first table when there is nothing to roll back),
 `workdir-not-allowlisted`. Any error is `LINT_FINDINGS` with exit 2 and `data.findings`; warnings
 alone are exit 0; exit 1 means the lint itself failed.
@@ -294,7 +299,8 @@ A recipe run holds the alias's remote lock, so a second change through that alia
 and runs nothing (see `transport.md`).
 
 Run history and snapshots live on the machine that deployed, in `runs/<recipe>.json` under the state
-directory. When that file cannot be read, `deploy run`, `wait`, `rollback`, `list` and `gc` refuse
+directory (`<recipe>` is the exact name, with characters outside `[a-z0-9._-]` written as `%XX`).
+When that file cannot be read, `deploy run`, `wait`, `rollback`, `list` and `gc` refuse
 with `RUN_STATE_CORRUPT` and leave it untouched. Recover by restoring the file `error.hint` names,
 or by moving it aside: the history starts over, and `rollback` then has no recorded snapshot (it
 runs the `[rollback]` block or refuses).

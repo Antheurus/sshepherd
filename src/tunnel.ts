@@ -12,6 +12,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   CONNECT_TIMEOUT_SEC,
+  FORWARD_POLL_MS,
   TUNNEL_OPEN_WAIT_SEC,
   TUNNEL_SERVER_ALIVE_COUNT_MAX,
   TUNNEL_SERVER_ALIVE_INTERVAL_SEC,
@@ -150,7 +151,6 @@ const TUNNEL_SSH_ARGS = [
  *  the remote forward. A refused one exits instead (`ExitOnForwardFailure`), however slow the link. */
 const FORWARD_READY_LINE =
   /^debug1: (?:Local forwarding listening on |remote forward success for: )/m;
-const FORWARD_POLL_MS = 100;
 
 /** Waits for the tunnel's ssh to say its forward is up (`FORWARD_READY_LINE`), or to exit, within
  *  `TUNNEL_OPEN_WAIT_SEC`. Returns null when the forward is up, else the error its stderr classifies

@@ -1,4 +1,4 @@
-const MAX_SUGGESTIONS = 3;
+import { MAX_SUGGESTIONS } from './limits.ts';
 
 function editDistance(a: string, b: string): number {
   let previous = Array.from({ length: b.length + 1 }, (_, index) => index);

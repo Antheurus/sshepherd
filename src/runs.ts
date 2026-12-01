@@ -11,6 +11,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   RECIPE_RUNS_KEEP,
+  RUN_STATE_LONG_STEM_KEPT_CHARS,
+  RUN_STATE_MAX_STEM_CHARS,
   RUNS_STATE_LOCK_POLL_MS,
   RUNS_STATE_LOCK_STALE_MS,
   RUNS_STATE_LOCK_WAIT_MS,
@@ -82,8 +84,20 @@ function runsDir(): string {
   return join(root, 'runs');
 }
 
+/** The state file of one exact recipe name: every character outside `[a-z0-9._-]` is written as
+ *  `%XX` of its UTF-8 bytes, uppercase included, so two names never share a file even on a
+ *  case-insensitive disk. A name too long for a file name keeps its start and the name's sha256. */
 export function recipeRunsPath(recipe: string): string {
-  return join(runsDir(), `${recipe.replace(/[^A-Za-z0-9._-]/g, '_')}.json`);
+  const encoded = recipe.replace(/[^a-z0-9._-]/gu, (char) =>
+    [...Buffer.from(char, 'utf8')]
+      .map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, '0')}`)
+      .join(''),
+  );
+  const stem =
+    encoded.length <= RUN_STATE_MAX_STEM_CHARS
+      ? encoded
+      : `${encoded.slice(0, RUN_STATE_LONG_STEM_KEPT_CHARS)}~${new Bun.CryptoHasher('sha256').update(recipe).digest('hex')}`;
+  return join(runsDir(), `${stem}.json`);
 }
 
 /** A state file that is there but cannot be read is never an empty history: the next write would
@@ -132,8 +146,17 @@ function readFileAt(path: string, recipe: string): RunsFile {
   };
 }
 
+/** The state of exactly this recipe: a file naming another one is never read as its history. */
+function readOwnFile(path: string, recipe: string): RunsFile {
+  const file = readFileAt(path, recipe);
+  if (file.recipe !== recipe) {
+    throw corruptState(recipe, path, 'it holds the runs of another recipe');
+  }
+  return file;
+}
+
 function readRunsFile(recipe: string): RunsFile {
-  return readFileAt(recipeRunsPath(recipe), recipe);
+  return readOwnFile(recipeRunsPath(recipe), recipe);
 }
 
 /** Refuses with `RUN_STATE_CORRUPT` before a run that could not be recorded afterwards. */
@@ -172,11 +195,14 @@ function withStateLock<T>(path: string, work: () => T): T {
   }
 }
 
-function updateRunsFile(recipe: string, change: (file: RunsFile) => void): void {
-  const path = recipeRunsPath(recipe);
+function updateRunsFile(
+  recipe: string,
+  change: (file: RunsFile) => void,
+  path: string = recipeRunsPath(recipe),
+): void {
   mkdirSync(runsDir(), { recursive: true, mode: 0o700 });
   withStateLock(path, () => {
-    const file = readFileAt(path, recipe);
+    const file = readOwnFile(path, recipe);
     change(file);
     const temp = `${path}.${process.pid}.tmp`;
     writeFileSync(
@@ -253,14 +279,14 @@ export interface PrunedRecords {
  *  them to the newest ones. Every file is read before any is trimmed. */
 export function pruneRunRecords(apply: boolean): PrunedRecords[] {
   const pruned: PrunedRecords[] = [];
-  for (const file of runsFileNames().map(readNamed)) {
+  for (const [name, file] of runsFileNames().map((name) => [name, readNamed(name)] as const)) {
     const history = Math.max(0, file.history.length - RECIPE_RUNS_KEEP);
     const snapshots = Math.max(0, file.runs.length - RECIPE_RUNS_KEEP);
     if (history === 0 && snapshots === 0) {
       continue;
     }
     if (apply) {
-      updateRunsFile(file.recipe, () => {});
+      updateRunsFile(file.recipe, () => {}, join(runsDir(), name));
     }
     pruned.push({ recipe: file.recipe, history_dropped: history, snapshots_dropped: snapshots });
   }

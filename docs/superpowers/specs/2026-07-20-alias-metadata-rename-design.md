@@ -6,9 +6,9 @@ Every ssh alias in `~/.ssh/config` today carries a bare name and nothing else. T
 fall out of that:
 
 1. **The name is the only place project/ownership context can live, so it gets overloaded.**
-   `otofiliate-vps` hosts both `/opt/otofiliate` and `/opt/mendadak-tools` (per
+   `shop-vps` hosts both `/opt/shop` and `/opt/tools` (per
    `files-allowlist.toml`), but its name only mentions one. Worse, the underlying Tailscale
-   device is actually named `otomasiaja-server3` — the alias doesn't even match the real
+   device is actually named `web-01` — the alias doesn't even match the real
    infra identity it points at. An agent (or a human) reading the alias name alone draws the
    wrong conclusion about what's on the box and what it's called upstream.
 2. **Nothing records how a box is reached.** Some aliases resolve to addresses in Tailscale's
@@ -19,7 +19,7 @@ fall out of that:
 
 This adds two things: per-alias metadata (`desc`, `tags`, `network`) so an alias carries
 real context instead of just a name, and an alias `rename` action so a name that's already
-wrong (like `otofiliate-vps`) can be corrected without breaking every file that references it.
+wrong (like `shop-vps`) can be corrected without breaking every file that references it.
 
 ## Storage & schema
 
@@ -30,9 +30,9 @@ in a new `alias-meta.ts` (mirrors `targets.ts`), written by a new `setup-alias-m
 (mirrors `setup-db-target.ts`).
 
 ```toml
-[otomasiaja-server3]
-desc = "VPS in the 'Otomasi Aja' Tailscale tailnet (real device name: otomasiaja-server3); hosts otofiliate and mendadak-tools via Docker Compose under /opt."
-tags = ["otofiliate", "mendadak-tools"]
+[web-01]
+desc = "VPS in the 'Example' Tailscale tailnet (real device name: web-01); hosts shop and tools via Docker Compose under /opt."
+tags = ["shop", "tools"]
 network = "tailscale"
 ```
 
@@ -58,9 +58,9 @@ No new sub-group. `setup ssh-alias update` (already the action that rewrites an 
 `HostName`/`User`/`Port`) gains three more optional flags:
 
 ```
-sshepherd setup ssh-alias update otomasiaja-server3 \
-  --desc "VPS in the 'Otomasi Aja' Tailscale tailnet..." \
-  --tags otofiliate,mendadak-tools \
+sshepherd setup ssh-alias update web-01 \
+  --desc "VPS in the 'Example' Tailscale tailnet..." \
+  --tags shop,tools \
   --network tailscale \
   --yes
 ```
@@ -139,17 +139,17 @@ because a later file failed a check the first file would also have failed.
 This design gets applied immediately to the one alias that motivated it:
 
 ```
-sshepherd setup ssh-alias rename otofiliate-vps otomasiaja-server3 --yes
-sshepherd setup ssh-alias update otomasiaja-server3 \
-  --desc "VPS in the 'Otomasi Aja' Tailscale tailnet (real device name: otomasiaja-server3); hosts otofiliate and mendadak-tools via Docker Compose under /opt." \
-  --tags otofiliate,mendadak-tools \
+sshepherd setup ssh-alias rename shop-vps web-01 --yes
+sshepherd setup ssh-alias update web-01 \
+  --desc "VPS in the 'Example' Tailscale tailnet (real device name: web-01); hosts shop and tools via Docker Compose under /opt." \
+  --tags shop,tools \
   --network tailscale \
   --yes
 ```
 
-`otomasiaja-server2` (100.103.182.84) already matches its real Tailscale device name and
+`web-02` (100.64.0.10) already matches its real Tailscale device name and
 needs no rename — only a `desc`/`tags`/`network` pass once `update` supports the new flags.
-`module-brighty-prod`/`module-brighty-db` live in a separate Tailscale tailnet that hasn't
+`app-01`/`db-01` live in a separate Tailscale tailnet that hasn't
 been cross-checked and are explicitly out of scope for this pass.
 
 ## Testing

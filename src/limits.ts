@@ -540,9 +540,11 @@ export const DEPLOY_WAIT_DEFAULT_TIMEOUT_SEC = 600;
 export const DEPLOY_WAIT_POLL_INTERVAL_SEC = 2;
 /** Bytes `deploy wait` reads from the end of each of the detached run's output and error logs. */
 export const DEPLOY_LOG_TAIL_READ_BYTES = 65_536;
-/** `data.tail_stderr`: the last lines of a failed run's stderr, as `error.stderr_tail` keeps. */
-export const DEPLOY_TAIL_STDERR_MAX_LINES = 20;
-export const DEPLOY_TAIL_STDERR_MAX_BYTES = 2_048;
+/** `error.stderr_tail` and a failed run's `data.tail_stderr`: the last 20 lines of stderr, then at
+ *  most their last 2 KiB; enough for the error and its context lines, never a dump of a chatty
+ *  command. */
+export const STDERR_TAIL_MAX_LINES = 20;
+export const STDERR_TAIL_MAX_BYTES = 2_048;
 /** Milliseconds a run waits for the local run-state lock (its holder rewrites one small file)
  *  before writing anyway, and the age at which a lock left by a killed process is broken. */
 export const RUNS_STATE_LOCK_WAIT_MS = 2_000;
@@ -558,6 +560,12 @@ export const DEPLOY_DETACH_LOG_TAIL_BYTES = 4_194_304;
 /** Lines of that end the capping awk holds: a ring of fixed slots (deleting array entries is ten
  *  times slower in mawk), enough for 4 MiB of 42-byte lines; shorter lines keep fewer bytes. */
 export const DEPLOY_DETACH_LOG_TAIL_SLOTS = 100_000;
+
+/** Longest encoded recipe name used as a run-state file stem: a file name holds 255 bytes and the
+ *  write adds `.json.<pid>.tmp`, so 200 leaves room. Past it the stem is the first
+ *  `RUN_STATE_LONG_STEM_KEPT_CHARS` (enough to recognise the recipe) and the name's sha256. */
+export const RUN_STATE_MAX_STEM_CHARS = 200;
+export const RUN_STATE_LONG_STEM_KEPT_CHARS = 100;
 
 // -- deploy list / deploy gc ------------------------------------------------------------------
 
@@ -588,3 +596,44 @@ export const RECIPE_MIGRATE_STALE_DAYS = DEPLOY_GC_DEFAULT_AGE_DAYS;
 export const RECIPE_MIGRATE_TIMEOUT_SEC = 240;
 /** Differing lines one `--verify` returns: enough to see the cause without echoing both outputs. */
 export const RECIPE_MIGRATE_MAX_DIFF_LINES = 40;
+
+// -- reading, parsing and masking bounds ------------------------------------------------------
+
+/** Rounds of cap-then-recount: a recount moves the size by a few bytes, so a re-cap settles it in
+ *  a round or two; the bound only stops a pathological value from looping. */
+export const RECOUNT_MAX_ROUNDS = 4;
+/** `hosts test --diagnose`'s `ssh -G`: it only reads local config, so 5 s means a hung `Match exec`. */
+export const SSH_CONFIG_PROBE_MS = 5_000;
+/** Largest file `files cat` prints whole: 1 MiB; a bigger one is read with `head`, `tail` or `--lines`. */
+export const FILE_CAT_MAX_BYTES = 1_048_576;
+/** ssh budget of `files download`: `DOWNLOAD_MAX_BYTES` as base64 needs under 0.5 MB/s to finish in it. */
+export const DOWNLOAD_TIMEOUT_SEC = 30;
+/** OpenSSH's own nesting limit for `Include` (READCONF_MAX_DEPTH). */
+export const MAX_INCLUDE_DEPTH = 16;
+/** Code points of an unrecognised `SSHEPHERD_PROFILE` echoed back: enough to see the typo, and cut
+ *  by code point so an emoji is never split into a lone surrogate a strict JSON parser rejects. */
+export const PROFILE_VALUE_MAX_CHARS = 32;
+/** How far a quoted value may run looking for its closing quote: an unclosed quote would
+ *  otherwise rescan to the end of the text from every such line. 16 KiB holds a PEM key kept
+ *  in one env var (a 4096-bit RSA key is ~3.3 KB); a longer quoted value is masked to end of line. */
+export const MAX_QUOTED_VALUE_CHARS = 16_384;
+/** How far a URL's password may run looking for the last `@` before the host: a bound keeps the
+ *  rule linear on a long run with many `scheme://user:` starts and no `@`. 512 chars is far past
+ *  any real password in a connection string. The password never runs across another `://` (a URL
+ *  in the query string) and never starts with a port (`localhost:3000/api?email=a@b` has no userinfo). */
+export const MAX_URL_PASSWORD_CHARS = 512;
+/** How far a sudo log line may run from `<user> :` to its `TTY=`/`PWD=`/`COMMAND=` field: sudo's
+ *  own line is far shorter, and the bound keeps the lookahead linear. */
+export const MAX_SUDO_LINE_CHARS = 512;
+/** Share of a decoded blob that may be non-text before it counts as binary (a key, a digest). */
+export const MAX_BINARY_SHARE = 0.1;
+/** Longest run a key body line holds: PEM wraps at 64 columns, OpenSSH keys at 70. A longer run
+ *  ending a line is something else (a JWT, a minified blob) and is never read as one. */
+export const MAX_PEM_BODY_LINE_CHARS = 70;
+/** How far past the END line's own prefix a line's prefix may run and still be compared with it
+ *  (a timestamp's digit runs vary in length: Go trims trailing zeros of its nanoseconds). */
+export const MAX_PREFIX_SLACK_CHARS = 64;
+/** Names a `did_you_mean` offers: past three it is a listing, not a suggestion. */
+export const MAX_SUGGESTIONS = 3;
+/** Between two reads of a tunnel's ssh stderr for the forward-ready line: unnoticeable to a caller, cheap on the machine. */
+export const FORWARD_POLL_MS = 100;

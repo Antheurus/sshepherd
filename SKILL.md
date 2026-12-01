@@ -156,7 +156,7 @@ Every failure carries `error.{code, message, hint, retryable}` and often `next` 
 | `COMMAND_FAILED` | read `error.remote_exit`, `error.stderr_tail`, `data` |
 | `COMMAND_TIMEOUT` | the remote work may still be running (a process inside a container is not killed); check before retrying |
 | `LOCK_HELD` | wait for `error.data.holder_run_id`. Not retryable when the message says the lock could not be created (`/tmp` on the host unwritable or full) |
-| `RUN_STATE_CORRUPT` | restore the state file `error.hint` names, or move it aside |
+| `RECIPE_NAME_CONFLICT` / `RUN_STATE_CORRUPT` | give one listed file its own `name` / restore the state file `error.hint` names, or move it aside |
 | `HOST_KEY_FINGERPRINT_MISMATCH` | the fingerprint passed matches no key the host presents; compare with the provider console |
 | `KNOWN_HOSTS_UNWRITABLE` | make the alias's `known_hosts` writable, then `hosts trust` again |
 
