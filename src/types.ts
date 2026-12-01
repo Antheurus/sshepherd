@@ -79,6 +79,7 @@ export type SshErrorCode =
   | 'LOCK_HELD'
   | 'PROBE_NOT_READ_ONLY'
   | 'LINT_FINDINGS'
+  | 'MIGRATE_MISMATCH'
   | 'INTERNAL_ERROR';
 
 /**

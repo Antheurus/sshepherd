@@ -54,6 +54,8 @@ const UNAUDITED_MUTATING_OPS: string[] = [];
 /** Read-only ops that still need more than `read`, each with the reason a reviewer accepted:
  *  they change nothing the caller keeps, but act on the server while they run. */
 const READ_ONLY_ABOVE_READ: Record<string, string> = {
+  'recipe migrate':
+    '--out writes a copy of the local config tree; local config writes need admin, as in setup',
   'db backup-verify':
     'creates, restores into and drops a throwaway database as the write login; disk and load on the database server',
 };

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { configDir } from '../config-dir.ts';
 import {
   arg,
   DEFAULT_TIMEOUT_SEC,
@@ -42,7 +42,7 @@ function defaultPathAllowlistPath(scope: 'config' | 'files'): string {
   if (override && override.length > 0) {
     return override;
   }
-  return join(homedir(), '.config', 'sshepherd', `${scope}-allowlist.toml`);
+  return join(configDir(), `${scope}-allowlist.toml`);
 }
 
 export function defaultConfigAllowlistPath(): string {
@@ -131,7 +131,7 @@ export function defaultRevealAllowlistPath(): string {
   if (override && override.length > 0) {
     return override;
   }
-  return join(homedir(), '.config', 'sshepherd', 'reveal-allowlist.toml');
+  return join(configDir(), 'reveal-allowlist.toml');
 }
 
 const REVEAL_ALLOWLIST_HINT =

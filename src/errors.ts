@@ -40,6 +40,7 @@ const ERROR_MESSAGES: Record<SshErrorCode, string> = {
   LOCK_HELD: "Another sshepherd run holds this alias's remote lock, so nothing ran",
   PROBE_NOT_READ_ONLY: 'The probe holds a command that changes something, so nothing ran',
   LINT_FINDINGS: 'The lint found errors in the recipes it checked',
+  MIGRATE_MISMATCH: 'A migrated probe reads differently from the recipe it replaces',
   INTERNAL_ERROR: 'sshepherd failed while running the op',
 };
 
@@ -148,6 +149,10 @@ const GUIDANCE: Record<SshErrorCode, Guidance> = {
   },
   LINT_FINDINGS: {
     hint: 'Fix the error findings in data.findings, then lint again; --max-bytes raises the output cap.',
+    retryable: false,
+  },
+  MIGRATE_MISMATCH: {
+    hint: 'Read data.differences. Host drift between the two runs: verify again; otherwise keep the old recipe.',
     retryable: false,
   },
   INTERNAL_ERROR: {

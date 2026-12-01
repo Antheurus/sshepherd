@@ -38,6 +38,37 @@ A **probe** is a file in this recipe format kept in `~/.config/sshepherd/probes/
 `workdir-not-allowlisted`. Any error is `LINT_FINDINGS` with exit 2 and `data.findings`; warnings
 alone are exit 0; exit 1 means the lint itself failed.
 
+## `recipe migrate` and `SSHEPHERD_CONFIG_DIR`
+
+`SSHEPHERD_CONFIG_DIR` points every command at another config tree (default
+`~/.config/sshepherd`); the per-file variables still win over it.
+
+`sshepherd recipe migrate --dry-run` reports, and `--out <new dir>` writes, a migrated copy of that
+tree. The source is only read. In the copy:
+
+- a recipe whose shell steps all say `mutates = false`, holds no known writer, no lint error and no
+  `[rollback]` becomes the same file in `probes/`; the original goes to `recipes/.archive/`;
+- recipes that differ only in `name` and `alias`, named `<stem>-<alias>`, become one
+  `format = 2` recipe `<stem>` with `hosts = [...]`; the originals go to `recipes/.archive/`;
+- lint errors are fixed where the fix is exact: `mutates = true` is added or corrected, and an
+  over-long step moves to `recipes/scripts/` (the recipe becomes format 2). A script runs in its own
+  `sh -c`, so its `set -e`, variables and `cd` no longer reach later steps, and `set -e` takes
+  effect inside it;
+- a recipe file that does not load goes to `recipes/.archive/`;
+- database targets named or aliased as production get `max_profile = "read"`.
+
+A rewrite is kept only when the dry-run plan is unchanged. The report lists
+`now_runs_after_probe` (steps behind a `healthcheck` / `http-probe` that older releases skipped),
+`stale_by_mtime` (60 days; listed, never archived for it) and `merge_candidates`.
+
+`sshepherd recipe migrate --verify <alias> <probe>` runs the old recipe's steps and then the probe's
+on the alias, both held to the probe rules (no `--yes`, a writer is refused before ssh), and diffs
+the output with clocks and ages masked. A difference is `MIGRATE_MISMATCH`, exit 2.
+
+`scripts/landing-config-swap.sh [--dry-run]` backs up the live tree, renames it to
+`sshepherd.v1-<stamp>` and moves `sshepherd.v2-staging` into place. It refuses when the live tree
+changed after the copy was made.
+
 ## Top-level fields
 
 ```toml

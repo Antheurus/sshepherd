@@ -277,6 +277,7 @@ function explicitDrives(alias: string): Record<string, Record<string, string | b
     'exec list': [{}],
     'probe run': [{ probe: 'canary-probe' }],
     'recipe lint': [{ recipe: 'lint-clean' }, { all: true }],
+    'recipe migrate': [{ 'dry-run': true }],
     'git head': [{ path: CANARY_REPO }],
     'git log': [{ path: CANARY_REPO }],
     'git diff-stat': [{ path: CANARY_REPO }],
@@ -386,6 +387,7 @@ const ENV_KEYS = [
   'SSHEPHERD_EXEC_DIR',
   'SSHEPHERD_PROBES_DIR',
   'SSHEPHERD_RECIPES_DIR',
+  'SSHEPHERD_CONFIG_DIR',
 ] as const;
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -909,6 +911,8 @@ describe.skipIf(!FIXTURE_UP)('canary leak gate (smoke fixture)', () => {
     process.env.SSHEPHERD_EXEC_DIR = join(scratch, 'exec');
     process.env.SSHEPHERD_PROBES_DIR = join(scratch, 'probes');
     process.env.SSHEPHERD_RECIPES_DIR = join(scratch, 'lint');
+    process.env.SSHEPHERD_CONFIG_DIR = join(scratch, 'config');
+    mkdirSync(join(scratch, 'config'), { recursive: true });
     delete process.env.SSHEPHERD_PROFILE;
     runPlant('plant', canary, digits, identity.user, identity.host, identity.port);
     plantPullAndSync();

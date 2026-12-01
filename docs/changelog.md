@@ -1,5 +1,15 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.26 — Move your recipes to the new format without touching the originals
+
+- `sshepherd recipe migrate --dry-run` shows what would change; `--out <folder>` writes a migrated copy. Your current config is only read.
+- Read-only recipes become probes (no `--yes`), copies that differ only by server become one recipe, and production database targets are limited to reading.
+- `recipe migrate --verify <server> <probe>` checks that a new probe shows the same output as the recipe it replaces.
+- `SSHEPHERD_CONFIG_DIR` points sshepherd at another config folder.
+- Action: review the migrated copy before swapping it in with `scripts/landing-config-swap.sh`.
+
+---
+
 ## v0.4.0-rc.22 — One rule for "does this write?"
 
 - Read-only exec definitions, `probe run` and `recipe lint` now share one list of commands that write, so a command gets the same answer everywhere.

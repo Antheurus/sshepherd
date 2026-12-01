@@ -101,6 +101,7 @@ export const OP_PROFILES: Record<string, Profile> = {
   'exec list': 'read',
   'probe run': 'read',
   'recipe lint': 'read',
+  'recipe migrate': 'admin',
 };
 
 export function isProfile(value: string): value is Profile {

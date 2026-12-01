@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { configDir } from './config-dir.ts';
 import { DB_BACKUP_KEEP_MAX } from './limits.ts';
 import { isProfile, PROFILES, type Profile } from './profiles.ts';
 import { didYouMean } from './suggest.ts';
@@ -84,7 +84,7 @@ export function defaultTargetsPath(): string {
   if (override && override.length > 0) {
     return override;
   }
-  return join(homedir(), '.config', 'sshepherd', 'targets.toml');
+  return join(configDir(), 'targets.toml');
 }
 
 const TARGETS_HINT =

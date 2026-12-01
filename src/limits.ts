@@ -517,3 +517,13 @@ export const RECIPE_LINT_TIMEOUT_SEC = 60;
 /** Recipe files one `recipe lint --all` reads: far above any hand-written set, and it bounds the
  *  work when `SSHEPHERD_RECIPES_DIR` points at the wrong directory. */
 export const RECIPE_LINT_MAX_FILES = 2_000;
+
+// -- recipe migrate ---------------------------------------------------------------------------
+
+/** A recipe file untouched this long is listed as stale (listed only, never archived for it): the
+ *  60 days `deploy gc` uses by default. */
+export const RECIPE_MIGRATE_STALE_DAYS = 60;
+/** Budget of one `recipe migrate --verify`: the probe's 120 s twice, old steps then new. */
+export const RECIPE_MIGRATE_TIMEOUT_SEC = 240;
+/** Differing lines one `--verify` returns: enough to see the cause without echoing both outputs. */
+export const RECIPE_MIGRATE_MAX_DIFF_LINES = 40;

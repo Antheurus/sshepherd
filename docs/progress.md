@@ -1,5 +1,11 @@
 # sshepherd Progress
 
+## Session — 2026-12-01 — v0.4.0-rc.26 (phase-20 recipe migration + config consolidation)
+
+Added `recipe migrate` (`--dry-run`, `--out <dir>`, `--verify <alias> <probe>`), one owner for the config directory (`src/config-dir.ts`, new `SSHEPHERD_CONFIG_DIR`), a TOML entry locator so recipes are edited in place with comments kept (`src/toml-locate.ts`), and `scripts/landing-config-swap.sh`. A rewrite is kept only when the dry-run plan is unchanged; format 2 is used only where it is exact (per-alias copies merged into `hosts`, over-long steps moved to pinned scripts); stale files are listed, never archived. `recipe lint` no longer reports a method call or an `in (...)` list of names as a literal secret. New code `MIGRATE_MISMATCH`. On the author's config: 98 recipes, 16 to probes, 6 merged into 1, 61 rewritten, 15 unchanged, staged copy lints with 0 errors; the live tree was not changed. Follow-up: unify `RECIPE_MIGRATE_STALE_DAYS` with the `deploy gc` age after the merge, and re-run the plan comparison once the deploy-lifecycle changes are merged.
+
+---
+
 ## Session — 2026-12-01 — v0.4.0-rc.22 (consolidate known-writes)
 
 Merged phase 17a (`d542396`) and fix W (`40713cd`), then replaced their two answers to "does this command write?" (exec's `writerProblem` + `isKnownWrite`/`KNOWN_WRITE_FORMS`, and `probe-guard.ts`'s own verb, curl, SQL and wrapper tables) with one owner, `src/known-writes.ts`: the form table `KNOWN_WRITE_FORMS`, one walker (wrappers, `sh -c`, `docker exec`, `find -exec`) and one judgement. `probe-guard.ts` is a facade over it; exec's `mutating = false` gate calls `knownWrite` on the def argv. The union is taken, with these verdict changes: `allow_shell` no longer lets a script with a known write through; known writes behind `ionice`/`flock` are refused by exec; `tar` unpack/create and in-place (de)compression are new known writes in both; `git branch -D`/`git tag v1` are refused by probes; `docker exec` and `find -exec` follow the inner command (a read warns instead of being refused by exec); probes now warn on `flock`/`ionice`/`chroot`. A parity test iterates the table and drives both readers (393 cases; seen red with the `tar` entry removed). No migration, not deployed. Follow-up: independent audit of the table.
