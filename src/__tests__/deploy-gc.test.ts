@@ -214,6 +214,70 @@ describe('deploy gc', () => {
   });
 });
 
+describe('deploy gc --yes that fails part-way', () => {
+  test('reports what already moved, names the recipe that did not, and tries no later one', async () => {
+    // its time-stamped archive name passes the 255-byte file name limit, so only this move fails
+    const long = 'b'.repeat(240);
+    recipe('a-first', 90);
+    recipe(long, 90, 'second');
+    recipe('c-last', 90);
+    mkdirSync(join(recipes, '.archive'));
+    writeFileSync(join(recipes, '.archive', `${long}.toml`), 'taken\n');
+    const envelope = await call('gc');
+    const data = envelope.data as Data & { failed: Record<string, string> };
+    expect(envelope.error?.code).toBe('VALIDATION_ERROR');
+    expect(envelope.error?.message).toBe(
+      `recipe 'second' (${long}.toml) could not be moved to .archive/ in the recipes directory ${recipes} (ENAMETOOLONG); 1 moved before it`,
+    );
+    expect(data.archive.map((row) => [row.recipe, row.archived_to])).toEqual([
+      ['a-first', '.archive/a-first.toml'],
+    ]);
+    expect(data.failed).toEqual({ recipe: 'second', file: `${long}.toml`, errno: 'ENAMETOOLONG' });
+    expect(readdirSync(recipes).sort()).toEqual(['.archive', `${long}.toml`, 'c-last.toml']);
+  });
+
+  test('a run record that cannot be trimmed still reports the recipe that moved', async () => {
+    recipe('old', 90);
+    const path = recipeRunsPath('myapp');
+    const runs = join(path, '..');
+    mkdirSync(runs, { recursive: true });
+    const history = Array.from({ length: RECIPE_RUNS_KEEP + 1 }, (_, n) => entry(`run-${n}`, 1));
+    writeFileSync(path, JSON.stringify({ recipe: 'myapp', runs: [], history }));
+    chmodSync(runs, 0o555);
+    try {
+      const envelope = await call('gc');
+      const data = envelope.data as Data;
+      expect(envelope.error?.code).toBe('VALIDATION_ERROR');
+      expect(envelope.error?.message).toBe(
+        'run records could not be trimmed in the sshepherd state directory (EACCES); 1 recipe(s) moved',
+      );
+      expect(data.archive.map((row) => row.archived_to)).toEqual(['.archive/old.toml']);
+    } finally {
+      chmodSync(runs, 0o755);
+    }
+  }, 30_000);
+
+  test('the CLI exits 2 on a recipes directory it cannot write', () => {
+    recipe('old', 90);
+    chmodSync(recipes, 0o555);
+    try {
+      const result = Bun.spawnSync(
+        [process.execPath, join(import.meta.dir, '..', 'cli.ts'), 'deploy', 'gc', '--yes'],
+        { env: { ...process.env }, timeout: 30_000 },
+      );
+      const envelope = JSON.parse(result.stdout.toString()) as {
+        data: Data;
+        error: { code: string; message: string };
+      };
+      expect([result.exitCode, envelope.error.code]).toEqual([2, 'VALIDATION_ERROR']);
+      expect(envelope.error.message).toContain(`${recipes} (EACCES); 0 moved before it`);
+      expect(envelope.data.archive).toEqual([]);
+    } finally {
+      chmodSync(recipes, 0o755);
+    }
+  }, 60_000);
+});
+
 /** An ssh runner that resolves `web-01` and hands the one remote command to `remote`. */
 function sshStub(remote: (command: string) => { code: number; stdout: string }): SshRunner {
   return async (args) => {

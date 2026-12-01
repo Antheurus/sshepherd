@@ -1,5 +1,10 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.27 — `deploy gc` says what it moved when it cannot finish
+
+- If `deploy gc --yes` cannot move a recipe (no write permission, full disk, `.archive/` unusable), it now stops with a clear error naming the recipe and the recipes folder, instead of reporting an internal bug. The result lists the recipes already moved and the one that failed; fix the cause and run it again.
+- The same applies when old run records cannot be trimmed: you still see which recipes were moved.
+
 ## v0.4.0-rc.25 — A damaged deploy history is no longer silently replaced
 
 - If the saved history of a recipe on your machine is damaged, `deploy run`, `wait`, `rollback`, `list` and `gc` now stop with `RUN_STATE_CORRUPT` and leave the file as it is. The message names the file: restore it, or move it aside to start that recipe over.

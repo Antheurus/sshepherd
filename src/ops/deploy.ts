@@ -86,6 +86,7 @@ import {
   assertRunStateReadable,
   findRun,
   finishedSteps,
+  type PrunedRecords,
   pendingSteps,
   planResume,
   pruneRunRecords,
@@ -1791,6 +1792,18 @@ function archiveRecipe(dir: string, file: string): string {
 
 const GC_UNDO = `Move a file from ${ARCHIVE_DIR}/ back into the recipes directory to restore a recipe. Trimmed run records and removed host run directories (logs) cannot be restored.`;
 
+/** The filesystem's code for a failed write; an error without one is not a write failure. */
+function fsErrno(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (typeof code !== 'string') {
+    throw err;
+  }
+  return code;
+}
+
+const GC_WRITE_HINT =
+  'Check that this user can write the directory the message names (for recipes also its .archive/, which must be a directory on the same filesystem) and that the disk has space, then run deploy gc again; what data lists as moved stays moved.';
+
 async function runGc(
   ctx: OpContext,
   transport: TransportDeps | undefined,
@@ -1808,6 +1821,7 @@ async function runGc(
     ctx.alias === '' ? null : await pruneHostRuns(ctx.alias, days, apply, transport, lock, report);
   const archive: Array<Record<string, unknown>> = [];
   const skipped: Array<{ recipe: string; file: string; reason: string }> = [];
+  let failed: { recipe: string; file: string; errno: string } | undefined;
   for (const entry of mine.filter((candidate) => candidate.stale)) {
     const { recipe, file, run_count, last_run, modified_at } = entry;
     const reason = entry.unreadable
@@ -1819,14 +1833,29 @@ async function runGc(
       skipped.push({ recipe, file, reason });
       continue;
     }
-    archive.push({
-      recipe,
-      file,
-      run_count,
-      last_run,
-      modified_at,
-      ...(apply ? { archived_to: archiveRecipe(dir, file) } : {}),
-    });
+    try {
+      archive.push({
+        recipe,
+        file,
+        run_count,
+        last_run,
+        modified_at,
+        ...(apply ? { archived_to: archiveRecipe(dir, file) } : {}),
+      });
+    } catch (err) {
+      failed = { recipe, file, errno: fsErrno(err) };
+      break;
+    }
+  }
+  // a failure from here on must still answer with what has already changed
+  let runRecords: PrunedRecords[] = [];
+  let trimError: unknown;
+  if (failed === undefined) {
+    try {
+      runRecords = pruneRunRecords(apply);
+    } catch (err) {
+      trimError = err;
+    }
   }
   const data = {
     dry_run: !apply,
@@ -1835,27 +1864,56 @@ async function runGc(
     checked: mine.length,
     archive,
     skipped,
-    run_records: pruneRunRecords(apply),
+    ...(failed === undefined ? {} : { failed }),
+    run_records: runRecords,
     host_runs: host,
     notes: [
       ...(apply ? [] : ['Dry run: nothing changed. Add --yes to apply.']),
       ...(host === null
         ? ['Run directories on hosts were not looked at; add --alias <alias> for one host.']
         : []),
+      ...(failed === undefined
+        ? []
+        : [
+            'Stopped at data.failed: later recipes were not tried and run records were not trimmed.',
+          ]),
+      ...(trimError === undefined ? [] : ['Run records may be only partly trimmed.']),
       'Run history is what this machine recorded since 0.4.0; a recipe with none is judged by its file age.',
     ],
     undo: GC_UNDO,
   };
-  const failed = host?.runs.filter((entry) => entry.status === 'failed').length ?? 0;
-  if (failed > 0) {
-    if (report !== undefined) {
-      report.failureData = data;
-    }
-    throw new OpError('COMMAND_FAILED', `${failed} run directories on the host were not removed`, {
-      hint: 'data.host_runs names them; check their owner and permissions.',
-    });
+  const hostFailed = host?.runs.filter((entry) => entry.status === 'failed').length ?? 0;
+  if (failed === undefined && trimError === undefined && hostFailed === 0) {
+    return data;
   }
-  return data;
+  if (report !== undefined) {
+    report.failureData = data;
+  }
+  const moved = apply ? archive.length : 0;
+  if (failed !== undefined) {
+    throw new OpError(
+      'VALIDATION_ERROR',
+      `recipe '${failed.recipe}' (${failed.file}) could not be moved to ${ARCHIVE_DIR}/ in the recipes directory ${dir} (${failed.errno}); ${moved} moved before it`,
+      { hint: GC_WRITE_HINT },
+    );
+  }
+  if (trimError instanceof OpError) {
+    throw trimError;
+  }
+  if (trimError !== undefined) {
+    throw new OpError(
+      'VALIDATION_ERROR',
+      `run records could not be trimmed in the sshepherd state directory (${fsErrno(trimError)}); ${moved} recipe(s) moved`,
+      { hint: GC_WRITE_HINT },
+    );
+  }
+  throw new OpError(
+    'COMMAND_FAILED',
+    `${hostFailed} run directories on the host were not removed`,
+    {
+      hint: 'data.host_runs names them; check their owner and permissions.',
+    },
+  );
 }
 
 const deployGc: OpSpec<Record<string, unknown>> = {

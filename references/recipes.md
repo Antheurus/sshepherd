@@ -193,6 +193,11 @@ time stamp; nothing is ever deleted or overwritten; move the file back to restor
 run state files holding more than 20 entries. `.sshepherd/` recipes, symbolic links and files
 that are not TOML stay where they are (`skipped`).
 
+If a move fails (permissions, a full disk, `.archive/` not a directory on the same filesystem),
+`gc` stops there with `VALIDATION_ERROR` (exit 2): `data.archive` lists what already moved,
+`data.failed` names the recipe and the filesystem error code, later recipes are not tried and run
+records are not trimmed. A failed trim of run records also answers with the moves in `data`.
+
 `--alias <alias>` also prunes `$HOME/.local/state/sshepherd/runs/<run_id>/` on that host: only
 run-id directories in which nothing was written within the age, at most 200 per call
 (`host_runs.more`), under the alias lock with `--yes`. Their logs are gone afterwards, and
