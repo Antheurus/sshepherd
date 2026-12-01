@@ -314,6 +314,8 @@ succeeded in the run is never tagged again.
 **Detach.** `--detach` starts the run in its own session on the host and returns `run_id`. The
 detached run holds the alias's remote lock until it ends, is stopped after 3600 s, and writes
 `~/.local/state/sshepherd/runs/<run_id>/detach-<id>.log` ending in `__SSHEPHERD_RUN_EXIT__ <code>`.
+Its output and its errors are capped separately, each keeping the first 1 MiB and the last 4 MiB
+with a note of how many bytes were cut. The host needs `mkfifo` and `awk` for `--detach`.
 `deploy wait --run <run_id> [--timeout 600]` polls every 2 s: success returns `status: "ok"`;
 a failed step is `COMMAND_FAILED`; still running at the deadline is `COMMAND_TIMEOUT` (run `wait`
 again); a process that vanished without an exit line is `COMMAND_FAILED` with `status: "died"`.

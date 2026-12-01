@@ -175,7 +175,7 @@ cancels a runaway statement itself and the envelope says `COMMAND_TIMEOUT` with
 `COMMAND_TIMEOUT` naming `lock_timeout`.
 
 `wrapAsJsonAgg` turns zero result rows into SQL `NULL`, which `psql -qAt` prints as an
-empty string — `parseJsonArray` in `registry.ts` normalizes that back to `[]`.
+empty string — `parseJsonArray` in `src/ops/db.ts` normalizes that back to `[]`.
 
 ## Governed writes and backups — `db exec`, `db backup`, `db backup-verify`
 
@@ -276,7 +276,7 @@ newest first, each kept while fewer than `--keep` (else `backup_keep`, else 7) a
 total stays within `backup_max_bytes` (default 5 GiB); the new dump is always kept, and no other
 file in the directory is ever deleted.
 
-**`db backup-verify`.** Gotcha B2: a restore is proven by real per-table counts, never by a hash
+**`db backup-verify`.** A restore is proven by real per-table counts, never by a hash
 or an exit code. It creates `sshepherd_verify_<unix seconds>_<16 hex>` as the write role (`CREATEDB`),
 `pg_restore --no-owner --no-privileges` the newest dump (or `--dump <name>`) into it, counts every
 user table with `count(*)` in the source (as the read login) and in the copy, and drops the copy,

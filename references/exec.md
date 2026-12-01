@@ -338,6 +338,9 @@ refused as well.
 
 ## A read-only definition must not write (decision D2)
 
+This check reads the definition's text, under every shell reading and into scripts handed to
+interpreters. It is not a sandbox: it catches an unmistakable write, not one built at run time.
+
 A definition with `mutating = false` whose argv writes a file or changes the host is refused
 (`VALIDATION_ERROR`, no ssh call) with "mark it mutating (then it needs --yes and is audited)", with
 a param or without. What counts as a write is one table, `KNOWN_WRITE_FORMS` in

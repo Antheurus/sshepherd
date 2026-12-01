@@ -20,7 +20,8 @@
     "lint": "biome check",
     "lint:fix": "biome check --write",
     "check": "bun run typecheck && bun run lint",
-    "gen-schema": "bun scripts/gen-schema.ts"
+    "gen-schema": "bun scripts/gen-schema.ts",
+    "gen-skill": "bun scripts/gen-skill.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.3",

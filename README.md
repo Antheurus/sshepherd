@@ -10,7 +10,7 @@ Termius, Voltius, and the rest of that category are SSH clients built for a huma
 keyboard. `sshepherd` is the equivalent tool for an AI agent in the driver's seat — a
 zero-knowledge SSH ops CLI for **any coding agent** — Claude Code, opencode, Aider, Cursor
 CLI, Codex CLI, Cline, or a plain terminal — server health checks, docker/systemd control,
-log tailing, config edits, read-only Postgres introspection, and declarative deploys,
+log tailing, config edits, Postgres introspection and governed writes, and declarative deploys,
 without ever letting the agent see a password, private key, hostname, user, or port.
 
 |  | Termius / Voltius | sshepherd |
@@ -93,7 +93,7 @@ database password — `psql` runs inside the target container, authenticated by
 peer/trust/`.pgpass` that already lives on the remote.
 
 The `files` group follows the same allowlist-first rule `config` already used: every op
-(`ls`/`cat`/`tail`/`download`/`disk-usage`/`upload`) refuses any remote path not
+refuses any remote path not
 pre-declared per-alias in `~/.config/sshepherd/files-allowlist.toml` — fail-closed, missing
 file means every path is refused. `files cat --reveal` layers a second gate on top: each
 key must clear a hardcoded, non-overridable secret-pattern denylist (`PASSWORD`, `SECRET`,
@@ -107,10 +107,10 @@ allowlist entry.
 sshepherd <group> <action> [positionals...] [--flag value]
 ```
 
-Nine command groups — `hosts`, `check`, `logs`, `services`, `deploy`, `config`, `db`,
-`files`, `security` — 52 ops total. The full command matrix, every op's arguments, output
-shapes, and gotchas live in [`SKILL.md`](./SKILL.md), which doubles as the Claude Code
-skill definition:
+18 command groups — `hosts`, `check`, `logs`, `services`, `files`, `env`, `config`, `db`,
+`deploy`, `security`, `tunnel`, `audit`, `http`, `wait`, `git`, `exec`, `probe`, `recipe` — 88 ops
+total. [`SKILL.md`](./SKILL.md), which doubles as the Claude Code skill definition, maps "I want
+to X" to the command; the details are in [`references/`](./references):
 
 ```bash
 ./dist/sshepherd --help                 # list groups
@@ -125,7 +125,7 @@ hand-authoring them — `setup ssh-alias register/keygen/install/remove/list/sta
 for `~/.ssh/config`, `setup db-target` for `targets.toml`, `setup config-allowlist` for
 `config-allowlist.toml`, `setup deploy-recipe` for a starter recipe TOML, and `setup
 files-allowlist`/`setup reveal-allowlist` for `files-allowlist.toml`/`reveal-allowlist.toml`
-(12 actions total). It's not counted in the nine groups above, but every action in it is
+(16 actions in 7 sub-groups, `setup host add` and `setup ssh-alias adopt-env` among them). It's not counted in the 18 groups above, but every action in it is
 agent-invocable — same `--yes` confirm gate as everything else. `setup ssh-alias status` is
 the one place outside `setup ssh-alias install` that isn't fully zero-knowledge: it echoes
 back the alias's own host/user/port, since the caller already supplied those to `register`
@@ -134,7 +134,7 @@ ever asks a human for anything, it tries an already-trusted short-circuit and a
 Tailscale-fronted detection, both non-interactive; only if neither applies does it open a
 one-shot local browser form, where a human — never the agent — supplies either a password or
 a pasted private key. The agent can trigger `install` and wait on it, but never sees, logs,
-or relays either credential — see `SKILL.md` gotcha 9.
+or relays either credential — see [`references/incidents.md`](./references/incidents.md).
 
 ## What sshepherd NEVER does
 
@@ -145,10 +145,11 @@ or relays either credential — see `SKILL.md` gotcha 9.
   telemetry, no phone-home, no analytics, no update checker silently pinging a server.
   Every network call this tool makes is an `ssh`/`scp`-equivalent round trip to an alias
   you declared.
-- **No arbitrary remote exec.** There is no `sshepherd exec "<any command>"` escape hatch —
-  only a fixed set of curated, read-only or confirm-gated ops, plus named, versioned recipe
-  steps for deploys. A raw shell command can only run as an authored step inside a recipe
-  TOML file you wrote and control, never as free text typed by an agent mid-session.
+- **No arbitrary remote exec.** There is no `sshepherd exec "<any command>"` escape hatch.
+  Beyond the curated ops, `exec`, `probe` and `deploy` run only what a human declared beforehand
+  in a file: a named command with typed params, a probe, or a recipe step. Nothing is typed as
+  free text by an agent mid-session. The read-only check on `exec` definitions and probes reads
+  text; it is not a sandbox.
 - **Never writes a host, user, port, or IP into any output, log, or audit line.** Every
   response echoes back only the alias/target/recipe *name* you passed in; the audit log
   (`~/.local/state/sshepherd/audit.jsonl`) records a timestamp, alias, command, and a hash
@@ -162,13 +163,12 @@ See [`SECURITY.md`](./SECURITY.md) for the full threat model, including where th
 zero-knowledge guarantee's boundary sits (it's OpenSSH's own security, not sshepherd's, that
 protects `~/.ssh/config` and the agent) and how mutating ops are gated.
 
-## Call the binary by absolute path
+## Putting it on `PATH`
 
-Like most compiled CLIs installed for a single project, `dist/sshepherd` is not placed on
-`PATH`. When wiring this up as a tool for any agent — Claude Code, opencode, Aider, or
-otherwise — call it by its absolute path (`SKILL.md` does this consistently for the Claude
-Code skill); every example in this README uses the bare `sshepherd` name for brevity —
-substitute the real path when invoking.
+`just build` leaves the binary at `dist/sshepherd` inside the checkout. `just release <version>`
+tests, builds and installs it to `~/.local/bin/sshepherd` (`SSHEPHERD_INSTALL_DIR` overrides the
+directory), and `just rollback` restores the previous one. Examples in this repo use the bare
+`sshepherd` name.
 
 ## Development
 
@@ -178,9 +178,10 @@ just build      # compile dist/sshepherd
 just test       # bun test (unit tests, no live ssh required)
 just check      # typecheck + lint
 just smoke      # rebuild + run scripts/smoke.sh against a disposable sshd+postgres fixture
+just gen-skill  # rewrite SKILL.md's command table from the registry
 ```
 
-`src/registry.ts` is the single source of truth for every op (group, action, args, whether
+`src/registry.ts` (assembled from `src/ops/`) is the single source of truth for every op (group, action, args, whether
 it mutates); `src/transport.ts` is the one zero-knowledge execution path every op runs
 through; `src/cli.ts` parses argv and dispatches. See [`CONTRIBUTING.md`](./CONTRIBUTING.md)
 for setup, the pre-PR checklist, and where things live.
@@ -188,14 +189,15 @@ for setup, the pre-PR checklist, and where things live.
 ## Roadmap
 
 sshepherd is under active development. This is a real roadmap, not a wishlist — items move
-🔵 Planned → 🟡 In Progress → 🟢 Shipped as they land. Currently at `v0.2.2`.
+🔵 Planned → 🟡 In Progress → 🟢 Shipped as they land. Currently at `v0.4.0`.
 
 | Version | Status | Focus | What's in it |
 |---|---|---|---|
-| v0.3 | 🔵 Planned | Multi-Database Foundations | Generalize the `db` group from Postgres-only to a pluggable multi-engine model. MySQL/MariaDB read-only introspection: query (SELECT-only, dialect-aware advisory check), schema browse, table stats — same pattern as `db query` today. |
-| v0.4 | 🔵 Planned | Redis Support | Read-only introspection: pattern-scoped key browsing (no `KEYS *`), TTL/type inspection, memory stats, slowlog tail. Dangerous commands (`FLUSHALL`, `CONFIG SET`, ...) hard-blocked at the registry level, not just advisory. |
-| v0.5 | 🔵 Planned | MongoDB Support | Read-only introspection: collection stats, guarded find queries, index inspection. |
-| v0.6 | 🔵 Planned | Local Web Dashboard | Localhost-only server (`127.0.0.1`, random port + session token), a lightweight Termius-inspired view of the same live health/service/log state the CLI already produces. Both human and agent can *view* session state — the agent stays zero-knowledge, reading only curated endpoints, never a raw live shell. Credentials are typed **only by a human**, via the same one-shot local browser-form pattern `setup ssh-alias install` already uses. The SSH socket is opened only by the local sshepherd process — never proxied, relayed, or exposed beyond localhost. |
+| v0.4 | 🟢 Shipped | Agent operations | Named `exec`, probes, recipe format 2 with rollback and detach, `files sync`, `git`, `http`, `wait`, governed `db exec` and backups, permission profiles, one-command host onboarding. |
+| v0.5 | 🔵 Planned | Multi-Database Foundations | Generalize the `db` group from Postgres-only to a pluggable multi-engine model. MySQL/MariaDB read-only introspection: query (SELECT-only, dialect-aware advisory check), schema browse, table stats — same pattern as `db query` today. |
+| v0.6 | 🔵 Planned | Redis Support | Read-only introspection: pattern-scoped key browsing (no `KEYS *`), TTL/type inspection, memory stats, slowlog tail. Dangerous commands (`FLUSHALL`, `CONFIG SET`, ...) hard-blocked at the registry level, not just advisory. |
+| v0.7 | 🔵 Planned | MongoDB Support | Read-only introspection: collection stats, guarded find queries, index inspection. |
+| v0.8 | 🔵 Planned | Local Web Dashboard | Localhost-only server (`127.0.0.1`, random port + session token), a lightweight Termius-inspired view of the same live health/service/log state the CLI already produces. Both human and agent can *view* session state — the agent stays zero-knowledge, reading only curated endpoints, never a raw live shell. Credentials are typed **only by a human**, via the same one-shot local browser-form pattern `setup ssh-alias install` already uses. The SSH socket is opened only by the local sshepherd process — never proxied, relayed, or exposed beyond localhost. |
 | v1.0 | 🔵 Planned | Stable Multi-Engine + Dashboard | Postgres/MySQL/Redis/MongoDB at parity — same envelope shape, same read-only guarantees, same audit trail. Dashboard hardened, threat model reviewed in [`SECURITY.md`](./SECURITY.md). Registry/envelope contract frozen — semver guarantees begin. |
 
 ## Topics

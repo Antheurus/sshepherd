@@ -1,5 +1,11 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.31 — A shorter guide that starts from what you want to do
+
+- The skill guide now opens with a list of every command beside the task it is for, and is a third of its former length.
+- The reference pages match 0.4.0: error codes, connection reuse, the one-change-at-a-time lock, deploy recovery and background deploys.
+- No command changed.
+
 ## v0.4.0-rc.30 — Move your recipes to the new format without touching the originals
 
 - `sshepherd recipe migrate --dry-run` shows what would change; `--out <folder>` writes a migrated copy. Your current config is only read.

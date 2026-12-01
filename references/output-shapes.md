@@ -1,156 +1,182 @@
 # Output shapes — the Envelope contract
 
-Deep reference for `src/output.ts` + `src/types.ts`. The authoritative reference for what
-every consumer of a sshepherd response should parse — read this before writing a parser
-against `sshepherd`'s stdout.
+Deep reference for `src/output.ts`, `src/types.ts` and `src/errors.ts`. Read this before parsing
+any command's output. The JSON Schema of the envelope and of each op's `data` is under
+`docs/schema/`.
 
 ## The `Envelope`
 
-Every invocation prints **exactly one** `Envelope<T>` to stdout as JSON (unless `--pretty`
-renders it as a table/key-value view instead — same data, human layout). `buildEnvelope`
-in `output.ts` is the only place one is constructed.
+Every invocation prints exactly one `Envelope` to stdout as JSON (`--pretty` renders the same data
+as a table). Usage errors print an envelope too, never bare stderr text.
 
 ```ts
 interface Envelope<T> {
-  ok: boolean;
-  alias: string;
-  ran_at: string;       // ISO 8601
-  command: string;       // "<group> <name>", e.g. "check overview"
+  schema_version: 1;           // fields are only ever added within a version
+  ok: boolean;                 // error === null
+  alias: string;               // the name you passed, echoed back
+  ran_at: string;              // ISO 8601
+  command: string;             // "<group> <action>"
   duration_ms: number;
   data: T | null;
   error: ErrorInfo | null;
-  warnings?: EnvelopeWarning[]; // present only when something beside the op itself failed
-}
-
-interface EnvelopeWarning {
-  code: 'AUDIT_UNWRITABLE';     // a mutating op ran, its audit line was not written
-  message: string;
-  hint: string;                 // how to make the audit log writable again
-  path_role: 'state_dir' | 'audit_archive' | 'audit_file'; // which part refused — never the path
-  errno?: string;               // EACCES, ENOSPC, EROFS, ENOTDIR
+  scrubbed?: number;           // how many values the scrubber masked (a count, never the originals)
+  output_truncated?: true;     // --max-bytes, --limit or the transport cap cut the output
+  fields_unmatched?: string[]; // --fields paths that matched nothing
+  warnings?: EnvelopeWarning[];
 }
 ```
 
-`warnings` never changes `ok`, `data` or `error`: they are still the op's own result. A mutating
-op whose audit line cannot be written keeps running and carries `AUDIT_UNWRITABLE` (the user chose
-run-and-warn over fail-closed); a content read in the same spot still fails with
-`AUDIT_WRITE_FAILED`.
+A failed op usually has `data: null`. Exceptions keep data beside the error: `deploy run`/`migrate`
+(`{failed_step, run_id, steps, tail_stderr}`), `deploy wait` (the whole run report),
+`recipe lint` (`data.findings`), `recipe migrate --verify` (`data.differences`), `deploy gc`
+(what already moved), and `AUDIT_WRITE_FAILED` (the op's result).
 
-`ok` is `error === null` — the two fields are always consistent, never independently
-false/set. `data` and `error` are mutually exclusive: a successful op has `data` populated
-and `error: null`; a failed op has `data: null` (or, for `deploy run`/`deploy migrate`
-specifically, `{ failed_step, run_id, steps, tail_stderr }`, and for `deploy wait` the whole run
-report — see `recipes.md`) and `error` populated.
+**There is no host, user, port or IP field anywhere in this type**; see `transport.md`.
 
-**There is deliberately no host/user/port/ip field anywhere in this type.** That omission
-is the structural half of the zero-knowledge guarantee — `alias` is the only identity
-string that ever crosses back to a caller, and it's an echo of what the caller already
-passed in. The other half is the transport layer discarding ssh's own stderr before it can
-ever reach an `ErrorInfo` (see `transport.md`).
+### Warnings
+
+`warnings` never changes `ok`, `data` or `error`.
+
+| `code` | Meaning |
+|---|---|
+| `AUDIT_UNWRITABLE` | a mutating op ran but its audit line was not written (`path_role`: `state_dir`, `audit_archive` or `audit_file`; `errno`). Do not re-run it just to record it |
+| `EXEC_READONLY_UNVERIFIED` | a `mutating = false` exec definition ran although sshepherd cannot confirm it only reads (`def`, `reason`) |
+| `PROBE_READONLY_UNVERIFIED` | the same for a probe step (`step`, `reason`) |
+
+## Global flags
+
+| Flag | Effect |
+|---|---|
+| `--yes` | confirm a mutating op; sshepherd never prompts |
+| `--dry-run` | never executes. A mutating op and `exec run` return their plan (`remote_command` with payloads as `<payload: N bytes, sha256 ...>` and target names as `<arg>`, an `undo` hint; `exec run` adds `alias` and `definition {name, argv, container, read_only}`), need no `--yes` (it wins over `--yes`) and are audited with `outcome: "dry-run"`. `deploy run` prints the resolved recipe, `recipe migrate` its local report, `deploy gc` the local list (no ssh, even with `--alias`). Every other command, `doctor` included, is refused with `DRY_RUN_UNSUPPORTED` before any ssh |
+| `--timeout <sec>` | seconds the remote command may run, 1-3600 (each op has its own default) |
+| `--max-bytes <n>` | the printed JSON never exceeds n bytes, 8192-2097152 (default 65536); a cut sets `output_truncated` and keeps `error` whole |
+| `--fields <a,b.c>` | keep only these dot paths of `data` (a leading `data.` is optional; lists are walked per item) |
+| `--limit <n>` | keep the first n items of `data`, or of each list directly under it (1-100000) |
+| `--pretty` | human table view |
+| `--reveal <keys>` | `files cat`/`files download`: env keys to unmask (allowlist and denylist apply) |
+| `--from <path>` | `config put`: local file to send |
 
 ## `ErrorInfo`
 
 ```ts
 interface ErrorInfo {
-  code: SshErrorCode;
-  message: string;       // a fixed, static string looked up by `code` — never raw ssh stderr
-  remote_exit?: number;   // present only for COMMAND_FAILED
+  code: string;            // switch on this, never on message
+  message: string;         // never raw ssh stderr
+  hint: string;            // what to do
+  retryable: boolean;      // can the very same command succeed on a re-run
+  next?: string;           // an exact command to run
+  did_you_mean?: string[]; // near names for a misspelt alias, op, flag, target or recipe
+  remote_exit?: number;
+  stderr_tail?: string;    // last 20 lines / 2 KB of the remote command's stderr, scrubbed
+  phase?: 'connect' | 'command';
+  timeout_sec?: number; budget_sec?: number; elapsed_ms?: number;
+  op_outcome?: 'ok' | 'error' | 'refused' | 'dry-run'; // AUDIT_WRITE_FAILED
+  op_error?: ErrorInfo;                                // AUDIT_WRITE_FAILED
+  data?: Record<string, unknown>;                      // sql_error, holder_run_id, ...
 }
 ```
 
-`message` is always one of a small fixed set of strings (`ERROR_MESSAGES` in
-`transport.ts`), keyed by `code` — never the actual ssh/remote stderr text, which is
-discarded entirely by the transport layer before an `ErrorInfo` is ever built. Consumers
-that need programmatic branching should switch on `code`, not parse `message`. The full
-`SshErrorCode` enum and how each value is detected is in `transport.md`.
+`stderr_tail` is not given for `files cat`/`config get`. `db` ops add `error.data.sql_error`
+`{message, detail?, hint?}` from psql's `ERROR:` lines, with the target's user and database masked.
+A timeout keeps what was printed in `data.partial_stdout`.
+
+## Error codes and exit codes
+
+Exit `0` on `ok: true`. Exit `1` when the run failed. Exit `2` when the command line, config or
+request itself was refused. Most of these are decided before any ssh; a few need the host first
+(a path resolved there, `hosts trust`, `recipe migrate --verify`).
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `UNKNOWN_ALIAS` | 2 | the alias is not in `~/.ssh/config` (or an `Include`) and no wildcard `Host` or `Match` could apply to it |
+| `INVALID_ARGS` | 2 | a flag or positional is malformed, missing or out of range |
+| `PARSE_ERROR` | 2 | an unknown or malformed flag |
+| `UNKNOWN_SUBGROUP` | 2 | an unknown group, action or setup sub-group |
+| `VALIDATION_ERROR` | 2 | refused locally: unknown pg-target or recipe, a path off its allowlist, a non-SELECT query |
+| `CONFIG_PARSE_ERROR` | 2 | a config file is malformed (file and line, never the line's content) |
+| `CONFIRMATION_REQUIRED` | 2 | a mutating op without `--yes` |
+| `PROFILE_DENIED` | 2 | the op needs a higher `SSHEPHERD_PROFILE` (or a target's `max_profile` caps it, or the value is unknown) |
+| `DDL_REFUSED` | 2 | `db exec` SQL changes schema or privileges without `--allow-ddl` |
+| `DRY_RUN_UNSUPPORTED` | 2 | `--dry-run` on a command with no plan; nothing ran |
+| `PROBE_NOT_READ_ONLY` | 2 | a probe holds a known write; nothing ran |
+| `LINT_FINDINGS` | 2 | `recipe lint` found errors; see `data.findings` |
+| `MIGRATE_MISMATCH` | 2 | a migrated probe reads differently from its recipe |
+| `RUN_STATE_CORRUPT` | 2 | `runs/<recipe>.json` in the state directory cannot be read; `deploy run`/`wait`/`rollback`/`list`/`gc` refuse and leave the file alone, so no history is lost and no rollback takes another route. Restore the file `error.hint` names, or move it aside |
+| `HOST_KEY_FINGERPRINT_MISMATCH` | 2 | `hosts trust --fingerprint` named no key the host presents, while `known_hosts` trusts none yet or already trusts one it presents (a stale key beside it does not change that) |
+| `KNOWN_HOSTS_UNWRITABLE` | 2 | the alias's `known_hosts` is not writable, is `/dev/null` or not a regular file, or the write did not read back; nothing was recorded |
+| `HOST_KEY_UNKNOWN` | 1 | `known_hosts` has no key; never accepted on first use |
+| `HOST_KEY_CHANGED` | 1 | the host presented a different key than `known_hosts` holds |
+| `CONNECT_TIMEOUT` | 1 | no answer within the connect timeout |
+| `AUTH_FAILED` | 1 | ssh authentication failed |
+| `SSH_TRANSPORT_ERROR` | 1 | ssh failed before the command ran, unclassified |
+| `COMMAND_FAILED` | 1 | the remote command exited non-zero (`remote_exit`) |
+| `COMMAND_TIMEOUT` | 1 | the remote command outran its budget |
+| `LOCK_HELD` | 1 | nothing ran. Either another run holds the alias's lock (`error.data.holder_run_id`, retryable), or the lock could not be created because `/tmp` on the host is not writable, read-only or full (`retryable: false`) |
+| `OUTPUT_TOO_LARGE` | 1 | the output passed the read ceiling and could not be parsed |
+| `AUDIT_WRITE_FAILED` | 1 | a content read finished but could not be audited; `data` keeps its result |
+| `INTERNAL_ERROR` | 1 | a bug, or an unparseable reply from the host |
+
+## Scrubber
+
+Every output that can carry remote text passes one scrubber: secret-named values (`DB_PASSWORD=`,
+`token:`, `"api_key":`), JWTs, `sk-`/`ghp_`/`xox?-` tokens, AWS key ids, PEM private keys, the
+password in `scheme://user:pass@` and `Bearer` tokens become `***`; `PORT=3000` and `DB_HOST=…`
+stay. In `deploy run` output, 3 or more `KEY=value` lines in a row (a step printing a `.env`) have
+every value masked. A per-alias `[<alias>.scrub] extra_patterns = ["regex"]` table in
+`reveal-allowlist.toml` masks anything else that is secret for that host. It is a safety net, not a
+secret detector.
+
+## Audit log
+
+`audit tail` reads `~/.local/state/sshepherd/audit.jsonl` (`SSHEPHERD_STATE_DIR` moves the
+directory, `SSHEPHERD_AUDIT_PATH` names the file). Every mutating op (refusals included) and every
+op that exposes content writes a row: time, alias, command, `args_sha256` (never the values), the
+recipe, target, container, unit or exec definition name, `run_id`, `duration_ms`, `remote_exit`,
+`error_code`, `bytes`.
 
 ## Sizes are always bytes
 
-Every size field across every op (`check disk`'s `disk`/`inodes`, `services stats`'
-`mem_used_bytes`, `db tables`' `size_bytes`, `files cat`'s `size_bytes`, ...) is an integer
-byte count — **never** a human-formatted string like `"3.9Gi"` or `"512M"`. Anywhere the
-underlying tool prints a human size (`docker stats`' `MemUsage`, `du -h`), sshepherd parses
-it into bytes before it ever reaches the envelope.
+Every size field is an integer byte count, never a string like `3.9Gi`.
 
 ## Log lines — `{ ts, stream, text }` + `next_since`
 
-Every `logs *` op returns the shared `LogsResult` shape (`parsers/logs-shape.ts`);
-`deploy logs` returns a plain `{ output: string }` instead (raw `docker compose logs`
-text, not line-shaped) — check the op's own summary via `--help` before assuming a shape.
+Every `logs *` op returns this shape; `deploy logs` returns `{ output: string }`.
 
 ```ts
 interface LogsResult {
-  source: string;             // e.g. "docker:myapp", "compose:/opt/app", "service:nginx"
+  source: string;             // "docker:myapp", "compose:/opt/myapp", "service:nginx"
   lines_returned: number;
   truncated: boolean;         // more lines exist in the window than this page returned
-  kept: 'oldest' | 'newest';  // which end of the window the page holds (see paging)
-  lines: Array<{
-    ts: string | null;
-    stream: 'stdout' | 'stderr';
-    text: string;
-    service?: string;         // `logs compose` only: the compose service that wrote the line
-  }>;
+  kept: 'oldest' | 'newest';  // which end of the window the page holds
+  lines: Array<{ ts: string | null; stream: 'stdout' | 'stderr'; text: string; service?: string }>;
   next_since: string | null;  // exclusive cursor: the last line's instant + 1 ns
 }
 ```
 
-`ts` is `null` when the source has no reliable per-line timestamp (an nginx log line).
-`docker logs` and `docker compose logs` fold stdout and stderr into one stream (`2>&1`, so a
-line a service wrote to stderr is never lost) and print no per-line tag, so their `stream` is
-always `stdout`. For journald sources `stream` is a heuristic: `shapeJournalEntry`
-(`parsers/journal.ts`) maps syslog `PRIORITY <= 3` (err/crit/alert/emerg) to `stderr` and
-everything else to `stdout`. Journald `ts` keeps journald's microseconds.
+`ts` is `null` where the source has no reliable timestamp (nginx). Docker and compose fold stderr
+into stdout (`2>&1`), so their `stream` is always `stdout`; journald maps priority <= 3 to
+`stderr`.
 
-**Paging.** `next_since` is exclusive: passing it as the next call's `--since` never returns
-the same line again (it is the last line's timestamp plus one nanosecond; journalctl gets it as
-`@<epoch>.<microseconds>`). It is `null` when the page returned no line — nothing new yet; keep
-the `--since` you had.
+**Paging.** With `--since` the page holds the **oldest** lines of the window: pass `next_since` as
+the next `--since` until `truncated` is `false`, and every line comes back exactly once. `--tail`
+cannot be combined with `--since`. Without `--since` the page holds the **newest** lines.
+`next_since` is `null` when the page returned nothing: keep the `--since` you had. `--grep` on
+journald matches the message only; on docker, compose and nginx the raw line.
 
-- **With `--since`** the page holds the **oldest** lines of the window (`kept: "oldest"`): it
-  starts at `--since`, and `truncated: true` means a next page exists. Page forward with
-  `--since <next_since>` until `truncated` is `false`; every line comes back exactly once, in
-  order. `--max-lines` sizes the page, and `--limit`/`--max-bytes` cutting it still keep its
-  oldest lines. When a page boundary falls inside one instant, the lines of that instant move to
-  the next page and `next_since` is that instant itself. `--tail` cannot be combined with
-  `--since` (`INVALID_ARGS`).
-- **Without `--since`** the page holds the **newest** lines (`kept: "newest"`, as a tail does),
-  and `truncated: true` means older lines were not returned; `next_since` is for following new
-  lines from here, not for reaching the older ones. `--until` alone returns the newest lines at
-  or before it.
+## Verdict fields — `degraded`, `risk_signals`, `dead_end_risk`
 
-A `--grep` on journald matches the entry's `MESSAGE` only, never its metadata fields; on docker,
-compose and nginx it matches the raw line (for docker that includes the timestamp prefix).
+`check overview`/`mem`/`disk` carry `degraded` (sections whose command failed; their reading is
+`null`, never zero), `risk_signals` (`disk` above 90 % used, `mem_pressure` when PSI memory
+`some avg10` is above 10 %) and `dead_end_risk` (`true` when a reading is at risk, `null` when
+`disk` or `mem` could not be read and nothing known is at risk, else `false`). Read these first.
 
-## Verdict fields — `dead_end_risk`, `degraded`, `risk_signals`
+## Ports
 
-`check overview`/`check mem`/`check disk` each carry:
+`check ports`/`security listeners` return `{proto, local_addr, port, process, pid}`; container port
+mappings are `{host_ip, host_port, container_port, proto}`. Never a raw `ss` line.
 
-- `degraded: string[]` — the sections whose command failed or printed nothing usable
-  (`nproc`, `mem`, `disk`, `uptime`, `inodes`, `top_du`). A degraded section's own reading is
-  `null` (`mem: null`, `nproc: null`), never a zero.
-- `risk_signals: string[]` — the readings past their threshold: `disk` (any filesystem's
-  `use_percent` above **90%**) and `mem_pressure` (PSI memory `some avg10` above **10%**).
-- `dead_end_risk: boolean | null` — `computeDeadEndRisk` (`parsers/verdict.ts`, the one shared
-  implementation): `true` when a reading that came back is at risk, whatever else degraded (a
-  full disk stays a dead end when memory cannot be read); `null` when nothing known is at risk
-  and a section the verdict reads (`disk`, `mem`) degraded — unknown, never an all-clear;
-  otherwise `false`. A degraded `nproc`/`uptime`/`inodes`/`top_du` cannot change it.
+## Confirming a change landed
 
-Both thresholds are named constants (`DISK_USE_PERCENT_RISK_THRESHOLD`,
-`PSI_MEM_SOME_AVG10_RISK_THRESHOLD`) in that one file — this is the field to check first
-when triaging a host, before reading the raw `disk`/`mem`/`psi_mem` arrays yourself.
-
-## Ports — structured, never a raw address string
-
-`check ports`/`security listeners` never return a raw `ss` line like `0.0.0.0:8080`. Every
-listening socket is `{ proto, local_addr, port, process, pid }` (or the `services`-group
-`PortMapping` shape `{ host_ip, host_port, container_port, proto }` for container port
-mappings) — always parsed, never string-matched by a caller.
-
-## Verifying a response
-
-There is no separate `sshepherd verify` composite command (unlike `anywrite`) — every
-sshepherd op is already a single, complete round trip that returns its own envelope, so
-there's nothing to re-fetch and compare. Confirm a mutating op landed by following it with
-the matching read-only op in the same group (e.g. `services restart` then
-`services healthcheck`, `config put` then `config get`, `deploy run` then `deploy status`).
+Follow a mutating op with the matching read: `services restart` then `services healthcheck`,
+`config put` then `config get`, `deploy run` then `deploy status`.

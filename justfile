@@ -24,6 +24,10 @@ release version:
 rollback:
     bash scripts/release.sh rollback
 
+# Rewrite the command table in SKILL.md from the registry.
+gen-skill: install
+    bun run gen-skill
+
 # The skill-doc test: SKILL.md's documented ops must equal the registry.
 check-skill: install
     bun test src/__tests__/skill-doc.test.ts

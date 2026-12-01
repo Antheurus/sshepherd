@@ -81,6 +81,9 @@ workdir = "/opt/myapp"              # required — cwd on the remote for every s
 description = "Laravel app — code baked into image, migrate needs rebuild"
 ```
 
+`SSHEPHERD_CONFIG_DIR` moves tier 3 and the probes; `SSHEPHERD_RECIPES_DIR` points `recipe lint`
+and `deploy list`/`gc` at one directory.
+
 `buildDeployOpContext(recipeName, extraArgs)` loads the recipe fresh and returns
 `{ alias: recipe.alias, args: { ...extraArgs, recipe: recipeName } }` — the same shape
 every other op's `OpContext` uses, so `deploy` ops need no special-casing anywhere except
@@ -159,6 +162,12 @@ An unknown `depends_on` target, or a dependency cycle, is a load error (`loadRec
 throws) — the sort never silently drops or guesses an order. A duplicate step `name` in
 the same recipe is also a load error.
 
+## Behaviour change in 0.4.0: a passing check no longer ends the run
+
+A successful `healthcheck` or `http-probe` step used to exit the whole run, silently skipping every
+later step. Each now runs in its own subshell and the run continues. Check a recipe with steps
+behind one before its first run on 0.4.0 (`recipe migrate` lists them as `now_runs_after_probe`).
+
 ## `[rollback]`
 
 ```toml
@@ -178,9 +187,8 @@ rollback command at all.
 
 ## `--dry-run` — the plan shape
 
-`deploy run <recipe> --dry-run` executes nothing and needs no `--yes` (the confirm gate is
-exempted specifically for dry-run in `executeOp`) — it calls `planRecipe(recipe)` locally
-and returns the fully resolved plan as the envelope's `data`:
+`deploy run <recipe> --dry-run` executes nothing and needs no `--yes`: it calls
+`planRecipe(recipe)` locally and returns the fully resolved plan as the envelope's `data`:
 
 ```json
 {
@@ -266,7 +274,7 @@ run-id directories in which nothing was written within the age, at most 200 per 
 ## `--timeout` — overriding the whole-recipe budget
 
 `deploy run`/`deploy migrate` default to a 300s whole-recipe timeout (`DEPLOY_TIMEOUT_SEC`
-in `src/registry.ts`), wrapped as a remote `timeout <N> --kill-after=10 <script>`. That
+in `src/limits.ts`), wrapped as a remote `timeout -k 10 <N> <script>`. That
 budget covers **the entire recipe**, not per-step — a multi-step recipe with one slow
 statement (a big migration, a slow build) can eat the whole thing on that one step. When a
 step is known to be slow ahead of time, pass `--timeout <seconds>` to raise the ceiling
@@ -279,6 +287,17 @@ sshepherd deploy run big-migration --timeout 900 --yes
 A `SSH_TRANSPORT_ERROR`/`COMMAND_TIMEOUT` on a `deploy run` carries **zero signal** about
 how close the step was to finishing — treat it as "raise `--timeout` and look at what's
 actually happening server-side," not as "the recipe is broken."
+
+## Lock, run state and recovery
+
+A recipe run holds the alias's remote lock, so a second change through that alias is `LOCK_HELD`
+and runs nothing (see `transport.md`).
+
+Run history and snapshots live on the machine that deployed, in `runs/<recipe>.json` under the state
+directory. When that file cannot be read, `deploy run`, `wait`, `rollback`, `list` and `gc` refuse
+with `RUN_STATE_CORRUPT` and leave it untouched. Recover by restoring the file `error.hint` names,
+or by moving it aside: the history starts over, and `rollback` then has no recorded snapshot (it
+runs the `[rollback]` block or refuses).
 
 ## Idle-connection drops (`SSH_TRANSPORT_ERROR` around ~140s) and orphaned remote processes
 
@@ -302,7 +321,7 @@ the exec'd process inside the container** under sshepherd's non-tty invocation �
 like `docker exec postgres psql -c "<slow DELETE>"` wrapped in `timeout 300 ...` can hit
 the 300s wall, sshepherd reports `COMMAND_TIMEOUT`/exit 124, and the `psql` statement
 **keeps running inside the container regardless**, fully unaware anything timed out.
-`--kill-after=10` (added alongside the fix above) guarantees the *local* `ssh`/`sh`/`timeout`
+`-k 10` (added alongside the fix above) guarantees the *local* `ssh`/`sh`/`timeout`
 process tree actually dies, but it structurally cannot reach a process already running
 inside a container's own namespace.
 

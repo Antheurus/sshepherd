@@ -1,102 +1,82 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { applyBlock, renderBlock } from '../../scripts/gen-skill.ts';
 import { getOp, listOps } from '../registry.ts';
 import { SETUP_SUB_GROUPS } from '../setup.ts';
 
-const SKILL_MD_PATH = join(import.meta.dir, '..', '..', 'SKILL.md');
+const REPO = join(import.meta.dir, '..', '..');
+const SKILL_MD_MAX_LINES = 170;
+const skillMd = readFileSync(join(REPO, 'SKILL.md'), 'utf8');
 
-/** Extracts every `sshepherd <group> <action>` command line from SKILL.md's fenced
- *  ```bash blocks — the same lines a reader would copy-paste and run. `setup` lines are
- *  skipped here (validated separately below against `SETUP_SUB_GROUPS`, since `setup` is
- *  deliberately off the registry and would never match `getOp`). */
-function extractDocumentedCommands(skillMd: string): Array<[string, string]> {
-  const commands: Array<[string, string]> = [];
-  const pattern = /^sshepherd (\S+) (\S+)/gm;
-  let match: RegExpExecArray | null;
-  // biome-ignore lint/suspicious/noAssignInExpressions: standard regex-exec-loop idiom
-  while ((match = pattern.exec(skillMd)) !== null) {
-    const group = match[1] as string;
-    const action = match[2] as string;
-    if (group === '<group>' || group === 'setup' || action.startsWith('--')) {
-      continue; // skip the literal usage-shape lines and setup lines (checked separately)
-    }
-    commands.push([group, action]);
-  }
-  return commands;
-}
+/** `<group> <action>` of every `sshepherd ...` line at column 0: the lines `doctor` reads too.
+ *  `setup` lines are checked apart, against `SETUP_SUB_GROUPS`. */
+const documentedOps = [...skillMd.matchAll(/^sshepherd (?!setup )(\S+) (\S+)/gm)].map(
+  (match) => `${match[1]} ${match[2]}`,
+);
+const documentedSetup = [...skillMd.matchAll(/^sshepherd setup (\S+) (\S+)/gm)].map(
+  (match) => `${match[1]} ${match[2]}`,
+);
+const setupActions = SETUP_SUB_GROUPS.flatMap((sub) =>
+  sub.actions.map((action) => `${sub.name} ${action}`),
+);
 
-/** Extracts every `sshepherd setup <sub-group> <action>` command line from SKILL.md's
- *  `# setup` Quick-reference block. */
-function extractDocumentedSetupCommands(skillMd: string): Array<[string, string]> {
-  const commands: Array<[string, string]> = [];
-  const pattern = /^sshepherd setup (\S+) (\S+)/gm;
-  let match: RegExpExecArray | null;
-  // biome-ignore lint/suspicious/noAssignInExpressions: standard regex-exec-loop idiom
-  while ((match = pattern.exec(skillMd)) !== null) {
-    commands.push([match[1] as string, match[2] as string]);
-  }
-  return commands;
-}
-
-describe('SKILL.md — Quick reference has no drift against the registry', () => {
-  const skillMd = readFileSync(SKILL_MD_PATH, 'utf8');
-  const documentedCommands = extractDocumentedCommands(skillMd);
-
-  test('extracted at least one command line per registry op (sanity on the parser itself)', () => {
-    expect(documentedCommands.length).toBeGreaterThanOrEqual(listOps().length);
-  });
-
-  test('every documented `sshepherd <group> <action>` line matches a real registry op', () => {
-    const missing = documentedCommands.filter(([group, action]) => !getOp(group, action));
+describe('SKILL.md — the command table has no drift against the registry', () => {
+  test('every documented op is a real registry op', () => {
+    const missing = documentedOps.filter((command) => {
+      const [group = '', action = ''] = command.split(' ');
+      return !getOp(group, action);
+    });
     expect(missing).toEqual([]);
   });
 
-  test('every registry op appears at least once in the Quick reference (no silent omission)', () => {
-    const documented = new Set(documentedCommands.map(([group, action]) => `${group} ${action}`));
-    const undocumented = listOps()
-      .map((op) => `${op.group} ${op.name}`)
-      .filter((command) => !documented.has(command));
-    expect(undocumented).toEqual([]);
+  test('every registry op is documented exactly once', () => {
+    expect([...documentedOps].sort()).toEqual(
+      listOps()
+        .map((op) => `${op.group} ${op.name}`)
+        .sort(),
+    );
+  });
+
+  test('every setup action is documented exactly once, and nothing else is', () => {
+    expect([...documentedSetup].sort()).toEqual([...setupActions].sort());
+  });
+
+  test('the generated block is what `bun run gen-skill` writes today', () => {
+    expect(skillMd).toContain(renderBlock());
+    expect(applyBlock(skillMd)).toBe(skillMd);
+  });
+
+  test('a mutating op line carries --yes and a read-only one does not', () => {
+    const wrong = listOps().filter((op) => {
+      const prefix = `sshepherd ${op.group} ${op.name} `;
+      const line = skillMd.split('\n').find((l) => l.startsWith(prefix)) ?? '';
+      return / --yes\b/.test(line.split('#')[0] ?? '') !== op.mutating;
+    });
+    expect(wrong.map((op) => `${op.group} ${op.name}`)).toEqual([]);
+  });
+
+  test('the heading counts match listOps() and SETUP_SUB_GROUPS', () => {
+    const heading = skillMd.match(
+      /## Quick reference — (\d+) registry-driven groups \((\d+) ops\) \+ 1 `setup` group \((\d+) sub-groups, (\d+) actions\)/,
+    );
+    expect(heading?.slice(1).map(Number)).toEqual([
+      new Set(listOps().map((op) => op.group)).size,
+      listOps().length,
+      SETUP_SUB_GROUPS.length,
+      setupActions.length,
+    ]);
   });
 });
 
-describe('SKILL.md — setup section has no drift against SETUP_SUB_GROUPS', () => {
-  const skillMd = readFileSync(SKILL_MD_PATH, 'utf8');
-  const documentedSetupCommands = extractDocumentedSetupCommands(skillMd);
-
-  test('every documented `sshepherd setup <sub-group> <action>` line matches a real setup action', () => {
-    const missing = documentedSetupCommands.filter(
-      ([subGroup, action]) =>
-        !SETUP_SUB_GROUPS.some((sub) => sub.name === subGroup && sub.actions.includes(action)),
-    );
-    expect(missing).toEqual([]);
+describe('SKILL.md — size and references', () => {
+  test(`stays within ${SKILL_MD_MAX_LINES} lines`, () => {
+    expect(skillMd.split('\n').length - 1).toBeLessThanOrEqual(SKILL_MD_MAX_LINES);
   });
 
-  test('every setup sub-group/action appears at least once in the Quick reference', () => {
-    const documented = new Set(
-      documentedSetupCommands.map(([subGroup, action]) => `${subGroup} ${action}`),
-    );
-    const undocumented = SETUP_SUB_GROUPS.flatMap((sub) =>
-      sub.actions.map((action) => `${sub.name} ${action}`),
-    ).filter((command) => !documented.has(command));
-    expect(undocumented).toEqual([]);
-  });
-
-  test("Quick reference heading's counts match listOps()/SETUP_SUB_GROUPS (no stale numbers)", () => {
-    const headingMatch = skillMd.match(
-      /## Quick reference — (\d+) registry-driven groups \((\d+) ops\) \+ 1 `setup` group \((\d+) sub-groups, (\d+) actions\)/,
-    );
-    expect(headingMatch).not.toBeNull();
-    const [, groupsCount, opsCount, setupSubGroupsCount, setupActionsCount] =
-      headingMatch as RegExpMatchArray;
-
-    const registryGroupCount = new Set(listOps().map((op) => op.group)).size;
-    const setupActionsTotal = SETUP_SUB_GROUPS.reduce((sum, sub) => sum + sub.actions.length, 0);
-
-    expect(Number(groupsCount)).toBe(registryGroupCount);
-    expect(Number(opsCount)).toBe(listOps().length);
-    expect(Number(setupSubGroupsCount)).toBe(SETUP_SUB_GROUPS.length);
-    expect(Number(setupActionsCount)).toBe(setupActionsTotal);
+  test('every references/*.md it names exists', () => {
+    const named = [...new Set(skillMd.match(/references\/[a-z0-9-]+\.md/g) ?? [])];
+    expect(named).toContain('references/incidents.md');
+    expect(named.filter((path) => !existsSync(join(REPO, path)))).toEqual([]);
   });
 });
