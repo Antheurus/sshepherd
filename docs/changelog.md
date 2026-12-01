@@ -1,5 +1,13 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.30 — Move your recipes to the new format without touching the originals
+
+- `sshepherd recipe migrate --dry-run` shows what would change; `--out <folder>` writes a migrated copy. Your current config is only read.
+- Read-only recipes become probes (no `--yes`), copies that differ only by server become one recipe, and production database targets are limited to reading.
+- `recipe migrate --verify <server> <probe>` checks that a new probe shows the same output as the recipe it replaces.
+- `SSHEPHERD_CONFIG_DIR` points sshepherd at another config folder.
+- Action: review the migrated copy before swapping it in with `scripts/landing-config-swap.sh`.
+
 ## v0.4.0-rc.29 — Hidden writes are caught, ordinary reads run
 
 - A command that writes is now refused however it is wrapped: inside shell syntax that Debian, Alpine and bash read differently, or handed to another shell or program (`env -S`, `ssh`, `su -c`, a heredoc or pipe into `sh`, `psql \\!`, `tar --to-command`, git external commands). Probes, `recipe lint` and read-only exec definitions use the same check.

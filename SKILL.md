@@ -123,6 +123,7 @@ The **first positional** differs by group:
 | `audit tail` | *(none — reads the local audit log, no ssh)* | — |
 | `probe run` | `<probe>` — a file name in `~/.config/sshepherd/probes/` (alias from the file or `--alias`) | `recipes.ts` |
 | `recipe lint` | `<recipe>`, or none with `--all` (reads local files, no ssh) | `recipes.ts` |
+| `recipe migrate` | none with `--dry-run` / `--out <dir>` (local); `<probe>` with `--verify <alias>` | `recipe-migrate.ts` |
 | every other group | `<alias>` — an ssh alias from `~/.ssh/config` | — |
 
 ## Global flags
@@ -159,7 +160,7 @@ Exit codes: `0` success, `1` the op ran and failed (transport/command error, or 
 `CONFIRMATION_REQUIRED`), `2` a usage error (unknown group/action, missing required
 argument — no ssh connection was attempted).
 
-## Quick reference — 18 registry-driven groups (87 ops) + 1 `setup` group (7 sub-groups, 16 actions)
+## Quick reference — 18 registry-driven groups (88 ops) + 1 `setup` group (7 sub-groups, 16 actions)
 
 ```bash
 # hosts
@@ -307,6 +308,9 @@ sshepherd probe run app-health --alias web-01 --param service=app    # steps: sh
 # recipe (checks recipe files, runs nothing; error findings are LINT_FINDINGS, exit 2, with data.findings)
 sshepherd recipe lint myapp-deploy
 sshepherd recipe lint --all --max-bytes 2097152                          # SSHEPHERD_RECIPES_DIR lints another directory
+sshepherd recipe migrate --dry-run --max-bytes 2097152                    # what migrating a copy of the config would change
+sshepherd recipe migrate --out ~/.config/sshepherd.v2-staging             # write the migrated copy; the source is only read
+SSHEPHERD_CONFIG_DIR=~/.config/sshepherd.v2-staging sshepherd recipe migrate --verify web-01 app-health
 
 # setup — agent-invocable; install's credential boundary is the one exception (see Gotchas #9)
 sshepherd setup ssh-alias register myserver --host 1.2.3.4 --user deploy --yes

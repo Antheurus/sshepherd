@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
+import { configDir } from '../config-dir.ts';
 import { describeError, execReadOnlyWarning } from '../errors.ts';
 import {
   GIT_READ_OVERRIDES,
@@ -2294,7 +2294,7 @@ export function defaultExecDir(): string {
   if (override && override.length > 0) {
     return override;
   }
-  return join(homedir(), '.config', 'sshepherd', 'exec');
+  return join(configDir(), 'exec');
 }
 
 const fileLabel = (alias: string): string => `~/.config/sshepherd/exec/${alias}.toml`;

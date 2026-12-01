@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { configDir } from '../config-dir.ts';
 import { PROBE_MAX_WARNINGS, PROBE_TIMEOUT_SEC } from '../limits.ts';
 import { arg, optStrOrNull, reqStr } from '../op-args.ts';
 import { type GuardReport, guardShell } from '../probe-guard.ts';
@@ -32,12 +32,10 @@ const PROBE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
  *  without `--yes`, so a file that came with a cloned repository must not be one. */
 export function defaultProbesDir(): string {
   const override = process.env.SSHEPHERD_PROBES_DIR;
-  return override && override.length > 0
-    ? override
-    : join(homedir(), '.config', 'sshepherd', 'probes');
+  return override && override.length > 0 ? override : join(configDir(), 'probes');
 }
 
-function probePath(name: string): string {
+export function probePath(name: string): string {
   const dir = defaultProbesDir();
   const path = join(dir, `${name}.toml`);
   if (PROBE_NAME.test(name) && existsSync(path)) {
@@ -132,9 +130,18 @@ interface ProbeCheck {
  *  built for the host when a step holds a command sshepherd knows writes. */
 function checkProbe(ctx: OpContext): ProbeCheck {
   const name = reqStr(ctx, 'probe');
-  const path = probePath(name);
+  return checkReadOnly(name, probePath(name), ctx.alias, optStrOrNull(ctx, 'param'));
+}
+
+/** The probe rules applied to any recipe-format file. */
+export function checkReadOnly(
+  name: string,
+  path: string,
+  alias: string,
+  param: string | null,
+): ProbeCheck {
   const declared = rawStepTables(readProbeToml(name, path));
-  const recipe = bindRecipe(loadRecipe(name, path), ctx.alias, optStrOrNull(ctx, 'param'), true);
+  const recipe = bindRecipe(loadRecipe(name, path), alias, param, true);
   const writes: string[] = [];
   const unverified: ProbeCheck['unverified'] = [];
   for (const step of recipe.steps) {

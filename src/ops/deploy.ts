@@ -10,8 +10,9 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { configDir } from '../config-dir.ts';
 import { describeError } from '../errors.ts';
 import {
   DEPLOY_DETACH_LAUNCH_TIMEOUT_SEC,
@@ -1597,7 +1598,7 @@ function recipesDirs(): Array<{ dir: string; source: ListedRecipe['source']; pat
   return [
     { dir: join(process.cwd(), '.sshepherd'), source: 'repo', pattern: /^deploy\.(.+)\.toml$/ },
     {
-      dir: join(homedir(), '.config', 'sshepherd', 'recipes'),
+      dir: join(configDir(), 'recipes'),
       source: 'user',
       pattern: /^(.+)\.toml$/,
     },

@@ -42,6 +42,7 @@ const ERROR_MESSAGES: Record<SshErrorCode, string> = {
   LINT_FINDINGS: 'The lint found errors in the recipes it checked',
   DRY_RUN_UNSUPPORTED: '--dry-run was given to an op that has no plan to preview, so nothing ran',
   RUN_STATE_CORRUPT: 'The run state file of a deploy recipe cannot be read',
+  MIGRATE_MISMATCH: 'A migrated probe reads differently from the recipe it replaces',
   INTERNAL_ERROR: 'sshepherd failed while running the op',
 };
 
@@ -158,6 +159,10 @@ const GUIDANCE: Record<SshErrorCode, Guidance> = {
   },
   RUN_STATE_CORRUPT: {
     hint: 'Restore the run state file the error names, or move it aside to start that recipe history over.',
+    retryable: false,
+  },
+  MIGRATE_MISMATCH: {
+    hint: 'Read data.differences. Host drift between the two runs: verify again; otherwise keep the old recipe.',
     retryable: false,
   },
   INTERNAL_ERROR: {

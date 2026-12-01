@@ -82,6 +82,7 @@ export type SshErrorCode =
   | 'LINT_FINDINGS'
   | 'DRY_RUN_UNSUPPORTED'
   | 'RUN_STATE_CORRUPT'
+  | 'MIGRATE_MISMATCH'
   | 'INTERNAL_ERROR';
 
 /**

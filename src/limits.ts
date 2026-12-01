@@ -578,3 +578,13 @@ export const DEPLOY_GC_REMOTE_TIMEOUT_SEC = 60;
  *  last 4 MiB are kept (a failure is at the end), so one build never writes more than 5 MiB. */
 export const DEPLOY_BUILD_LOG_HEAD_BYTES = 1_048_576;
 export const DEPLOY_BUILD_LOG_TAIL_BYTES = 4_194_304;
+
+// -- recipe migrate ---------------------------------------------------------------------------
+
+/** A recipe file untouched this long is listed as stale (listed only, never archived for it): the
+ *  age `deploy gc` uses by default. */
+export const RECIPE_MIGRATE_STALE_DAYS = DEPLOY_GC_DEFAULT_AGE_DAYS;
+/** Budget of one `recipe migrate --verify`: the probe's 120 s twice, old steps then new. */
+export const RECIPE_MIGRATE_TIMEOUT_SEC = 240;
+/** Differing lines one `--verify` returns: enough to see the cause without echoing both outputs. */
+export const RECIPE_MIGRATE_MAX_DIFF_LINES = 40;

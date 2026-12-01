@@ -1,21 +1,30 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { configDir } from '../config-dir.ts';
 import { describeError } from '../errors.ts';
 import {
   MIN_SECRET_CHARS,
   RECIPE_LINT_MAX_FILES,
   RECIPE_LINT_MAX_STEP_CHARS,
   RECIPE_LINT_TIMEOUT_SEC,
+  RECIPE_MIGRATE_MAX_DIFF_LINES,
+  RECIPE_MIGRATE_TIMEOUT_SEC,
 } from '../limits.ts';
-import { arg, optBool, optStrOrNull } from '../op-args.ts';
-import { loadRecipe, type Recipe, type RecipeStep, resolveRecipePath } from '../recipes.ts';
+import { arg, optBool, optStrOrNull, reqStr } from '../op-args.ts';
+import { type MigrateReport, migrateConfig } from '../recipe-migrate.ts';
+import {
+  buildRunScript,
+  loadRecipe,
+  type Recipe,
+  type RecipeStep,
+  resolveRecipePath,
+} from '../recipes.ts';
 import { scrub } from '../scrub.ts';
 import { didYouMean } from '../suggest.ts';
 import { parseTomlFile } from '../toml-parse.ts';
-import { type ErrorInfo, OpError, type OpSpec } from '../types.ts';
+import { type ErrorInfo, type OpContext, OpError, type OpSpec } from '../types.ts';
 import { loadConfigAllowlist, loadFilesAllowlist } from './config.ts';
-import { guardStep, rawStepTables } from './probe.ts';
+import { checkReadOnly, guardStep, probePath, rawStepTables } from './probe.ts';
 
 export type LintSeverity = 'error' | 'warning';
 
@@ -52,7 +61,7 @@ function recipeFiles(): RecipeFile[] {
       ? [{ dir: override, pattern: /^(.+)\.toml$/ }]
       : [
           { dir: join(process.cwd(), '.sshepherd'), pattern: /^deploy\.(.+)\.toml$/ },
-          { dir: join(homedir(), '.config', 'sshepherd', 'recipes'), pattern: /^(.+)\.toml$/ },
+          { dir: join(configDir(), 'recipes'), pattern: /^(.+)\.toml$/ },
         ];
   const files = new Map<string, string>();
   for (const { dir, pattern } of sources) {
@@ -130,7 +139,9 @@ const PINNED_SHA =
  *  The scrubber masks output, so it also masks `PASSWORD="$X"`, `KEY=$(...)` and the empty
  *  `KEY=` of a grep pattern; none of those puts a secret in the file. */
 export function holdsLiteralSecret(source: string): boolean {
-  const line = source.replace(/=(["'])(?=[\s)\]|;&,$]|$)/g, '$1');
+  const line = source
+    .replace(/=(["'])(?=[\s)\]|;&,$]|$)/g, '$1')
+    .replace(/(\bin\s*)[([{](?:\s*(["'])[A-Za-z_]+\2\s*,?)+\s*[)\]}]/g, '$1()');
   const { value, count } = scrub({ run: line }, { maskAddresses: false });
   if (count === 0) {
     return false;
@@ -143,7 +154,7 @@ export function holdsLiteralSecret(source: string): boolean {
   }
   return masked.some((span) => {
     const bare = span.replace(/^[\s"'\\=]+/, '');
-    if (/^(?:\$|<|%\{|\/|https?:\/\/)/.test(bare)) {
+    if (/^(?:\$|<|%\{|\/|https?:\/\/|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\()/.test(bare)) {
       return false;
     }
     const literal = bare.replace(/\$\{[^}]*\}?|\$\([^)]*\)?|\$\w+/g, '');
@@ -233,7 +244,7 @@ function lintWorkdir(recipe: Recipe, allowed: Record<string, string[]>[], add: A
   }
 }
 
-function lintFile(file: RecipeFile, allowed: Record<string, string[]>[]): LintFinding[] {
+export function lintFile(file: RecipeFile, allowed: Record<string, string[]>[]): LintFinding[] {
   const findings: LintFinding[] = [];
   const add: Add = (severity, rule, message, step) => {
     findings.push({
@@ -329,4 +340,141 @@ const recipeLint: OpSpec<LintReport> = {
   resultError: lintVerdict,
 };
 
-export const recipeOps: OpSpec[] = [recipeLint as OpSpec];
+const OLD_MARKER = '__SSHEPHERD_MIGRATE_OLD__';
+const NEW_MARKER = '__SSHEPHERD_MIGRATE_NEW__';
+
+/** Where the pre-migration file of a probe is: beside the other recipes, or archived. */
+function originalRecipePath(name: string): string {
+  const recipes = join(configDir(), 'recipes');
+  const found = [join(recipes, `${name}.toml`), join(recipes, '.archive', `${name}.toml`)].find(
+    existsSync,
+  );
+  if (found === undefined) {
+    throw new OpError('VALIDATION_ERROR', `no recipe '${name}' to compare the probe against`, {
+      hint: 'recipe migrate keeps the original in recipes/.archive/; set SSHEPHERD_CONFIG_DIR to the migrated tree.',
+    });
+  }
+  return found;
+}
+
+/** Both sides are judged read-only before anything is built: `--verify` never takes `--yes`. */
+function verifyScript(ctx: OpContext): string {
+  const name = reqStr(ctx, 'probe');
+  const probe = checkReadOnly(name, probePath(name), ctx.alias, null).recipe;
+  const old = checkReadOnly(name, originalRecipePath(name), ctx.alias, null).recipe;
+  const script = (recipe: Recipe): string => buildRunScript(recipe.steps, recipe.workdir);
+  return `${script(old)}; echo "${OLD_MARKER} $?"; ${script(probe)}; echo "${NEW_MARKER} $?"`;
+}
+
+/** What differs between two reads of the same host a moment apart: clocks, ages and load. */
+function normalizeOutput(text: string): string[] {
+  return text
+    .replace(
+      /\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z| ?[+-]\d{2}:?\d{2}| UTC)?/g,
+      '<time>',
+    )
+    .replace(/\b\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?\b/g, '<clock>')
+    .replace(
+      /\b(about |less than )?(an?|\d+) (second|minute|hour|day|week|month|year)s?\b/gi,
+      '<age>',
+    )
+    .replace(/load average: .*/g, 'load average: <load>')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line !== '');
+}
+
+export interface VerifyReport {
+  probe: string;
+  identical: boolean;
+  old_exit: number;
+  new_exit: number;
+  old_lines: number;
+  new_lines: number;
+  differences: string[];
+}
+
+export function compareRuns(probe: string, stdout: string): VerifyReport {
+  const parts = new RegExp(
+    `^([\\s\\S]*?)^${OLD_MARKER} (\\d+)\\n([\\s\\S]*?)^${NEW_MARKER} (\\d+)`,
+    'm',
+  ).exec(stdout);
+  if (parts === null) {
+    throw new OpError('VALIDATION_ERROR', 'the output of the two runs is incomplete', {
+      hint: 'Raise --max-bytes or --timeout and verify again.',
+    });
+  }
+  const [, oldText = '', oldExit, newText = '', newExit] = parts;
+  const before = normalizeOutput(oldText);
+  const after = normalizeOutput(newText);
+  const differences: string[] = [];
+  for (let line = 0; line < Math.max(before.length, after.length); line += 1) {
+    if (before[line] !== after[line] && differences.length < RECIPE_MIGRATE_MAX_DIFF_LINES) {
+      differences.push(`${line + 1}: -${before[line] ?? ''} +${after[line] ?? ''}`);
+    }
+  }
+  return {
+    probe,
+    identical: differences.length === 0 && oldExit === newExit,
+    old_exit: Number(oldExit),
+    new_exit: Number(newExit),
+    old_lines: before.length,
+    new_lines: after.length,
+    differences,
+  };
+}
+
+const previewing = (ctx: OpContext): boolean => optBool(ctx, 'dry-run', false);
+
+function runMigrate(ctx: OpContext): MigrateReport {
+  if (verifying(ctx)) {
+    // reached only under --dry-run: without it --verify has a remote command
+    throw new OpError('DRY_RUN_UNSUPPORTED', '--verify runs on the host and has no preview');
+  }
+  const out = optStrOrNull(ctx, 'out');
+  if ((out === null) === !optBool(ctx, 'dry-run', false)) {
+    throw new OpError('INVALID_ARGS', 'recipe migrate takes --dry-run, --out <dir> or --verify', {
+      next: 'sshepherd recipe migrate --dry-run',
+    });
+  }
+  const allowed = [loadFilesAllowlist(), loadConfigAllowlist()];
+  return migrateConfig(configDir(), out, (name, path) => lintFile({ name, path }, allowed));
+}
+
+const verifying = (ctx: OpContext): boolean => optStrOrNull(ctx, 'verify') !== null;
+
+const recipeMigrate: OpSpec<MigrateReport | VerifyReport> = {
+  group: 'recipe',
+  name: 'migrate',
+  summary:
+    'Migrate a copy of the config tree (--dry-run or --out), or --verify a probe against its old recipe.',
+  args: [
+    arg('probe', 'positional', false, 'With --verify: the probe to compare with its old recipe.'),
+    arg('out', 'flag', false, 'Write the migrated copy into this new or empty directory.'),
+    arg('verify', 'flag', false, 'An ssh alias: run old and new read-only steps there and diff.'),
+    arg('dry-run', 'flag', false, 'Report what would change; nothing is kept.'),
+  ],
+  mutating: false,
+  exposes: 'content',
+  maskEnvBlocks: true,
+  timeoutSec: RECIPE_MIGRATE_TIMEOUT_SEC,
+  truncateKeeps: 'head',
+  output: 'raw',
+  buildRemote: (ctx) => (verifying(ctx) && !previewing(ctx) ? verifyScript(ctx) : null),
+  runLocal: (ctx) => runMigrate(ctx),
+  // its --dry-run is its own report, read from local files only
+  ownDryRun: true,
+  plan: () => ({
+    remote_command: null,
+    local_action: 'report what migrating a copy of the config tree would change',
+    undo: 'Nothing to undo: the source tree is only read.',
+  }),
+  shape: (parsed, ctx) =>
+    verifying(ctx) ? compareRuns(reqStr(ctx, 'probe'), String(parsed)) : (parsed as MigrateReport),
+  resultError: (data) =>
+    (data as Partial<VerifyReport>).identical === false
+      ? describeError('MIGRATE_MISMATCH', 'the probe and its old recipe read differently; see data')
+      : undefined,
+};
+
+export const recipeOps: OpSpec[] = [recipeLint as OpSpec, recipeMigrate as OpSpec];

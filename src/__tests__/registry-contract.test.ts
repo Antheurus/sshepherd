@@ -15,6 +15,7 @@ const ALIAS = 'contract-host';
 const REMOTE_PATH = '/opt/app/config.yml';
 const DEMO_RECIPE_PATH = join(import.meta.dir, 'fixtures', 'deploy.demo.toml');
 const ENV_KEYS = [
+  'SSHEPHERD_CONFIG_DIR',
   'SSHEPHERD_FILES_ALLOWLIST_PATH',
   'SSHEPHERD_CONFIG_ALLOWLIST_PATH',
   'SSHEPHERD_TARGETS_PATH',
@@ -57,6 +58,8 @@ const UNAUDITED_MUTATING_OPS: string[] = [];
 /** Read-only ops that still need more than `read`, each with the reason a reviewer accepted:
  *  they change nothing the caller keeps, but act on the server while they run. */
 const READ_ONLY_ABOVE_READ: Record<string, string> = {
+  'recipe migrate':
+    '--out writes a copy of the local config tree; local config writes need admin, as in setup',
   'db backup-verify':
     'creates, restores into and drops a throwaway database as the write login; disk and load on the database server',
 };
@@ -71,7 +74,7 @@ const OWN_DRY_RUN: Record<string, string> = {
 };
 
 /** Read-only ops that still declare a `plan()`: they run a command a caller may want to see first. */
-const PLANNING_READ_OPS = ['exec run'];
+const PLANNING_READ_OPS = ['exec run', 'recipe migrate'];
 
 /** Mutating ops that take no remote lock, each with the reason: they change only this machine. */
 const NO_REMOTE_LOCK: Record<string, string> = {
@@ -120,6 +123,8 @@ beforeAll(() => {
     },
   );
   process.env.SSHEPHERD_EXEC_DIR = join(scratch, 'exec');
+  mkdirSync(join(scratch, 'config', 'recipes'), { recursive: true });
+  process.env.SSHEPHERD_CONFIG_DIR = join(scratch, 'config');
   mkdirSync(join(scratch, 'probes'));
   writeFileSync(
     join(scratch, 'probes', 'demo.toml'),

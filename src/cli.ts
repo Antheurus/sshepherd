@@ -131,6 +131,7 @@ const USER_ERROR_CODES: ReadonlySet<SshErrorCode> = new Set([
   'LINT_FINDINGS',
   'DRY_RUN_UNSUPPORTED',
   'RUN_STATE_CORRUPT',
+  'MIGRATE_MISMATCH',
 ]);
 
 /** Prints an envelope the CLI built itself (doctor, an argument error, the catch-all), which never
@@ -309,7 +310,8 @@ function buildOpContext(
     return { alias: '', args: mapArgsToCtx(op, positionals, flags) };
   }
   if (group === 'recipe') {
-    return { alias: '', args: mapArgsToCtx(op, positionals, flags) };
+    const args = mapArgsToCtx(op, positionals, flags);
+    return { alias: typeof args.verify === 'string' ? args.verify : '', args };
   }
   if (group === 'probe') {
     const args = mapArgsToCtx(op, positionals, flags);

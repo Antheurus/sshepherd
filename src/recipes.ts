@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { configDir } from './config-dir.ts';
 import {
   DB_EXEC_MAX_SQL_BYTES,
   DB_QUERY_MAX_ROWS,
@@ -316,7 +316,7 @@ export function resolveRecipePath(name: string): string {
   if (existsSync(inRepo)) {
     return inRepo;
   }
-  return join(homedir(), '.config', 'sshepherd', 'recipes', `${name}.toml`);
+  return join(configDir(), 'recipes', `${name}.toml`);
 }
 
 /** Recipe names that resolve today: `.sshepherd/deploy.<name>.toml` in the working directory
@@ -325,7 +325,7 @@ function listRecipeNames(): string[] {
   const names: string[] = [];
   const sources: Array<{ dir: string; pattern: RegExp }> = [
     { dir: join(process.cwd(), '.sshepherd'), pattern: /^deploy\.(.+)\.toml$/ },
-    { dir: join(homedir(), '.config', 'sshepherd', 'recipes'), pattern: /^(.+)\.toml$/ },
+    { dir: join(configDir(), 'recipes'), pattern: /^(.+)\.toml$/ },
   ];
   for (const { dir, pattern } of sources) {
     let files: string[] = [];
