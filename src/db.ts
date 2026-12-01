@@ -1323,7 +1323,7 @@ function execStatementPin(statementTimeoutSec: number): string {
  * and `EXEC_BEGIN_MARKER` (xid, pid, backend start) on stdout, then per statement the pin (parser
  * settings and timers), the statement as its own buffer and an echo of psql's `ROW_COUNT`; then a
  * server-side check that the transaction-local copy of the xid still matches, `EXEC_END_MARKER`
- * with the open xid, and `COMMIT` or (a dry run) `ROLLBACK`. `ON_ERROR_STOP` ends psql at the first
+ * with the open xid, and `COMMIT` or (a rehearsal) `ROLLBACK`. `ON_ERROR_STOP` ends psql at the first
  * failing statement and the server rolls the open transaction back when the connection closes.
  *
  * psql runs as the `"$@"` of one `sh -c` (its argv handed over as arguments, so each buffer is

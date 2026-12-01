@@ -1123,7 +1123,7 @@ interface DbExecStatement {
 }
 
 interface DbExecResult {
-  dry_run: boolean;
+  rollback: boolean;
   committed: boolean;
   sql_sha256: string;
   tables: string[];
@@ -1141,7 +1141,7 @@ function refineExecError(
     return {
       ...describeError(
         'COMMAND_FAILED',
-        'db exec: the transaction db exec opened was ended inside the file (a COMMIT or ROLLBACK db exec did not see), so statements before it may already be committed, dry run or not',
+        'db exec: the transaction db exec opened was ended inside the file (a COMMIT or ROLLBACK db exec did not see), so statements before it may already be committed, with --rollback or without',
         {
           hint: 'Check the touched tables by hand before running anything again, and report the file: its statements were split differently by Postgres than by db exec.',
         },
@@ -1172,7 +1172,7 @@ const dbExec: OpSpec<DbExecResult> = {
   group: 'db',
   name: 'exec',
   summary:
-    "Governed SQL writes from a local file: one transaction as the target's write_role, per-statement row counts; --dry-run rolls back; DDL needs --allow-ddl.",
+    "Governed SQL writes from a local file: one transaction as the target's write_role, per-statement row counts; --rollback rehearses it; DDL needs --allow-ddl.",
   args: [
     arg(
       'target',
@@ -1186,11 +1186,12 @@ const dbExec: OpSpec<DbExecResult> = {
       true,
       `Local .sql file, at most ${DB_EXEC_MAX_SQL_BYTES} bytes and ${DB_EXEC_MAX_STATEMENTS} statements; no BEGIN/COMMIT, no psql meta-commands.`,
     ),
+    DRY_RUN_ARG,
     arg(
-      'dry-run',
+      'rollback',
       'flag',
       false,
-      'Runs every statement for real, reports the row counts, then ROLLBACK: not a simulation (sequences advance, rows lock, triggers fire). Needs the deploy profile and writes an audit row.',
+      'Runs every statement for real, reports the row counts, then ROLLBACK: not a simulation (sequences advance, rows lock, triggers fire), so it needs --yes like a commit.',
     ),
     arg(
       'allow-ddl',
@@ -1214,7 +1215,7 @@ const dbExec: OpSpec<DbExecResult> = {
       conn,
       budgetSec(ctx, DB_EXEC_TIMEOUT_SEC),
       statements.map((statement) => statement.text),
-      !optBool(ctx, 'dry-run', false),
+      !optBool(ctx, 'rollback', false),
     );
     const bytes = Buffer.byteLength(command, 'utf8');
     if (bytes > DB_EXEC_MAX_COMMAND_BYTES) {
@@ -1228,10 +1229,9 @@ const dbExec: OpSpec<DbExecResult> = {
     }
     return command;
   },
-  ownDryRun: true,
   plan: (ctx) => ({
     remote_command: dbExec.buildRemote(ctx),
-    undo: `sshepherd keeps no copy of the rows a db exec changes; take one first with sshepherd db backup ${reqStr(ctx, 'target')} --yes, and review the change with --dry-run, which runs it and rolls it back.`,
+    undo: `sshepherd keeps no copy of the rows a db exec changes; take one first with sshepherd db backup ${reqStr(ctx, 'target')} --yes, and rehearse the change with --rollback --yes, which runs it and rolls it back.`,
   }),
   shapeError: (raw) => ({
     committed: raw.commandStderr.includes(EXEC_TXN_ENDED_MARKER) ? null : false,
@@ -1247,7 +1247,7 @@ const dbExec: OpSpec<DbExecResult> = {
     }
     const { infos } = execPlan(ctx);
     return {
-      dry_run: optBool(ctx, 'dry-run', false),
+      rollback: optBool(ctx, 'rollback', false),
       committed: done === 'committed',
       sql_sha256: sha256Hex(readExecSql(ctx)),
       tables: tablesOfStatements(infos),

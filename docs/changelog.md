@@ -8,6 +8,12 @@
 - More commands are recognised as writes (firewall, mount, time and host name, git config and remote changes, database dumps to a file, archive extraction).
 - Some commands that only read now carry a warning, for example `(( n > 5 ))`, which plain `sh` would treat as writing a file.
 
+## v0.4.0-rc.28 — `--dry-run` never runs anything
+
+- `--dry-run` now never executes. Commands that change something, and `exec run`, show what they would do; every other command refuses it with `DRY_RUN_UNSUPPORTED`. Before, `exec run ... --dry-run` ran the command on the server.
+- Action required: to rehearse SQL with a rollback, use `db exec ... --rollback --yes` (was `--dry-run`). `--dry-run` now only shows the planned command.
+- Action required: to see a host's key fingerprints, use `hosts fingerprints <alias>` (was `hosts trust <alias> --dry-run`).
+
 ## v0.4.0-rc.23 — Probes catch commands hidden in more shell syntax
 
 - `probe run` now refuses a command that writes or deletes when it sits inside a heredoc (`<<EOF`), `((...))`, `[[...]]` or a `function name { ... }` block. Before, some of these ran without any warning. `recipe lint` and read-only exec definitions use the same check.

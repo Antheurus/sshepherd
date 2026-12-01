@@ -33,6 +33,10 @@ option off its allowlist, an unlisted wrapper option or variable) runs with an
 [Warn by default](#warn-by-default-strict_readonly-refuses) and
 [What a read-only definition can run](#what-a-read-only-definition-can-run)).
 
+`--dry-run` never executes; plan or `DRY_RUN_UNSUPPORTED`. `exec run` and `exec change` return
+their plan: the remote command, and for `exec run` also `alias` and `definition {name, argv,
+container, read_only}` with the params bound; a definition that may write carries its warning.
+
 ## The definition file
 
 `~/.config/sshepherd/exec/<alias>.toml` (`SSHEPHERD_EXEC_DIR` overrides the directory). It is refused

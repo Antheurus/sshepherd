@@ -375,7 +375,7 @@ describe('setup ssh-alias adopt-env', () => {
       key_installed: false,
       reason: 'HOST_KEY_UNKNOWN',
     });
-    expect(result.data?.[0]?.next).toStartWith('sshepherd hosts trust proj --dry-run');
+    expect(result.data?.[0]?.next).toStartWith('sshepherd hosts fingerprints proj');
     expect(spawned).toEqual([]);
   });
 

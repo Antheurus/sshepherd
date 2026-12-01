@@ -71,10 +71,10 @@ an interactive prompt (password, host-key confirmation, passphrase), so BatchMod
 ssh fail fast instead of hanging forever. For the same reason sshepherd never passes `-t`
 (no pseudo-tty). Every connection (ControlMaster open, command, tunnel) passes
 `-o StrictHostKeyChecking=yes`, which beats whatever the ssh config says: an unknown or changed
-host key fails the call, never `no` or `accept-new`. The one place a key is fetched is
-`hosts trust`, which connects once with `accept-new` into a throwaway known_hosts,
+host key fails the call, never `no` or `accept-new`. A key is fetched only by `hosts fingerprints` and
+`hosts trust`, which connect once with `accept-new` into a throwaway known_hosts,
 `PreferredAuthentications=none` (nothing authenticates or runs on the unverified host) and
-`ControlPath=none`, then records the key in the alias's real `UserKnownHostsFile` only when
+`ControlPath=none`, `hosts trust` then records the key in the alias's real `UserKnownHostsFile` only when
 `--fingerprint` matches it (`--yes`), replacing that host's older plain or hashed entries.
 
 ## Error classification (`classify` in `transport.ts`)

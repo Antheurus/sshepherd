@@ -40,6 +40,7 @@ const ERROR_MESSAGES: Record<SshErrorCode, string> = {
   LOCK_HELD: "Another sshepherd run holds this alias's remote lock, so nothing ran",
   PROBE_NOT_READ_ONLY: 'The probe holds a command that changes something, so nothing ran',
   LINT_FINDINGS: 'The lint found errors in the recipes it checked',
+  DRY_RUN_UNSUPPORTED: '--dry-run was given to an op that has no plan to preview, so nothing ran',
   INTERNAL_ERROR: 'sshepherd failed while running the op',
 };
 
@@ -68,17 +69,17 @@ const GUIDANCE: Record<SshErrorCode, Guidance> = {
   HOST_KEY_CHANGED: {
     hint: 'The host presented a different key than known_hosts holds (a reinstalled server, or someone in the middle); a human confirms the new fingerprint out of band, then records it with hosts trust --fingerprint <SHA256:...> --yes.',
     retryable: false,
-    next: `sshepherd hosts trust ${ALIAS_PLACEHOLDER} --dry-run`,
+    next: `sshepherd hosts fingerprints ${ALIAS_PLACEHOLDER}`,
   },
   HOST_KEY_UNKNOWN: {
     hint: 'sshepherd never accepts an unknown host key on first use; show its fingerprint, have a human confirm it out of band, then record it with hosts trust --fingerprint <SHA256:...> --yes.',
     retryable: false,
-    next: `sshepherd hosts trust ${ALIAS_PLACEHOLDER} --dry-run`,
+    next: `sshepherd hosts fingerprints ${ALIAS_PLACEHOLDER}`,
   },
   HOST_KEY_FINGERPRINT_MISMATCH: {
     hint: 'known_hosts trusts no key for this host yet, or already trusts one it presents (a stale key beside it does not change that), so this is a fingerprint that does not match rather than a changed key: compare with the fingerprint from the provider console (or ssh-keygen -l on the host itself) and pass the one the host presents.',
     retryable: false,
-    next: `sshepherd hosts trust ${ALIAS_PLACEHOLDER} --dry-run`,
+    next: `sshepherd hosts fingerprints ${ALIAS_PLACEHOLDER}`,
   },
   KNOWN_HOSTS_UNWRITABLE: {
     hint: "Make the alias's known_hosts writable by this user (chmod u+w on the file and its directory), or point the alias's UserKnownHostsFile at a writable file, then run hosts trust again.",
@@ -132,6 +133,10 @@ const GUIDANCE: Record<SshErrorCode, Guidance> = {
   },
   PROFILE_DENIED: {
     hint: 'A human raises the profile (SSHEPHERD_PROFILE=read|deploy|admin, unset means admin) and a target max_profile in targets.toml; the agent never raises its own.',
+    retryable: false,
+  },
+  DRY_RUN_UNSUPPORTED: {
+    hint: 'Nothing ran: --dry-run never executes. This op only reads, so run it without --dry-run; to preview a change, give --dry-run to the op that makes it.',
     retryable: false,
   },
   DDL_REFUSED: {
@@ -227,7 +232,7 @@ export function execReadOnlyWarning(def: string, file: string, reason: string): 
     code: 'EXEC_READONLY_UNVERIFIED',
     def,
     reason,
-    message: `'${def}' ${reason}; it is declared mutating = false and ran, but sshepherd cannot confirm it only reads`,
+    message: `'${def}' ${reason}; it is declared mutating = false, so it runs without --yes, but sshepherd cannot confirm it only reads`,
     hint: `A human sets strict_readonly = true on [${def}] in ${file} to refuse it instead, or mutating = true if it is meant to change something; references/exec.md lists what a read-only definition can run without this warning.`,
   };
 }

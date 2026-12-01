@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "sshepherd/hosts-trust",
   "title": "sshepherd hosts trust",
-  "description": "Show every host key fingerprint the alias presents (--dry-run), or record the key whose fingerprint --fingerprint names in the alias's known_hosts (--yes; --all-types records every presented key).",
+  "description": "Record the host key whose fingerprint --fingerprint names in the alias's known_hosts (--yes; --all-types records every presented key). hosts fingerprints shows what the host presents.",
   "x-sshepherd": {
     "group": "hosts",
     "action": "trust",

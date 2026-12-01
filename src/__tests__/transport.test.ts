@@ -69,7 +69,7 @@ describe('classify', () => {
     };
     const info = classify(raw);
     expect(info?.code).toBe('HOST_KEY_CHANGED');
-    expect(info?.next).toBe('sshepherd hosts trust <alias> --dry-run');
+    expect(info?.next).toBe('sshepherd hosts fingerprints <alias>');
     expect(JSON.stringify(info)).not.toContain('127.0.0.1');
   });
 

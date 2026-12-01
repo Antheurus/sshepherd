@@ -61,13 +61,12 @@ const READ_ONLY_ABOVE_READ: Record<string, string> = {
 /** Mutating ops whose `--dry-run` is their own, not `plan()`'s report, each with the reason a
  *  reviewer (the user) accepted; they still declare a `plan()`. */
 const OWN_DRY_RUN: Record<string, string> = {
-  'db exec':
-    'runs every statement for real and then ROLLBACK, reporting real row counts; needs deploy and writes an audit row with dry_run (user decision)',
   'deploy run':
     'prints the resolved recipe plan (order, exact command per step, which steps mutate) the way it always has (user decision)',
-  'hosts trust':
-    'lists the host key fingerprints the host presents, the read a human needs before trusting one; setup host add relies on it',
 };
+
+/** Read-only ops that still declare a `plan()`: they run a command a caller may want to see first. */
+const PLANNING_READ_OPS = ['exec run'];
 
 /** Mutating ops that take no remote lock, each with the reason: they change only this machine. */
 const NO_REMOTE_LOCK: Record<string, string> = {
@@ -566,7 +565,11 @@ describe('plan, --dry-run and the remote lock — every mutating op', () => {
     }
     const own = mutating.filter((op) => op.ownDryRun === true).map(nameOf);
     expect(own.sort()).toEqual(Object.keys(OWN_DRY_RUN).sort());
-    expect(ops.filter((op) => !op.mutating && (op.plan || op.ownDryRun)).map(nameOf)).toEqual([]);
+    const readers = ops.filter((op) => !op.mutating);
+    expect(readers.filter((op) => op.plan || op.ownDryRun).map(nameOf)).toEqual(PLANNING_READ_OPS);
+    for (const op of readers.filter((entry) => entry.plan)) {
+      expect(op.args.some((arg) => arg.name === 'dry-run' && arg.kind === 'flag')).toBe(true);
+    }
   });
 
   test('--dry-run on each mutating op: no runner call, no runLocal call, no --yes, the masked command, an undo hint and an audit row with outcome dry-run', async () => {
@@ -634,6 +637,45 @@ describe('plan, --dry-run and the remote lock — every mutating op', () => {
       checked.push(nameOf(op));
     }
     expect(checked.length).toBe(mutating.length - Object.keys(OWN_DRY_RUN).length);
+  });
+
+  test('every op in listOps() under --dry-run --yes plans or is refused DRY_RUN_UNSUPPORTED, with zero transport calls', async () => {
+    const observed: unknown[] = [];
+    const wanted: unknown[] = [];
+    for (const [index, op] of ops.entries()) {
+      let transportCalls = 0;
+      const runner: SshRunner = async () => {
+        transportCalls += 1;
+        throw new Error(`--dry-run reached the transport: ${nameOf(op)}`);
+      };
+      const auditLogPath = join(scratch, `audit-every-dry-${index}.jsonl`);
+      const envelope = await executeOp(
+        op,
+        { alias: ALIAS, args: dryArgs(op) },
+        {
+          transport: { runner },
+          sshConfigPath: join(scratch, 'ssh_config'),
+          yes: true,
+          auditLogPath,
+        },
+      );
+      const planned = op.plan !== undefined;
+      observed.push({
+        op: nameOf(op),
+        transportCalls,
+        code: envelope.error?.code ?? null,
+        hasData: envelope.data !== null,
+        outcomes: planned ? auditRows(auditLogPath).map((row) => row.outcome) : [],
+      });
+      wanted.push({
+        op: nameOf(op),
+        transportCalls: 0,
+        code: planned ? null : 'DRY_RUN_UNSUPPORTED',
+        hasData: planned,
+        outcomes: planned ? ['dry-run'] : [],
+      });
+    }
+    expect(observed).toEqual(wanted);
   });
 
   test('a payload in a planned command is its size and sha256: config put, files upload, http send', async () => {

@@ -55,7 +55,7 @@ export interface OnboardDeps {
 }
 
 async function runHostsOp(
-  name: 'test' | 'trust',
+  name: 'test' | 'trust' | 'fingerprints',
   alias: string,
   args: Record<string, string | boolean>,
   yes: boolean,
@@ -87,7 +87,7 @@ export function defaultOnboardDeps(): OnboardDeps {
     hostsTrust: async (alias, fingerprint) =>
       checkOf(await runHostsOp('trust', alias, { fingerprint }, true)),
     hostKeyFingerprints: async (alias) => {
-      const envelope = await runHostsOp('trust', alias, { 'dry-run': true }, false);
+      const envelope = await runHostsOp('fingerprints', alias, {}, false);
       const data = envelope.data as { fingerprints?: HostKeyFingerprint[] } | null;
       return data?.fingerprints ?? [];
     },
@@ -233,7 +233,7 @@ export async function hostAdd(
         {
           code: setupCodeOf(trusted.code),
           message: `${command}: hosts trust (${trusted.code}): ${trusted.message}`,
-          next: `sshepherd hosts trust ${alias} --dry-run`,
+          next: `sshepherd hosts fingerprints ${alias}`,
         },
         { fingerprints: await deps.hostKeyFingerprints(alias) },
       );
@@ -469,7 +469,7 @@ async function adoptOne(
     return notInstalled(
       code,
       HOST_KEY_CODES.has(code)
-        ? `sshepherd hosts trust ${alias} --dry-run, then --fingerprint <SHA256:...> --yes once a human confirmed it, then adopt-env again`
+        ? `sshepherd hosts fingerprints ${alias}, then hosts trust ${alias} --fingerprint <SHA256:...> --yes once a human confirmed it, then adopt-env again`
         : `sshepherd hosts test ${alias} --diagnose`,
     );
   }

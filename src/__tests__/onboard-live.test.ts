@@ -310,13 +310,13 @@ describe.skipIf(!LIVE)('onboarding against the password-auth fixture sshd', () =
         alias: 'proj',
         key_installed: false,
         reason: 'HOST_KEY_UNKNOWN',
-        next: 'sshepherd hosts trust proj --dry-run, then --fingerprint <SHA256:...> --yes once a human confirmed it, then adopt-env again',
+        next: 'sshepherd hosts fingerprints proj, then hosts trust proj --fingerprint <SHA256:...> --yes once a human confirmed it, then adopt-env again',
       },
       {
         alias: 'proj-keyed',
         key_installed: false,
         reason: 'HOST_KEY_UNKNOWN',
-        next: 'sshepherd hosts trust proj-keyed --dry-run, then --fingerprint <SHA256:...> --yes once a human confirmed it, then adopt-env again',
+        next: 'sshepherd hosts fingerprints proj-keyed, then hosts trust proj-keyed --fingerprint <SHA256:...> --yes once a human confirmed it, then adopt-env again',
       },
     ]);
 
