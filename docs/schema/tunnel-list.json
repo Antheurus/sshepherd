@@ -192,7 +192,8 @@
           "code": {
             "enum": [
               "AUDIT_UNWRITABLE",
-              "PROBE_READONLY_UNVERIFIED"
+              "PROBE_READONLY_UNVERIFIED",
+              "EXEC_READONLY_UNVERIFIED"
             ]
           },
           "message": {
@@ -212,6 +213,9 @@
             "type": "string"
           },
           "step": {
+            "type": "string"
+          },
+          "def": {
             "type": "string"
           },
           "reason": {

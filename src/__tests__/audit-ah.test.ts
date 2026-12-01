@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { executeOp, getOp } from '../registry.ts';
 import type { SshRunner } from '../transport.ts';
 import type { Envelope, OpSpec } from '../types.ts';
+import { expectWarned } from './readonly-warn.ts';
 
 /**
  * Re-audit of fix H (08e2e0e): the default-deny param rule. Each probe is a def a human might
@@ -69,7 +70,7 @@ const paramsFor = (argv: string): string =>
     .map(([, text]) => text)
     .join('');
 
-type Probe = { label: string; argv: string; values: string[]; refuse: boolean };
+type Probe = { label: string; argv: string; values: string[]; refuse: boolean; warns?: true };
 
 const PROBES: Probe[] = [
   {
@@ -155,7 +156,8 @@ const PROBES: Probe[] = [
     label: 'php /srv/a.php {file} (fix O: php is not read for writers)',
     argv: '"php", "/srv/a.php", "{file}"',
     values: ['file=x'],
-    refuse: true,
+    refuse: false,
+    warns: true,
   },
   {
     label: 'docker run {prog}',
@@ -327,7 +329,7 @@ describe('fix H re-audit: default-deny param probes', () => {
   });
 
   for (const probe of PROBES) {
-    test(`AH-probe: ${probe.label} -> ${probe.refuse ? 'refused' : 'allowed'}`, async () => {
+    test(`AH-probe: ${probe.label} -> ${probe.refuse ? 'refused' : probe.warns ? 'warns' : 'allowed'}`, async () => {
       writeDefs(`[w]\nargv = [${probe.argv}]\nmutating = false\n${paramsFor(probe.argv)}`);
       const { envelope, remotes } = await drive('w', probe.values);
       const got = envelope.error?.code ?? 'OK';
@@ -340,6 +342,9 @@ describe('fix H re-audit: default-deny param probes', () => {
         expect([got, remotes.length]).toEqual(['VALIDATION_ERROR', 0]);
       } else {
         expect(got).not.toBe('VALIDATION_ERROR');
+      }
+      if (probe.warns) {
+        expectWarned({ code: got, runs: remotes.length, warnings: envelope.warnings });
       }
     });
   }

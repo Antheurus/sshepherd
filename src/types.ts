@@ -35,9 +35,10 @@ export type AuditPathRole = 'state_dir' | 'audit_archive' | 'audit_file';
 
 /** Something to say beside a result that stands. `AUDIT_UNWRITABLE`: the audit line could not be
  *  written. `PROBE_READONLY_UNVERIFIED`: a probe ran, but a step names something sshepherd cannot
- *  vouch only reads. */
+ *  vouch only reads. `EXEC_READONLY_UNVERIFIED`: the same for a `mutating = false` exec
+ *  definition. */
 export interface EnvelopeWarning {
-  code: 'AUDIT_UNWRITABLE' | 'PROBE_READONLY_UNVERIFIED';
+  code: 'AUDIT_UNWRITABLE' | 'PROBE_READONLY_UNVERIFIED' | 'EXEC_READONLY_UNVERIFIED';
   message: string;
   /** What to do about it. */
   hint: string;
@@ -48,7 +49,9 @@ export interface EnvelopeWarning {
   errno?: string;
   /** `PROBE_READONLY_UNVERIFIED`: the probe step. */
   step?: string;
-  /** `PROBE_READONLY_UNVERIFIED`: what is unverified, program and verb names. */
+  /** `EXEC_READONLY_UNVERIFIED`: the definition's name. */
+  def?: string;
+  /** What could not be confirmed to only read, program and verb names. */
   reason?: string;
 }
 
@@ -332,7 +335,8 @@ export interface OpSpec<T = unknown> {
   /** The op's own `--dry-run` path runs instead of `plan()`'s report: `deploy run` resolves its
    *  recipe, `hosts trust` lists the presented fingerprints, `db exec` runs then rolls back. */
   ownDryRun?: true;
-  /** Optional: what a run that goes ahead should still tell the caller, beside its result. */
+  /** Optional: what a run that goes ahead should still tell the caller, beside its result; the
+   *  warnings are scrubbed with the envelope and their codes go on the audit row. */
   warnings?: (ctx: OpContext) => EnvelopeWarning[];
   /** Optional: an error a successful result itself amounts to (`recipe lint` findings); `data`
    *  keeps the result. */

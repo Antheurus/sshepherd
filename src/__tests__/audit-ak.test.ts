@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { executeOp, getOp } from '../registry.ts';
 import type { SshRunner } from '../transport.ts';
 import type { Envelope, OpSpec } from '../types.ts';
+import { expectVerdict } from './readonly-warn.ts';
 
 /**
  * Auditor AK, final re-audit of receipt AJ after fix K (decisions D1 git/sudo params, D2 a
@@ -18,6 +19,7 @@ let execDir = '';
 const saved: Record<string, string | undefined> = {};
 
 interface Outcome {
+  warnings?: Envelope<unknown>['warnings'];
   code: string;
   runs: number;
   remote: string;
@@ -62,6 +64,7 @@ async function drive(
   );
   return {
     code: envelope.error?.code ?? 'OK',
+    warnings: envelope.warnings,
     runs: remotes.length,
     remote: remotes.join('\n'),
   };
@@ -156,12 +159,9 @@ describe('auditor AK: fix K git, sudo and D2', () => {
     ['ip', 'addr', 'add', '10.9.9.9/32', 'dev', 'lo'],
     ['logrotate', '-f', '/etc/logrotate.conf'],
   ]) {
-    test(`AK-4 D2: ${argv.join(' ')} with mutating = false is refused`, async () => {
-      const outcome = await drive(argv);
-      expect({ code: outcome.code, runs: outcome.runs }).toEqual({
-        code: 'VALIDATION_ERROR',
-        runs: 0,
-      });
+    const warns = ['gzip', 'tar'].includes(argv[0] ?? '');
+    test(`AK-4 D2: ${argv.join(' ')} with mutating = false ${warns ? 'runs with a warning' : 'is refused'}`, async () => {
+      expectVerdict(await drive(argv), warns);
     });
   }
 

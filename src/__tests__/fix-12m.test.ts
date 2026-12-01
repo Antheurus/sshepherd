@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { executeOp, getOp } from '../registry.ts';
 import type { SshRunner } from '../transport.ts';
 import type { Envelope, OpSpec } from '../types.ts';
+import { expectVerdict, expectWarned } from './readonly-warn.ts';
 
 /**
  * Fix M: receipt AL (a resolved name ending in a line break, curl writers under mutating = false)
@@ -34,6 +35,7 @@ let root = '';
 const saved: Record<string, string | undefined> = {};
 
 interface Outcome {
+  warnings?: Envelope<unknown>['warnings'];
   code: string;
   message: string;
   runs: number;
@@ -77,6 +79,7 @@ async function drive(
   );
   return {
     code: envelope.error?.code ?? 'OK',
+    warnings: envelope.warnings,
     message: envelope.error?.message ?? '',
     runs: remotes.length,
     remote: remotes.join('\n'),
@@ -365,12 +368,12 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
       ['--upload-file', '/etc/hostname'],
       ['--ssl-sessions', '/tmp/f12m'],
     ]) {
-      test(`curl ${option.join(' ')} is refused`, async () => {
+      const warns = ['-w @/tmp/f12m-format', '-sK /tmp/f12m-rc', '--config=/tmp/f12m-rc'].includes(
+        option.join(' '),
+      );
+      test(`curl ${option.join(' ')} ${warns ? 'runs with a warning' : 'is refused'}`, async () => {
         const outcome = await drive(['curl', '-s', ...option, 'file:///tmp/f12m-out']);
-        expect({ code: outcome.code, runs: outcome.runs }).toEqual({
-          code: 'VALIDATION_ERROR',
-          runs: 0,
-        });
+        expectVerdict(outcome, warns);
       });
     }
 
@@ -415,12 +418,10 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
       ['-'],
       ['--variable', 'x@/etc/shadow'],
     ]) {
-      test(`curl ${option.join(' ')} is refused`, async () => {
+      const warns = !['-X', '-XDELETE', '--data-urlencode', '-d'].includes(option[0] ?? '');
+      test(`curl ${option.join(' ')} ${warns ? 'runs with a warning' : 'is refused'}`, async () => {
         const outcome = await drive(['curl', '-s', ...option, 'https://example.org/']);
-        expect({ code: outcome.code, runs: outcome.runs }).toEqual({
-          code: 'VALIDATION_ERROR',
-          runs: 0,
-        });
+        expectVerdict(outcome, warns);
       });
     }
 
@@ -510,26 +511,21 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
         'SSLKEYLOGFILE=/tmp/k',
       ],
     ] as const) {
-      test(`refused, naming ${named}: ${argv.join(' ')}`, async () => {
-        const outcome = await drive([...argv]);
-        expect({ code: outcome.code, runs: outcome.runs }).toEqual({
-          code: 'VALIDATION_ERROR',
-          runs: 0,
-        });
-        expect(outcome.message).toContain(
+      test(`warns, naming ${named}: ${argv.join(' ')}`, async () => {
+        expectWarned(
+          await drive([...argv]),
           `runs ${named}, which is not a program sshepherd reads for writers`,
         );
       });
     }
 
-    test('php behind rule A7 still passes A7, then is refused as unread', async () => {
+    test('php behind rule A7 still passes A7, then warns as unread', async () => {
       const outcome = await drive(
         ['php', 'artisan', '{p}'],
         { p: 'type = "enum"\nvalues = ["migrate:status"]' },
         ['p=migrate:status'],
       );
-      expect(outcome.code).toBe('VALIDATION_ERROR');
-      expect(outcome.message).toContain('runs php, which is not a program sshepherd reads');
+      expectWarned(outcome, 'runs php, which is not a program sshepherd reads');
     });
 
     for (const [argv, name] of [
@@ -544,21 +540,16 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
       [['sudo', 'SSLKEYLOGFILE=/tmp/k', 'curl', '-s', 'https://example.org/'], 'SSLKEYLOGFILE'],
       [['nice', 'env', 'LC_ALL=C', 'HOME=/tmp', 'ls'], 'HOME'],
     ] as const) {
-      test(`refused, naming ${name}: ${argv.join(' ')}`, async () => {
-        const outcome = await drive([...argv]);
-        expect({ code: outcome.code, runs: outcome.runs }).toEqual({
-          code: 'VALIDATION_ERROR',
-          runs: 0,
-        });
-        expect(outcome.message).toContain(`sets ${name} for the program it runs`);
+      test(`warns, naming ${name}: ${argv.join(' ')}`, async () => {
+        expectWarned(await drive([...argv]), `sets ${name} for the program it runs`);
       });
     }
 
-    test('the refusal carries the mutating / allow_shell hint, and allow_shell lifts it', async () => {
+    test('the strict refusal carries the mutating / allow_shell hint, and allow_shell lifts it', async () => {
       const path = join(execDir, `${ALIAS}.toml`);
       writeFileSync(
         path,
-        '[w]\nargv = ["ionice", "-c3", "cat", "/etc/hostname"]\nmutating = false\n',
+        '[w]\nargv = ["ionice", "-c3", "cat", "/etc/hostname"]\nmutating = false\nstrict_readonly = true\n',
       );
       chmodSync(path, 0o600);
       const runner: SshRunner = async (args) => ({
@@ -583,7 +574,7 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
       );
       writeFileSync(
         path,
-        '[w]\nargv = ["ionice", "-c3", "cat", "/etc/hostname"]\nmutating = false\nallow_shell = true\n',
+        '[w]\nargv = ["ionice", "-c3", "cat", "/etc/hostname"]\nmutating = false\nallow_shell = true\nstrict_readonly = true\n',
       );
       chmodSync(path, 0o600);
       expect((await run()).error).toBeNull();
@@ -634,12 +625,19 @@ describe('fix M: realpath line break, curl writers, sudo writable walk', () => {
       [['chroot', '/', 'cat', '/etc/hostname'], 'runs chroot, which changes what every path'],
       [['nice', '-n', '5', 'sudo', '-E', 'cat', '/etc/hostname'], 'passes -E to sudo'],
     ] as const) {
-      test(`refused, naming ${named}: ${argv.join(' ')}`, async () => {
+      const warns = ![
+        'passes -e to sudo',
+        'passes --edit to sudo',
+        'sudo -s starts a shell',
+        'runs env with an option that executes code',
+      ].includes(named);
+      test(`${warns ? 'warns' : 'refused'}, naming ${named}: ${argv.join(' ')}`, async () => {
         const outcome = await drive([...argv]);
-        expect({ code: outcome.code, runs: outcome.runs }).toEqual({
-          code: 'VALIDATION_ERROR',
-          runs: 0,
-        });
+        if (warns) {
+          expectWarned(outcome, named);
+          return;
+        }
+        expectVerdict(outcome, false);
         expect(outcome.message).toContain(named);
       });
     }

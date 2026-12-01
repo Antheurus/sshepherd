@@ -59,12 +59,15 @@ const ENVELOPE_FIELDS: Record<keyof Envelope<unknown>, JsonSchema> = {
     items: {
       type: 'object',
       properties: {
-        code: { enum: ['AUDIT_UNWRITABLE', 'PROBE_READONLY_UNVERIFIED'] },
+        code: {
+          enum: ['AUDIT_UNWRITABLE', 'PROBE_READONLY_UNVERIFIED', 'EXEC_READONLY_UNVERIFIED'],
+        },
         message: { type: 'string' },
         hint: { type: 'string' },
         path_role: { enum: ['state_dir', 'audit_archive', 'audit_file'] },
         errno: { type: 'string' },
         step: { type: 'string' },
+        def: { type: 'string' },
         reason: { type: 'string' },
       },
     },

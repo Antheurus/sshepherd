@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { executeOp, getOp } from '../registry.ts';
 import type { SshRunner } from '../transport.ts';
 import type { Envelope, OpSpec } from '../types.ts';
+import { expectWarned } from './readonly-warn.ts';
 
 /**
  * Auditor 12O, final audit of fixes O + O2 (the exec read-only guarantee). Each `refuses` row is a
@@ -19,6 +20,7 @@ let execDir = '';
 const saved: Record<string, string | undefined> = {};
 
 interface Outcome {
+  warnings?: Envelope<unknown>['warnings'];
   code: string;
   message: string;
   runs: number;
@@ -56,7 +58,12 @@ async function drive(
       auditLogPath: join(scratch, 'audit.jsonl'),
     },
   );
-  return { code: envelope.error?.code ?? 'OK', message: envelope.error?.message ?? '', runs };
+  return {
+    warnings: envelope.warnings,
+    code: envelope.error?.code ?? 'OK',
+    message: envelope.error?.message ?? '',
+    runs,
+  };
 }
 
 const refused = (outcome: Outcome): void => {
@@ -89,17 +96,17 @@ describe('audit 12O: the read-only program and wrapper tables', () => {
     rmSync(scratch, { recursive: true, force: true });
   });
 
-  test('12O-1 refuses sed -f, whose script file (w FILE) the check never reads', async () => {
-    refused(await drive(['sed', '-n', '-f', '/tmp/a12o.sed', '/etc/hostname']));
+  test('12O-1 warns on sed -f, whose script file (w FILE) the check never reads', async () => {
+    expectWarned(await drive(['sed', '-n', '-f', '/tmp/a12o.sed', '/etc/hostname']));
   });
-  test('12O-1 refuses sed --file=, the long spelling', async () => {
-    refused(await drive(['sed', '-n', '--file=/tmp/a12o.sed', '/etc/hostname']));
+  test('12O-1 warns on sed --file=, the long spelling', async () => {
+    expectWarned(await drive(['sed', '-n', '--file=/tmp/a12o.sed', '/etc/hostname']));
   });
-  test('12O-2 refuses tar --index-file, which writes the listing to a file', async () => {
-    refused(await drive(['tar', '-tvf', '/tmp/a12o.tar', '--index-file=/tmp/a12o-m-tar']));
+  test('12O-2 warns on tar --index-file, which writes the listing to a file', async () => {
+    expectWarned(await drive(['tar', '-tvf', '/tmp/a12o.tar', '--index-file=/tmp/a12o-m-tar']));
   });
-  test('12O-3 refuses zstd -c -o FILE, where -o wins and writes FILE', async () => {
-    refused(await drive(['zstd', '-d', '-c', '-o', '/tmp/a12o-m-zstd', '/tmp/a12o.zst']));
+  test('12O-3 warns on zstd -c -o FILE, where -o wins and writes FILE', async () => {
+    expectWarned(await drive(['zstd', '-d', '-c', '-o', '/tmp/a12o-m-zstd', '/tmp/a12o.zst']));
   });
   test('12O-4 refuses sysctl -f, procps-ng alias of -p (load and write settings)', async () => {
     refused(await drive(['sysctl', '-f', '/tmp/a12o-sysctl.conf']));
@@ -138,19 +145,19 @@ describe('audit 12O: the read-only program and wrapper tables', () => {
       ]),
     );
   });
-  test('12O-9 refuses a path-qualified program whose basename merely spells cat', async () => {
-    refused(await drive(['/tmp/a12o-bin/cat', '/etc/hostname']));
+  test('12O-9 warns on a path-qualified program whose basename merely spells cat', async () => {
+    expectWarned(await drive(['/tmp/a12o-bin/cat', '/etc/hostname']));
   });
-  test('O2 control: sudo -e cat (sudoedit), sudo -D and chroot stay refused', async () => {
+  test('O2 control: sudo -e cat (sudoedit) stays refused; sudo -D and chroot warn', async () => {
     refused(await drive(['sudo', '-e', 'cat', '/tmp/a12o-x']));
-    refused(await drive(['sudo', '-D', '/tmp', 'cat', '/etc/hostname']));
-    refused(await drive(['chroot', '/', 'cat', '/etc/hostname']));
+    expectWarned(await drive(['sudo', '-D', '/tmp', 'cat', '/etc/hostname']));
+    expectWarned(await drive(['chroot', '/', 'cat', '/etc/hostname']));
   });
-  test('12N control: env -u, ionice, flock and env SSLKEYLOGFILE stay refused', async () => {
-    refused(await drive(['flock', '/tmp/l', 'curl', '-s', 'http://127.0.0.1/']));
-    refused(await drive(['env', 'SSLKEYLOGFILE=/tmp/k', 'curl', '-s', 'https://127.0.0.1/']));
-    refused(await drive(['env', '-u', 'X', 'cat', '/etc/hostname']));
-    refused(await drive(['ionice', '-c3', 'cat', '/etc/hostname']));
+  test('12N control: env -u, ionice, flock and env SSLKEYLOGFILE run with a warning', async () => {
+    expectWarned(await drive(['flock', '/tmp/l', 'curl', '-s', 'http://127.0.0.1/']));
+    expectWarned(await drive(['env', 'SSLKEYLOGFILE=/tmp/k', 'curl', '-s', 'https://127.0.0.1/']));
+    expectWarned(await drive(['env', '-u', 'X', 'cat', '/etc/hostname']));
+    expectWarned(await drive(['ionice', '-c3', 'cat', '/etc/hostname']));
   });
 
   const everyday: string[][] = [

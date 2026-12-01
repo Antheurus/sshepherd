@@ -268,6 +268,9 @@ function auditFor(
         : undefined,
       errorCode: envelope.error?.code,
       bytes: Buffer.byteLength(serializeJson(envelope)),
+      ...(envelope.warnings === undefined
+        ? {}
+        : { warningCodes: envelope.warnings.map((warning) => warning.code) }),
       ...(extra === undefined ? {} : { extra }),
       ...(op.mutating && optBool(ctx, 'dry-run', false) ? { dryRun: true } : {}),
       ...(run.runId === undefined ? {} : { runId: run.runId }),

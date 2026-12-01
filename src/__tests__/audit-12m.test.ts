@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { executeOp, getOp } from '../registry.ts';
 import type { SshRunner } from '../transport.ts';
 import type { Envelope, OpSpec } from '../types.ts';
+import { expectVerdict } from './readonly-warn.ts';
 
 /**
  * Auditor 12M, final re-audit of fix M (receipt AL + decision A10). Every `refused` row below was
@@ -31,6 +32,7 @@ let root = '';
 const saved: Record<string, string | undefined> = {};
 
 interface Outcome {
+  warnings?: Envelope<unknown>['warnings'];
   code: string;
   message: string;
   runs: number;
@@ -74,6 +76,7 @@ async function drive(
   );
   return {
     code: envelope.error?.code ?? 'OK',
+    warnings: envelope.warnings,
     message: envelope.error?.message ?? '',
     runs: remotes.length,
     remote: remotes.join('\n'),
@@ -260,12 +263,10 @@ describe('audit 12M: A10 group members, curl --expand- writers', () => {
       ['--expand-cookie-jar=/tmp/a12m'],
       ['--expand-remote-name'],
     ]) {
-      test(`curl ${option.join(' ')} is refused`, async () => {
+      const warns = option[0] === '--expand-config';
+      test(`curl ${option.join(' ')} ${warns ? 'runs with a warning' : 'is refused'}`, async () => {
         const outcome = await drive(['curl', '-s', ...option, 'file:///tmp/a12m-out']);
-        expect({ code: outcome.code, runs: outcome.runs }).toEqual({
-          code: 'VALIDATION_ERROR',
-          runs: 0,
-        });
+        expectVerdict(outcome, warns);
       });
     }
 
