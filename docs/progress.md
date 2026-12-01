@@ -2,7 +2,7 @@
 
 ## Session — 2026-12-01 — v0.4.0 (release)
 
-Released 0.4.0 from the overhaul integration head 11a0649, every phase and fix audit clean. The commit itself only bumps package.json from 0.4.0-rc.33 and writes these entries; no source change. Landing order: `just release 0.4.0` from the worktree (the live path stops being a symlink into the main checkout's `dist/`, previous bytes kept as `sshepherd.prev`, `just rollback` restores them), live verification through the installed binary, `scripts/landing-config-swap.sh`, fast-forward of main so SKILL.md matches the binary, then the ssh guard hook. Results of those steps are in the landing receipt of the plan bundle. Follow-up on 2026-12-10: compare `just ssh-usage` against the pre-overhaul baseline.
+Released 0.4.0 from the overhaul integration head 11a0649, every phase and fix audit clean. The commit itself only bumps package.json from 0.4.0-rc.33 and writes these entries; no source change. Landing order: `just release 0.4.0` from the worktree (the live path stops being a symlink into the main checkout's `dist/`, previous bytes kept as `sshepherd.prev`, `just rollback` restores them), live verification through the installed binary, `scripts/landing-config-swap.sh`, fast-forward of main so SKILL.md matches the binary, then the ssh guard hook. The canary key-set baseline was re-recorded for 0.4.0 in a separate commit (0.4.0 only adds keys). This entry describes the release as built; whether it is installed is recorded only in the landing receipt of the plan bundle. Follow-up on 2026-12-10: compare `just ssh-usage` against the pre-overhaul baseline.
 
 ---
 

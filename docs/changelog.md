@@ -1,8 +1,8 @@
 # sshepherd Changelog
 
-## v0.4.0 — The 0.4.0 release is installed
+## v0.4.0 — Release: safer exec, honest dry runs, no skipped steps
 
-Everything listed under the 0.4.0-rc versions below is now what you run. The changes that can affect something you already do:
+This release rolls up everything listed under the 0.4.0-rc versions below. The changes that can affect something you already do:
 
 - Read-only exec definitions and probes run a command sshepherd cannot vouch for, with a warning. Commands that unmistakably write are refused. `strict_readonly = true` on a definition refuses anything unconfirmed.
 - `--dry-run` never runs anything. ACTION: `db exec --dry-run` no longer rehearses SQL; use `db exec ... --rollback --yes`.
