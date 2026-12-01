@@ -520,3 +520,23 @@ export const DEPLOY_TAIL_STDERR_MAX_BYTES = 2_048;
  *  before writing anyway, and the age at which a lock left by a killed process is broken. */
 export const RUNS_STATE_LOCK_WAIT_MS = 2_000;
 export const RUNS_STATE_LOCK_STALE_MS = 10_000;
+
+// -- deploy list / deploy gc ------------------------------------------------------------------
+
+/** `--older-than` when absent: two months without a run or an edit. */
+export const DEPLOY_GC_DEFAULT_AGE_DAYS = 60;
+/** Bounds of `--older-than`: one day keeps today's runs (a detached run is capped at an hour) out
+ *  of reach; ten years is a typo past that. */
+export const DEPLOY_GC_MIN_AGE_DAYS = 1;
+export const DEPLOY_GC_MAX_AGE_DAYS = 3_650;
+/** Recipe files `deploy list`/`gc` read: bounds the work when the recipes directory is wrong. */
+export const DEPLOY_LIST_MAX_FILES = 2_000;
+/** Run directories one `deploy gc --alias` call reports or removes; the rest wait for the next
+ *  call (`more: true`). 200 `find` + `du` passes fit the call's budget and its output cap. */
+export const DEPLOY_GC_REMOTE_MAX_DIRS = 200;
+/** ssh budget of that call. */
+export const DEPLOY_GC_REMOTE_TIMEOUT_SEC = 60;
+/** The log of a `build` step, which keeps running after the step returns: the first 1 MiB and the
+ *  last 4 MiB are kept (a failure is at the end), so one build never writes more than 5 MiB. */
+export const DEPLOY_BUILD_LOG_HEAD_BYTES = 1_048_576;
+export const DEPLOY_BUILD_LOG_TAIL_BYTES = 4_194_304;

@@ -1,11 +1,28 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describeError } from '../errors.ts';
 import {
   DEPLOY_DETACH_LAUNCH_TIMEOUT_SEC,
   DEPLOY_DETACH_MAX_SEC,
   DEPLOY_DETACH_START_WAIT_SEC,
+  DEPLOY_GC_DEFAULT_AGE_DAYS,
+  DEPLOY_GC_MAX_AGE_DAYS,
+  DEPLOY_GC_MIN_AGE_DAYS,
+  DEPLOY_GC_REMOTE_MAX_DIRS,
+  DEPLOY_GC_REMOTE_TIMEOUT_SEC,
+  DEPLOY_LIST_MAX_FILES,
   DEPLOY_LOG_TAIL_READ_BYTES,
   DEPLOY_TAIL_STDERR_MAX_BYTES,
   DEPLOY_TAIL_STDERR_MAX_LINES,
@@ -14,6 +31,7 @@ import {
   DEPLOY_WAIT_POLL_INTERVAL_SEC,
   FILES_SYNC_CHUNK_BYTES,
   KILL_AFTER_SEC,
+  RECIPE_RUNS_KEEP,
   RECIPE_STAGE_CALL_TIMEOUT_SEC,
   WAIT_MAX_TIMEOUT_SEC,
   WAIT_MIN_TIMEOUT_SEC,
@@ -66,11 +84,13 @@ import {
   finishedSteps,
   pendingSteps,
   planResume,
+  pruneRunRecords,
   type ResumePlan,
   type RunEntry,
   type RunStep,
   reportSteps,
   rollbackSnapshots,
+  runSummary,
   type SnapshotRecord,
   STEP_STATUS_MARKER,
   type StepReport,
@@ -79,6 +99,7 @@ import {
 } from '../runs.ts';
 import { maskPemBodyChunks, maskPemLines, scrub } from '../scrub.ts';
 import { buildDbOpContext } from '../targets.ts';
+import { parseTomlFile } from '../toml-parse.ts';
 import { run, type TransportDeps } from '../transport.ts';
 import {
   type AuditExtra,
@@ -1483,7 +1504,330 @@ const deployMigrate: OpSpec<Record<string, unknown>> = {
   auditFields: (ctx) => stepFileHashes(ctx),
 };
 
+// ---------------------------------------------------------------------------
+// deploy list / deploy gc
+// ---------------------------------------------------------------------------
+
+const ARCHIVE_DIR = '.archive';
+const GC_MARKER = '__SSHEPHERD_GC__';
+const DAY_MS = 86_400_000;
+
+interface ListedRecipe {
+  recipe: string;
+  file: string;
+  /** `user`: the recipes directory, which `gc` archives from; `repo`: `.sshepherd/` of the
+   *  working directory, which only git changes. */
+  source: 'user' | 'repo';
+  run_count: number;
+  last_run: string | null;
+  modified_at: string;
+  stale: boolean;
+  unreadable?: true;
+}
+
+/** `SSHEPHERD_RECIPES_DIR` (a copy under review) replaces both places a name resolves from. */
+function recipesDirs(): Array<{ dir: string; source: ListedRecipe['source']; pattern: RegExp }> {
+  const override = process.env.SSHEPHERD_RECIPES_DIR;
+  if (override) {
+    if (!existsSync(override)) {
+      throw new OpError('VALIDATION_ERROR', 'SSHEPHERD_RECIPES_DIR does not exist', {
+        hint: 'Point SSHEPHERD_RECIPES_DIR at a directory of recipe .toml files, or unset it.',
+      });
+    }
+    return [{ dir: override, source: 'user', pattern: /^(.+)\.toml$/ }];
+  }
+  return [
+    { dir: join(process.cwd(), '.sshepherd'), source: 'repo', pattern: /^deploy\.(.+)\.toml$/ },
+    {
+      dir: join(homedir(), '.config', 'sshepherd', 'recipes'),
+      source: 'user',
+      pattern: /^(.+)\.toml$/,
+    },
+  ];
+}
+
+function userRecipesDir(): string {
+  return recipesDirs().find((entry) => entry.source === 'user')?.dir as string;
+}
+
+/** The name a recipe records its runs under (`''`: the file's); null when it is not TOML. */
+function declaredName(path: string): string | null {
+  try {
+    const parsed = parseTomlFile(readFileSync(path, 'utf8'), 'recipe', '');
+    return typeof parsed.name === 'string' ? parsed.name : '';
+  } catch {
+    return null;
+  }
+}
+
+function listRecipes(olderThanDays: number): ListedRecipe[] {
+  const found = recipesDirs().flatMap(({ dir, source, pattern }) =>
+    (existsSync(dir) ? readdirSync(dir).sort() : []).flatMap((file) => {
+      const stem = pattern.exec(file)?.[1];
+      return stem === undefined ? [] : [{ dir, source, file, stem }];
+    }),
+  );
+  if (found.length > DEPLOY_LIST_MAX_FILES) {
+    throw new OpError(
+      'VALIDATION_ERROR',
+      `${found.length} recipe files; deploy list and gc read at most ${DEPLOY_LIST_MAX_FILES}`,
+    );
+  }
+  const cutoff = Date.now() - olderThanDays * DAY_MS;
+  return found.flatMap(({ dir, source, file, stem }) => {
+    const path = join(dir, file);
+    let modified: Date;
+    try {
+      modified = statSync(path).mtime;
+    } catch {
+      return []; // a dangling link: nothing to list or move
+    }
+    const name = declaredName(path);
+    const recipe = name || stem;
+    const summary = runSummary(recipe);
+    const lastRun = summary.last_run === null ? 0 : Date.parse(summary.last_run);
+    return [
+      {
+        recipe,
+        file,
+        source,
+        ...summary,
+        modified_at: modified.toISOString(),
+        stale: Math.max(modified.getTime(), lastRun) < cutoff,
+        ...(name === null ? { unreadable: true as const } : {}),
+      },
+    ];
+  });
+}
+
+function olderThanDays(ctx: OpContext): number {
+  const raw = optStrOrNull(ctx, 'older-than');
+  if (raw === null) {
+    return DEPLOY_GC_DEFAULT_AGE_DAYS;
+  }
+  const days = Number(/^(\d+)d$/.exec(raw)?.[1] ?? Number.NaN);
+  if (!(days >= DEPLOY_GC_MIN_AGE_DAYS && days <= DEPLOY_GC_MAX_AGE_DAYS)) {
+    throw new OpError(
+      'INVALID_ARGS',
+      `--older-than must be a whole number of days from ${DEPLOY_GC_MIN_AGE_DAYS}d to ${DEPLOY_GC_MAX_AGE_DAYS}d`,
+    );
+  }
+  return days;
+}
+
+const OLDER_THAN_ARG = arg(
+  'older-than',
+  'flag',
+  false,
+  `Age as <n>d (default ${DEPLOY_GC_DEFAULT_AGE_DAYS}d): stale means no run and no edit within it.`,
+);
+
+function listReport(ctx: OpContext): Record<string, unknown> {
+  const days = olderThanDays(ctx);
+  const all = listRecipes(days);
+  const stale = all.filter((entry) => entry.stale);
+  return {
+    older_than_days: days,
+    recipes_dir: userRecipesDir(),
+    runs_kept_per_recipe: RECIPE_RUNS_KEEP,
+    total: all.length,
+    stale_count: stale.length,
+    never_run_count: all.filter((entry) => entry.run_count === 0).length,
+    recipes: optBool(ctx, 'stale', false) ? stale : all,
+  };
+}
+
+const deployList: OpSpec<Record<string, unknown>> = {
+  group: 'deploy',
+  name: 'list',
+  summary:
+    'Every recipe on this machine with run_count, last_run (runs recorded here since 0.4.0) and whether it is stale; opens no ssh connection.',
+  args: [arg('stale', 'flag', false, 'Only the stale ones.'), OLDER_THAN_ARG],
+  mutating: false,
+  exposes: 'metadata',
+  timeoutSec: DEFAULT_TIMEOUT_SEC,
+  output: 'raw',
+  buildRemote: () => null,
+  runLocal: (ctx) => listReport(ctx),
+  shape: (parsed) => parsed as Record<string, unknown>,
+};
+
+/** Lists, or removes, the run directories on the host in which nothing changed within the age.
+ *  Only a real directory named like a run id is looked at, and one `find` cannot read is kept. */
+function pruneRunsScript(days: number, apply: boolean): string {
+  const lines = [
+    'r="$HOME/.local/state/sshepherd/runs"; n=0',
+    'for d in "$r"/*; do',
+    '  [ -d "$d" ] && [ ! -L "$d" ] || continue',
+    `  b=\${d##*/}`,
+    '  case $b in *[!0-9a-f-]*) continue ;; ????????-????-????-????-????????????) ;; *) continue ;; esac',
+    `  f=$(find "$d" -mmin -${days * 1_440}) || continue`,
+    '  [ -z "$f" ] || continue',
+    '  n=$((n + 1))',
+    `  if [ "$n" -gt ${DEPLOY_GC_REMOTE_MAX_DIRS} ]; then echo "${GC_MARKER} - 0 more"; break; fi`,
+    '  k=$(du -sk "$d" | cut -f1)',
+    apply ? '  if rm -rf -- "$d"; then s=removed; else s=failed; fi' : '  s=old',
+    `  echo "${GC_MARKER} $b \${k:-0} $s"`,
+    'done',
+    'exit 0',
+  ];
+  return shellJoin(['sh', '-c', lines.join('\n')]);
+}
+
+interface HostRun {
+  run_id: string;
+  size_kb: number;
+  status: string;
+}
+
+async function pruneHostRuns(
+  alias: string,
+  days: number,
+  apply: boolean,
+  transport: TransportDeps | undefined,
+  lock: RemoteLockHandle | undefined,
+  report: RemoteReport | undefined,
+): Promise<{ runs: HostRun[]; more: boolean }> {
+  const script = pruneRunsScript(days, apply);
+  const result = await run(
+    alias,
+    lock === undefined ? script : lock.wrap(script, DEPLOY_GC_REMOTE_TIMEOUT_SEC),
+    DEPLOY_GC_REMOTE_TIMEOUT_SEC,
+    transport,
+  );
+  const settled = lock?.settle(result.raw.commandStderr);
+  if (report !== undefined) {
+    report.identity = result.identity;
+    report.commandStderr = settled?.stderr ?? result.raw.commandStderr;
+  }
+  if (settled?.held) {
+    throw errorFromInfo(settled.held, settled.held.data);
+  }
+  if (result.error !== null) {
+    throw errorFromInfo(result.error);
+  }
+  const marks = result.raw.stdout
+    .split('\n')
+    .filter((line) => line.startsWith(`${GC_MARKER} `))
+    .map((line) => line.split(' '));
+  return {
+    runs: marks
+      .filter(([, , , status]) => status !== 'more')
+      .map(([, run_id = '', size, status = '']) => ({ run_id, size_kb: Number(size), status })),
+    more: marks.some(([, , , status]) => status === 'more'),
+  };
+}
+
+/** Moves a recipe into `.archive/` under its own name, or a time-stamped one when that name is
+ *  taken: an earlier archived copy is never overwritten. */
+function archiveRecipe(dir: string, file: string): string {
+  const archive = join(dir, ARCHIVE_DIR);
+  mkdirSync(archive, { recursive: true, mode: 0o700 });
+  const stem = file.slice(0, -'.toml'.length);
+  let target = file;
+  for (let attempt = 1; existsSync(join(archive, target)); attempt++) {
+    target = `${stem}.${new Date().toISOString().replace(/[^0-9]/g, '')}-${attempt}.toml`;
+  }
+  renameSync(join(dir, file), join(archive, target));
+  return `${ARCHIVE_DIR}/${target}`;
+}
+
+const GC_UNDO = `Move a file from ${ARCHIVE_DIR}/ back into the recipes directory to restore a recipe. Trimmed run records and removed host run directories (logs) cannot be restored.`;
+
+async function runGc(
+  ctx: OpContext,
+  transport: TransportDeps | undefined,
+  lock: RemoteLockHandle | undefined,
+  report: RemoteReport | undefined,
+): Promise<Record<string, unknown>> {
+  const apply = !optBool(ctx, 'dry-run', false);
+  const days = olderThanDays(ctx);
+  const dir = userRecipesDir();
+  const mine = listRecipes(days).filter((entry) => entry.source === 'user');
+  // the host first: a held lock or an unreachable host changes nothing here either
+  const host =
+    ctx.alias === '' ? null : await pruneHostRuns(ctx.alias, days, apply, transport, lock, report);
+  const archive: Array<Record<string, unknown>> = [];
+  const skipped: Array<{ recipe: string; file: string; reason: string }> = [];
+  for (const entry of mine.filter((candidate) => candidate.stale)) {
+    const { recipe, file, run_count, last_run, modified_at } = entry;
+    const reason = entry.unreadable
+      ? 'not readable as TOML, so its run history cannot be matched'
+      : lstatSync(join(dir, file)).isSymbolicLink()
+        ? 'a symbolic link'
+        : null;
+    if (reason !== null) {
+      skipped.push({ recipe, file, reason });
+      continue;
+    }
+    archive.push({
+      recipe,
+      file,
+      run_count,
+      last_run,
+      modified_at,
+      ...(apply ? { archived_to: archiveRecipe(dir, file) } : {}),
+    });
+  }
+  const data = {
+    dry_run: !apply,
+    older_than_days: days,
+    recipes_dir: dir,
+    checked: mine.length,
+    archive,
+    skipped,
+    run_records: pruneRunRecords(apply),
+    host_runs: host,
+    notes: [
+      ...(apply ? [] : ['Dry run: nothing changed. Add --yes to apply.']),
+      ...(host === null
+        ? ['Run directories on hosts were not looked at; add --alias <alias> for one host.']
+        : []),
+      'Run history is what this machine recorded since 0.4.0; a recipe with none is judged by its file age.',
+    ],
+    undo: GC_UNDO,
+  };
+  const failed = host?.runs.filter((entry) => entry.status === 'failed').length ?? 0;
+  if (failed > 0) {
+    if (report !== undefined) {
+      report.failureData = data;
+    }
+    throw new OpError('COMMAND_FAILED', `${failed} run directories on the host were not removed`, {
+      hint: 'data.host_runs names them; check their owner and permissions.',
+    });
+  }
+  return data;
+}
+
+const deployGc: OpSpec<Record<string, unknown>> = {
+  group: 'deploy',
+  name: 'gc',
+  summary:
+    "Archive stale recipes into recipes/.archive/ and trim run state (a dry run unless --yes); --alias also removes that host's old run directories.",
+  args: [
+    OLDER_THAN_ARG,
+    arg('alias', 'flag', false, 'Also prune the run directories on this ssh alias.'),
+    DRY_RUN_ARG,
+  ],
+  mutating: true,
+  ownDryRun: true,
+  exposes: 'metadata',
+  timeoutSec: DEPLOY_GC_REMOTE_TIMEOUT_SEC,
+  output: 'raw',
+  buildRemote: () => null,
+  runLocal: (ctx, sshConfigPath, transport, lock, report) =>
+    runGc(ctx, transport && { ...transport, sshConfigPath }, lock, report),
+  shape: (parsed) => parsed as Record<string, unknown>,
+  plan: () => ({
+    remote_command: null,
+    local_action: 'archive stale recipes and trim run state',
+    undo: GC_UNDO,
+  }),
+};
+
 export const deployOps = [
+  deployList,
+  deployGc,
   deployRun,
   deployWait,
   deployStatus,

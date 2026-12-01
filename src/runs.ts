@@ -187,6 +187,39 @@ function allRunsFiles(): RunsFile[] {
   return names.map((name) => readFileAt(join(runsDir(), name), name.slice(0, -'.json'.length)));
 }
 
+/** How many runs of a recipe this machine has recorded (at most `RECIPE_RUNS_KEEP`) and when the
+ *  newest started; `0`/`null` for a recipe never run here. */
+export function runSummary(recipe: string): { run_count: number; last_run: string | null } {
+  const { history } = readRunsFile(recipe);
+  const times = history.map((run) => run.at).filter((at) => !Number.isNaN(Date.parse(at)));
+  times.sort((a, b) => Date.parse(a) - Date.parse(b));
+  return { run_count: history.length, last_run: times[times.length - 1] ?? null };
+}
+
+export interface PrunedRecords {
+  recipe: string;
+  history_dropped: number;
+  snapshots_dropped: number;
+}
+
+/** Run state files holding more than `RECIPE_RUNS_KEEP` entries of either kind; `apply` trims
+ *  them to the newest ones. */
+export function pruneRunRecords(apply: boolean): PrunedRecords[] {
+  const pruned: PrunedRecords[] = [];
+  for (const file of allRunsFiles()) {
+    const history = Math.max(0, file.history.length - RECIPE_RUNS_KEEP);
+    const snapshots = Math.max(0, file.runs.length - RECIPE_RUNS_KEEP);
+    if (history === 0 && snapshots === 0) {
+      continue;
+    }
+    if (apply) {
+      updateRunsFile(file.recipe, () => {});
+    }
+    pruned.push({ recipe: file.recipe, history_dropped: history, snapshots_dropped: snapshots });
+  }
+  return pruned;
+}
+
 /** The run with this id, whichever recipe ran it; refused when no state names it. */
 export function findRun(runId: string): { recipe: string; entry: RunEntry } {
   const known: string[] = [];

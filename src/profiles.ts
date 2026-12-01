@@ -80,6 +80,8 @@ export const OP_PROFILES: Record<string, Profile> = {
   'deploy status': 'read',
   'deploy rollback': 'deploy',
   'deploy logs': 'read',
+  'deploy list': 'read',
+  'deploy gc': 'deploy',
   'deploy migrate': 'deploy',
   'security harden': 'admin',
   'security ssh-audit': 'read',

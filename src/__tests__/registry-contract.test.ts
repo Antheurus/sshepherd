@@ -31,6 +31,7 @@ const AUDITED_MUTATING_OPS = [
   'config reload',
   'db backup',
   'db exec',
+  'deploy gc',
   'deploy migrate',
   'deploy rollback',
   'deploy run',
@@ -64,6 +65,8 @@ const READ_ONLY_ABOVE_READ: Record<string, string> = {
 const OWN_DRY_RUN: Record<string, string> = {
   'db exec':
     'runs every statement for real and then ROLLBACK, reporting real row counts; needs deploy and writes an audit row with dry_run (user decision)',
+  'deploy gc':
+    "a dry run unless --yes: lists what would be archived and trimmed and, with --alias, reads that host's old run directories; changes nothing",
   'deploy run':
     'prints the resolved recipe plan (order, exact command per step, which steps mutate) the way it always has (user decision)',
   'hosts trust':

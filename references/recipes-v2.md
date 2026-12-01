@@ -180,8 +180,10 @@ filling one word per value.
 - **`build`** writes the build's output to `$HOME/.local/state/sshepherd/runs/<run_id>/step-<index>.build.log`
   on the host (under `setsid` when the host has it, else `nohup`), and the log's last line is
   `__SSHEPHERD_BUILD_EXIT__ <status>` once the build ends. The step's result carries `pid` and
-  `log`. The step returns before the build finishes: pair it with a later `wait-until` step
-  (`until = "build:<step name>"`) that waits on that log line before anything uses the built image.
+  `log`. The log keeps the first 1 MiB and the last 4 MiB of what compose prints; past the first
+  MiB nothing new appears in it until the build ends. The step returns before the build finishes:
+  pair it with a later `wait-until` step (`until = "build:<step name>"`) that waits on that log
+  line before anything uses the built image.
 
 A recipe holding `upload`, `image-load`, `snapshot-tag`, `build` or one of the executor kinds below returns `data.results` beside
 `data.output`: one entry per such step, `{index, name, kind, ...}` with the fields above (`upload`:

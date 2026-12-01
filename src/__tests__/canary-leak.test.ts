@@ -241,6 +241,8 @@ function explicitDrives(alias: string): Record<string, Record<string, string | b
     'env keys': [{ container: CANARY_CONTAINER }, ...CANARY_FILES.map((path) => ({ path }))],
     'env diff': CANARY_FILES.map((path) => ({ path, against: referenceEnvPath })),
     'hosts trust': [{ 'dry-run': true }],
+    'deploy list': [{}],
+    'deploy gc': [{ 'dry-run': true }, {}],
     // each is started with `deploy run --detach` by `drive`, which swaps the recipe for its run id
     'deploy wait': [{ recipe: 'canary-ok' }, { recipe: 'canary-fail' }],
     'files head': ranged,
@@ -624,6 +626,10 @@ function drivesFor(op: OpSpec, alias: string): Drive[] {
 function contextFor(op: OpSpec, alias: string, args: Record<string, string | boolean>): OpContext {
   if (op.group === 'db') {
     return buildDbOpContext(typeof args.target === 'string' ? args.target : alias, args);
+  }
+  // they name no recipe: `gc --alias` runs on the host, over the test preload's empty recipes dir
+  if (op.group === 'deploy' && (op.name === 'list' || op.name === 'gc')) {
+    return { alias, args };
   }
   if (op.group === 'deploy') {
     process.env.SSHEPHERD_RECIPE_PATH = join(scratch, `${String(args.recipe)}.${alias}.toml`);

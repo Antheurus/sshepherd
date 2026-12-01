@@ -1,5 +1,12 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.24 — See which recipes you still use, and put the rest away
+
+- `deploy list` shows every recipe with how many times it ran and when it last did; `deploy list --stale` shows the ones with no run and no edit in 60 days. Run history starts with 0.4.0, so at first every recipe reads as never run and age is judged by the file's last edit.
+- `deploy gc` shows what it would put away; with `--yes` it moves those recipes into `recipes/.archive/`. No recipe is deleted: move a file back to restore it.
+- `deploy gc --alias <server>` also clears old deploy logs left on that server.
+- The log of a background `build` step no longer grows without limit: it keeps the first 1 MiB and the last 4 MiB.
+
 ## v0.4.0-rc.16b — Deploys you can leave, resume and undo
 
 - Every `deploy run` now returns a `run_id` and each step with its status and duration. A failure names the step and shows the last lines of its error output, with secrets masked.

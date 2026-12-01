@@ -157,7 +157,7 @@ Exit codes: `0` success, `1` the op ran and failed (transport/command error, or 
 `CONFIRMATION_REQUIRED`), `2` a usage error (unknown group/action, missing required
 argument — no ssh connection was attempted).
 
-## Quick reference — 16 registry-driven groups (82 ops) + 1 `setup` group (7 sub-groups, 16 actions)
+## Quick reference — 16 registry-driven groups (84 ops) + 1 `setup` group (7 sub-groups, 16 actions)
 
 ```bash
 # hosts
@@ -253,6 +253,9 @@ sshepherd deploy status demo
 sshepherd deploy rollback demo --yes                       # recorded snapshot first, else the [rollback] block
 sshepherd deploy logs demo --tail 100
 sshepherd deploy migrate demo --yes
+sshepherd deploy list --stale                              # run_count, last_run per recipe; stale = no run and no edit in 60d
+sshepherd deploy gc --older-than 60d                       # dry run: what would move to recipes/.archive/
+sshepherd deploy gc --alias web-01 --yes                   # archive (never delete) + remove that host's old run directories
 
 # security
 sshepherd security harden web-01 --yes

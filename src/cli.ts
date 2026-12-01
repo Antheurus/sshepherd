@@ -54,6 +54,7 @@ const BOOLEAN_FLAG_NAMES = new Set([
   'all-types',
   'allow-ddl',
   'detach',
+  'stale',
 ]);
 
 const GROUPS = [...new Set(listOps().map((op) => op.group))];
@@ -65,7 +66,7 @@ const GROUP_FIRST_POSITIONAL_NOTE: Record<string, string> = {
     'First positional (except `list`, and optional for `disconnect`): <alias> — the ssh alias from ~/.ssh/config.',
   db: 'First positional (except `list`): <target> — a pg-target name declared in targets.toml.',
   deploy:
-    'First positional: <recipe> — a deploy recipe name (see recipes.md). `wait` takes none: --run <id> names the run.',
+    'First positional: <recipe> — a deploy recipe name (see recipes.md). `wait`, `list` and `gc` take none (`wait`: --run <id> names the run).',
   tunnel:
     'First positional (open only): <alias>. `list` takes no positional; `close` takes <id> (from `tunnel open`) instead of an alias.',
   http: 'First positional: <alias>. Shorthand: `http <alias> GET <url>` (= http get), `http <alias> POST <url> --yes` (= http send).',
@@ -315,6 +316,14 @@ function buildOpContext(
   }
   if (group === 'deploy' && action === 'wait') {
     return buildDeployWaitContext(mapArgsToCtx(op, positionals, flags));
+  }
+  if (group === 'deploy' && (action === 'list' || action === 'gc')) {
+    const args = mapArgsToCtx(op, positionals, flags);
+    // gc changes nothing unless --yes says so
+    if (action === 'gc' && !hasFlag(flags, 'yes')) {
+      args['dry-run'] = true;
+    }
+    return { alias: typeof args.alias === 'string' ? args.alias : '', args };
   }
   if (group === 'deploy') {
     const args = mapArgsToCtx(op, positionals, flags);

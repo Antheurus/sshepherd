@@ -4,6 +4,8 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   DB_EXEC_MAX_SQL_BYTES,
   DB_QUERY_MAX_ROWS,
+  DEPLOY_BUILD_LOG_HEAD_BYTES,
+  DEPLOY_BUILD_LOG_TAIL_BYTES,
   DEPLOY_TIMEOUT_SEC,
   HTTP_CONNECT_TIMEOUT_SEC,
   RECIPE_HTTP_PROBE_TIMEOUT_SEC,
@@ -1173,7 +1175,7 @@ function runtimeStepScript(
         'mkdir -p -- "$L" || exit 1',
         `l="$L/step-${index}.build.log"`,
         'if command -v setsid >/dev/null 2>&1; then s=setsid; else s=; fi',
-        `$s nohup sh -c 'docker compose build "$@"; echo "${BUILD_EXIT_MARKER} $?"' sshepherd-build ${step.services.map(shq).join(' ')} > "$l" 2>&1 < /dev/null &`,
+        `$s nohup sh -c '${cappedBuild()}' sshepherd-build ${step.services.map(shq).join(' ')} > "$l" 2>&1 < /dev/null &`,
         `echo "${result} pid=$! log=$l"`,
       ];
       break;
@@ -1183,6 +1185,13 @@ function runtimeStepScript(
     }
   }
   return `(\n${lines.join('\n')}\n)`;
+}
+
+/** The detached build with its log capped: the head, then the tail, of everything compose prints,
+ *  and the exit marker with compose's own status (carried on fd 4 past the pipe). */
+function cappedBuild(): string {
+  const keep = `{ head -c ${DEPLOY_BUILD_LOG_HEAD_BYTES}; tail -c ${DEPLOY_BUILD_LOG_TAIL_BYTES}; }`;
+  return `exec 3>&1; c=$( { { docker compose build "$@" 2>&1 3>&- 4>&-; echo $? >&4; } | ${keep} >&3 4>&-; } 4>&1 ); echo "${BUILD_EXIT_MARKER} $c"`;
 }
 
 /** The unwrapped shell fragment for one step — combined with `&&` for a multi-step script. */
