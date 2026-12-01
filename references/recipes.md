@@ -26,7 +26,9 @@ A **probe** is a file in this recipe format kept in `~/.config/sshepherd/probes/
   a shell step saying `mutates = true`, and the `migrate`, `upload`, `image-load`, `snapshot-tag`,
   `recreate`, `build`, write `sql` and POST `http` kinds.
 - Runs with a `PROBE_READONLY_UNVERIFIED` warning: anything sshepherd cannot vouch for (a script, an
-  interpreter, `psql` with a SELECT).
+  interpreter, `psql` with a SELECT). The reading of shell text, and the forms of `tee`, `kill`,
+  `wget`, `curl` and `docker cp` that only read, are under "How the text is read" in
+  `references/exec.md`.
 - Step kinds a probe can run: `shell`, `compose`, `healthcheck`, `http-probe`, `wait`.
 - The check reads the text. It catches mistakes, not a script written to hide what it does.
 

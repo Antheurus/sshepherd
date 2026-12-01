@@ -9,7 +9,13 @@ import {
   gitDriverAwk,
   gitReadExport,
 } from '../git-safety.ts';
-import { abbreviates, knownWrite, sedScriptCommands, shortOptionIn } from '../known-writes.ts';
+import {
+  abbreviates,
+  knownWrite,
+  SHELL_PROGRAMS,
+  sedScriptCommands,
+  shortOptionIn,
+} from '../known-writes.ts';
 import {
   EXEC_DEF_MAX_TIMEOUT_SEC,
   EXEC_MAX_ARGV_ITEMS,
@@ -110,22 +116,8 @@ const PARAM_KEYS: Record<ParamType['type'], string[]> = {
 };
 
 /** Shells: argv naming one anywhere, or a value naming one, needs `allow_shell`. `su` runs the
- *  target user's shell, so it is one. */
-const SHELLS = new Set([
-  'sh',
-  'bash',
-  'dash',
-  'zsh',
-  'ksh',
-  'mksh',
-  'ash',
-  'yash',
-  'fish',
-  'csh',
-  'tcsh',
-  'busybox',
-  'su',
-]);
+ *  target user's shell and `busybox` holds one, so both are gated like them. */
+const SHELLS = new Set([...SHELL_PROGRAMS, 'busybox', 'su']);
 /** General-purpose interpreters: each runs text it is handed as code, so they are treated exactly
  *  like a shell. `ssh` runs its command in the remote user's shell; `script -c` and `watch` run
  *  theirs through `sh -c`. */
@@ -154,6 +146,10 @@ const INTERPRETERS = new Set([
   'watch',
   'ssh',
 ]);
+
+/** The INTERPRETERS that hand their arguments to a shell on the host rather than run a language of
+ *  their own. */
+const SHELL_LAUNCHERS = new Set(['script', 'watch', 'ssh']);
 
 /** A program's name as the code-runner lists match it: the basename, case-sensitive, with a
  *  version suffix dropped (`/usr/bin/python3.11` is `python`, `php8.2` is `php`). */
@@ -1332,6 +1328,20 @@ function gitBehindProgram(argv: readonly string[]): string | null {
   return git
     ? `starts git through ${program}, where sshepherd cannot apply its git guardrails (a wrapper can change git's environment or the repository it reads); write git as argv[0], or right after sudo [-n] [-u <user>]`
     : null;
+}
+
+/** A literal argv whose only code runner is a language interpreter in program position (`awk
+ *  '{print $1}' f`, `node -v`): nothing says it writes, so a read-only definition runs it with a
+ *  warning unless `strict_readonly`. */
+function onlyAnInterpreter(argv: readonly string[]): boolean {
+  const { at } = wrappedProgram(argv);
+  const program = programName(argv[at] ?? '');
+  return (
+    INTERPRETERS.has(program) &&
+    !SHELL_LAUNCHERS.has(program) &&
+    gitBehindProgram(argv) === null &&
+    argv.every((item, index) => !SLOT.test(item) && (index === at || !runsCodeByName(item)))
+  );
 }
 
 /** The first item of `rest` that is not an option or an option's value: a subcommand or verb. */
@@ -2795,7 +2805,8 @@ function readParamValues(ctx: OpContext, def: ExecDef, alias: string): Map<strin
 function checkPolicy(def: ExecDef, alias: string): EnvelopeWarning | null {
   if (!def.allowShell) {
     const problem = codeRunner(def.argv);
-    if (problem !== null) {
+    const unvouched = !def.mutating && !def.strictReadonly && onlyAnInterpreter(def.argv);
+    if (problem !== null && !unvouched) {
       throw new OpError(
         'VALIDATION_ERROR',
         `'${def.name}' ${problem}; that can execute code, so it needs allow_shell = true`,

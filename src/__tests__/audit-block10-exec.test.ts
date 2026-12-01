@@ -142,7 +142,6 @@ describe('Phase 12 findings', () => {
       '["ruby", "-e", "{v}"]',
       '["lua5.4", "-e", "{v}"]',
       '["tclsh", "{v}"]',
-      '["awk", "BEGIN{system(\\"id\\")}"]',
       '["gawk", "{v}"]',
       '["mawk", "{v}"]',
       '["busybox", "awk", "{v}"]',
@@ -199,6 +198,37 @@ describe('Phase 12 findings', () => {
         runs: 0,
       });
     }
+  });
+
+  test.each([
+    '["awk", "{print $1}", "/etc/hostname"]',
+    '["awk", "BEGIN{system(\\"id\\")}"]',
+    '["node", "-v"]',
+    '["python3", "--version"]',
+  ])('a literal interpreter call %s runs with a warning, and strict_readonly refuses it', async (argv) => {
+    writeDefs(`[run-it]\nargv = ${argv}\nmutating = false\n`);
+    const warned = await drive('run', 'run-it', []);
+    expect(warned.envelope.warnings?.map((warning) => warning.code)).toEqual([
+      'EXEC_READONLY_UNVERIFIED',
+    ]);
+    expect(warned.remotes.length).toBe(1);
+    writeDefs(`[run-it]\nargv = ${argv}\nmutating = false\nstrict_readonly = true\n`);
+    const strict = await drive('run', 'run-it', []);
+    expect(strict.envelope.error?.code).toBe('VALIDATION_ERROR');
+    expect(strict.remotes.length).toBe(0);
+  });
+
+  test.each([
+    '["awk", "BEGIN{system(\\"rm -rf /tmp/x\\")}"]',
+    '["awk", "{print | \\"tee /tmp/x\\"}"]',
+    '["python3", "-c", "import os; os.remove(\\"/tmp/x\\")"]',
+    '["python3", "-c", "import os; os.system(\\"rm -rf /tmp/x\\")"]',
+    '["perl", "-e", "system(\\"rm -rf /tmp/x\\")"]',
+  ])('interpreter code that is plainly seen to write is refused: %s', async (argv) => {
+    writeDefs(`[run-it]\nargv = ${argv}\nmutating = false\n`);
+    const { envelope, remotes } = await drive('run', 'run-it', []);
+    expect(envelope.error?.code).toBe('VALIDATION_ERROR');
+    expect(remotes.length).toBe(0);
   });
 
   test('P12-F2: a plain command, artisan through php, and allow_shell still run', async () => {

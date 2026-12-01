@@ -105,9 +105,16 @@ Names match by basename, case-sensitive, with a version suffix dropped (`/usr/bi
 `python`, `php8.2` is `php`), at any position in argv, so `docker exec app perl -e ...` is caught
 as well as `perl -e ...`.
 
+One case warns instead of refusing. A `mutating = false` definition with no param, whose only code
+runner is a language interpreter as the program itself (`awk "{print $1}" f`, `node -v`,
+`python3 --version`), runs with `EXEC_READONLY_UNVERIFIED`; `strict_readonly = true` refuses it.
+Shells, `ssh`, `watch`, `script`, code-running options (`find -exec`) and an interpreter behind
+another runner (`docker exec app perl`) stay refused. Inline code that is plainly seen to write
+(`system("rm ...")`, a pipe into `tee`, `os.remove(...)`) is refused either way.
+
 | Refused | Programs |
 |---|---|
-| always | shells: `sh` `bash` `dash` `zsh` `ksh` `mksh` `ash` `yash` `fish` `csh` `tcsh` `busybox` (any applet, `busybox awk` included) `su` |
+| always | shells: `sh` `bash` `dash` `zsh` `ksh` `ksh93` `mksh` `lksh` `pdksh` `oksh` `rbash` `rksh` `posh` `yash` `hush` `ash` `fish` `csh` `tcsh` `busybox` (any applet, `busybox awk` included) `su` |
 | always | interpreters: `perl` `python` (`python2`, `python3`, `python3.x`) `pypy` (`pypy3`) `ruby` `irb` `node` `nodejs` `deno` `bun` `lua` `tclsh` `wish` `expect` `awk` `gawk` `mawk` `nawk` `pwsh` `powershell` `Rscript`; `script` and `watch` (each runs its command through `sh -c`); and `ssh` (its command runs in the remote shell) |
 | with a code option | `php -r`/`-B`/`-R`/`-E` (and `--run`, `--process-begin`, `--process-code`, `--process-end`) before the script; `php artisan ...` runs |
 | | `find` with `-exec`, `-execdir`, `-ok`, `-okdir` or `-delete` |
@@ -336,6 +343,26 @@ verdict in each. The program checked is the one argv's wrappers start (`nice rm 
 `docker exec <c> ...` and `find -exec ...`. `allow_shell = true` does not lift it: `["sh", "-c",
 "touch /srv/x"]` is refused. It lifts the warnings only, so a script that hides what it does
 (`python3 -c ...`, a script file) runs, and the human who set `allow_shell` vouches for it.
+
+**How the text is read.**
+
+1. **Every reading.** Where bash, dash and busybox ash parse text differently (`((`, `[[`, `$'...'`,
+   `&>`) it is read each way, and a write found under any of them refuses. One exception warns: a
+   `>` inside what bash reads as one well-formed test or arithmetic (`[[ $a > b ]]`) is a
+   comparison there and a redirect under dash.
+2. **A script handed on is a script.** What a shell gets (`-c`, `-s`, heredoc, herestring, a pipe
+   from `echo`, `printf` or `cat`, `<(...)`), and what `env -S`, `ip netns exec`, `su -c`,
+   `sudo -s`, `ssh`, `watch`, `script -c`, `eval`, `trap`, `alias`, `tar --to-command`, `git -c`
+   command settings, command variables (`GIT_EXTERNAL_DIFF=`, `PAGER=`), SQL shell escapes and
+   `system("...")` in awk, python, perl, ruby, php or node hand on, is unescaped and judged the
+   same way (to `PROBE_GUARD_MAX_DEPTH` levels).
+3. **Certain or warned.** Nothing is reported only when every word was read with certainty. A
+   script file, an unknown program, an unclosed quote, arguments filled at run time, or a value
+   bash would run as an array subscript warns.
+
+**Forms, not programs.** `tee` with no file (or `/dev/null`), `kill -0` and `kill -l`,
+`wget -qO-` / `-O -` / `--spider`, `curl -o /dev/null` / `--output /dev/null`, `docker cp c:/f -`
+and a SQL keyword inside a string literal are not writes.
 
 **Only programs sshepherd reads (fixes O and Q).** Without `allow_shell`, a `mutating = false`
 definition runs without a warning only a program of `READ_ONLY_PROGRAMS` (see "What a read-only

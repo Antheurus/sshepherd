@@ -4,9 +4,22 @@
  * writes and is refused; anything else that cannot be vouched for runs with a warning. Forms are
  * judged, not programs. It reads the command only, so it catches mistakes, never a script built to
  * hide what it does.
+ *
+ * Three rules keep shell parsing from opening a way round it. Where bash, dash and busybox ash read
+ * text differently it is judged under every reading, and a write found under any of them counts. A
+ * script handed to a shell or another program is judged as a script. A report is empty only when
+ * every word was read with certainty; anything else is at least `unverified`.
  */
-import { PROBE_GUARD_MAX_DEPTH } from './limits.ts';
-import { type ShellCommand, type ShellWord, scanShell } from './shell-scan.ts';
+import { PROBE_GUARD_MAX_DEPTH, PROBE_GUARD_MAX_SCRIPTS } from './limits.ts';
+import { CARRIERS, COMMAND_VARIABLES, type Input, shellScript } from './script-carriers.ts';
+import { type ShellCommand, type ShellWord, scanShell, shellReadings } from './shell-scan.ts';
+
+/** Every shell: what one is handed is a script, judged here and gated by `exec`. */
+export const SHELL_PROGRAMS: ReadonlySet<string> = new Set(
+  'sh bash dash ash zsh ksh ksh93 mksh lksh pdksh oksh rbash rksh posh yash hush fish csh tcsh'.split(
+    ' ',
+  ),
+);
 
 /** A short-option cluster (`-xIf`) holding one of `letters`. */
 export function shortOptionIn(item: string, letters: string): boolean {
@@ -123,6 +136,9 @@ interface Finding {
 export interface WriteForm {
   /** Every run writes, whatever the arguments. */
   every?: 'writes files' | 'signals processes' | 'changes the host';
+  /** The program exists to do this, so a call `judge` finds writing is named like an `every` one,
+   *  also when another program is handed it. */
+  writer?: 'writes files' | 'signals processes';
   /** The verbs that write; one in neither set cannot be vouched for. */
   verbs?: Verbs;
   /** The arguments (and stdin, for a SQL client) decide. */
@@ -374,7 +390,7 @@ const CURL_WRITES = [
   'ssl-sessions',
 ];
 /** Real curl options that are also the start of a listed one. */
-const CURL_EXACT = ['cookie', 'ssl'];
+const CURL_EXACT = ['cookie', 'output', 'ssl'];
 const CURL_READ_METHOD = /^(?:GET|HEAD|OPTIONS)$/i;
 
 function judgeCurl(args: readonly string[]): Finding {
@@ -396,6 +412,9 @@ function judgeCurl(args: readonly string[]): Finding {
       if (is(CURL_SENDS)) {
         return { write: `${head}, which sends data` };
       }
+      if (is(['quote'])) {
+        return { write: `${head}, which sends a command` };
+      }
       if (is(['request']) && !CURL_READ_METHOD.test(value)) {
         return { write: `--request ${value}, which changes something` };
       }
@@ -406,12 +425,15 @@ function judgeCurl(args: readonly string[]): Finding {
         unverified = `curl ${head}`;
       }
     } else if (isCluster(item)) {
-      const { flags, letter, value } = cluster(item, next, 'oXDcdFTKHAebmuwxrC');
+      const { flags, letter, value } = cluster(item, next, 'oXDcdFTKHAebmuwxrCQ');
       if (flags.includes('O')) {
         return { write: '-O, which writes a file' };
       }
       if (letter !== '' && 'dFT'.includes(letter)) {
         return { write: `-${letter}, which sends data` };
+      }
+      if (letter === 'Q') {
+        return { write: '-Q, which sends a command' };
       }
       if (letter === 'X' && !CURL_READ_METHOD.test(value)) {
         return { write: `-X ${value}, which changes something` };
@@ -537,11 +559,29 @@ function compressor(valueLetters: string): NonNullable<WriteForm['judge']> {
 const SQL_WRITE =
   /\b(?:insert\s+into|update\s+[\w."`]+\s+set|delete\s+from|drop\s+(?:table|database|schema|view|index|role|user|function|sequence|type)|truncate\s+|alter\s+(?:table|database|schema|role|user|system|sequence|index)|create\s+(?:or\s+replace\s+)?(?:table|database|schema|view|index|role|user|function|sequence|type|extension)|grant\s+[\w, ]+\s+on|revoke\s+[\w, ]+\s+on|vacuum\s+full)\b/i;
 
+/** Comments and string literals, matched together so a quote inside a comment opens nothing. */
+const SQL_OPAQUE = /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'/g;
+/** A client command or statement that writes a file on the machine the client or server runs on. */
+const SQL_TO_FILE =
+  /\bcopy\b[^;]*\bto\s+(?:program\s+)?''|\binto\s+(?:outfile|dumpfile)\b|(?:^|\n)\s*\\(?:o|out)\s+\S|(?:^|\n)\s*\\copy\b[^\n]*\bto\s+(?!stdout)|(?:^|\n)\s*\.(?:output|once|backup|save|clone)\s+(?!stdout)\S/i;
+
 const sqlClient: WriteForm = {
-  judge: (args, stdin, program) =>
-    SQL_WRITE.test([...args, ...stdin].join('\n'))
-      ? { write: 'with SQL that writes' }
-      : { unverified: `${program} (SQL is not run read-only here)` },
+  judge: (args, stdin, program) => {
+    const texts = [...args, ...stdin].map((text) =>
+      text.replace(SQL_OPAQUE, (found) => (found.startsWith("'") ? "''" : ' ')),
+    );
+    const sql = texts.join('\n');
+    if (SQL_WRITE.test(sql)) {
+      return { write: 'with SQL that writes' };
+    }
+    const toFile =
+      SQL_TO_FILE.test(sql) ||
+      (program === 'psql' &&
+        optionAmong(args, 'oL', 'cdfhpUvPFRT', ['output', 'log-file']) !== null);
+    return toFile
+      ? { write: 'with a command that writes a file' }
+      : { unverified: `${program} (SQL is not run read-only here)` };
+  },
 };
 
 const ARTISAN_WRITES =
@@ -552,6 +592,100 @@ const UNIQ_VALUE = /^(?:-[cduDiz]*[fsw]|--(?:skip-fields|skip-chars|check-chars)
 
 const when = (found: boolean, write: string): Finding => (found ? { write } : {});
 
+const teeForm: WriteForm = {
+  writer: 'writes files',
+  judge: (args) =>
+    when(
+      args.some((item) => isOperand(item) && !discards(item)),
+      'writes files',
+    ),
+};
+
+const killForm: WriteForm = {
+  writer: 'signals processes',
+  judge: (args) => {
+    const probes = args.some(
+      (item, at) =>
+        /^-(?:0|l|L|V)$|^--(?:list|table|help|version)\b/.test(item) ||
+        (item === '0' && /^(?:-s|-n|--signal)$/.test(args[at - 1] ?? '')),
+    );
+    return when(!probes, 'signals processes');
+  },
+};
+
+/** wget writes the page it fetches unless it only asks (`--spider`) or prints it (`-O -`). */
+const wgetForm: WriteForm = {
+  writer: 'writes files',
+  judge: (args) => {
+    let discarded = false;
+    let spider = false;
+    let writes = false;
+    for (let at = 0; at < args.length; at += 1) {
+      const item = args[at] ?? '';
+      const next = args[at + 1] ?? '';
+      if (item.startsWith('--')) {
+        const [name = '', ...glued] = item.split('=');
+        const value = glued.length > 0 ? glued.join('=') : next;
+        spider ||= name === '--spider';
+        if (name === '--output-document') {
+          discarded ||= discards(value);
+          writes ||= !discards(value);
+        }
+        writes ||=
+          /^--(?:output-file|append-output|save-cookies|post-data|post-file|method|body-data|body-file|warc-file|background|input-metalink)$/.test(
+            name,
+          );
+      } else if (isCluster(item)) {
+        const { flags, letter, value } = cluster(item, next, 'OoaPtTwQUeiBADIRXl');
+        writes ||= flags.includes('b');
+        if (letter !== '' && 'Ooa'.includes(letter)) {
+          discarded ||= letter === 'O' && discards(value);
+          writes ||= !discards(value);
+        }
+        at += letter !== '' && item.endsWith(letter) ? 1 : 0;
+      }
+    }
+    return when(writes || !(spider || discarded), 'writes files');
+  },
+};
+
+/** A tool whose subcommand says whether it changes the host; with none it prints. */
+function subcommands(writes: string, reads: string): WriteForm {
+  const verbs: Verbs = { values: [], writes: set(writes), reads: set(reads) };
+  return {
+    judge: (args, _stdin, program) => {
+      const words = args.flatMap((item) => item.split(' '));
+      return words.every((item) => item.startsWith('-')) ? {} : judgeVerb(program, verbs, words);
+    },
+  };
+}
+
+/** A tool with one dry-run or listing option; any other call changes something. */
+function unless(reading: RegExp, write: string): WriteForm {
+  return {
+    judge: (args, _stdin, program) =>
+      args.some((item) => reading.test(item)) ? { unverified: program } : { write },
+  };
+}
+
+const iptablesForm: WriteForm = {
+  judge: (args, _stdin, program) => {
+    const changes =
+      /^--(?:append|delete|insert|replace|flush|zero|new-chain|delete-chain|policy|rename-chain)\b/;
+    if (args.some((item) => changes.test(item) || shortOptionIn(item, 'ADIRFZXNPE'))) {
+      return { write: 'with a rule change' };
+    }
+    return args.some((item) => shortOptionIn(item, 'LSC')) ? {} : { unverified: program };
+  },
+};
+
+const dumpTo = (short: string, long: string): WriteForm => ({
+  judge: (args, _stdin, program) =>
+    optionAmong(args, short, 'hpUPdtnNTSeE', [long]) !== null
+      ? { write: `-${short}, which writes a file` }
+      : { unverified: program },
+});
+
 const FILE_WRITER: WriteForm = { every: 'writes files' };
 const SIGNALLER: WriteForm = { every: 'signals processes' };
 const HOST_CHANGER: WriteForm = { every: 'changes the host' };
@@ -560,18 +694,106 @@ const packages: WriteForm = { verbs: PACKAGES };
 const forms = (names: string, form: WriteForm): Record<string, WriteForm> =>
   Object.fromEntries(names.split(/\s+/).map((name) => [name, form]));
 
+const GIT_CONFIG_CHANGES =
+  /^(?:--unset|--unset-all|--add|--replace-all|--rename-section|--remove-section|--edit|-e)$/;
+const GIT_CONFIG_VALUES = /^(?:-f|--file|--blob|--type|--default|--comment|--value|--url)$/;
+
+/** The subcommands that change the repository only in some forms. */
+function gitChanges(sub: string, items: readonly string[]): boolean {
+  const first = items.find(isOperand) ?? '';
+  if (sub === 'config') {
+    if (['set', 'unset', 'edit', 'rename-section', 'remove-section'].includes(first)) {
+      return true;
+    }
+    if (items.some((item) => GIT_CONFIG_CHANGES.test(item))) {
+      return true;
+    }
+    const asks = items.some((item) => /^(?:--get.*|--list|-l|get|list)$/.test(item));
+    const operands = items.filter(
+      (item, at) => isOperand(item) && !GIT_CONFIG_VALUES.test(items[at - 1] ?? ''),
+    );
+    return !asks && operands.length > 1;
+  }
+  if (sub === 'remote') {
+    return /^(?:add|remove|rm|rename|set-url|set-head|set-branches|prune|update)$/.test(first);
+  }
+  if (sub === 'worktree') {
+    return /^(?:add|remove|move|prune|lock|unlock|repair)$/.test(first);
+  }
+  if (sub === 'archive') {
+    return items.some((item) => shortOptionIn(item, 'o'));
+  }
+  return sub === 'update-ref';
+}
+
 /** Every form known to write, by program (`>` stands for a shell redirection). */
 export const KNOWN_WRITE_FORMS: Readonly<Record<string, WriteForm>> = {
   ...forms(
-    'rm rmdir unlink mv cp ln link tee dd sponge truncate touch mkdir mknod mkfifo chmod chown chgrp install shred split csplit patch wget logrotate',
+    'rm rmdir unlink mv cp ln link dd sponge truncate touch mkdir mknod mkfifo chmod chown chgrp install shred split csplit patch logrotate sudoedit',
     FILE_WRITER,
   ),
-  ...forms('kill pkill killall', SIGNALLER),
+  tee: teeForm,
+  wget: wgetForm,
+  kill: killForm,
+  ...forms('pkill killall killall5', SIGNALLER),
   ...forms(
-    'reboot shutdown poweroff halt useradd userdel usermod groupadd groupdel passwd chpasswd mkfs mkswap swapon swapoff rsync scp',
+    'reboot shutdown poweroff halt useradd userdel usermod groupadd groupdel passwd chpasswd mkfs mkswap swapon swapoff rsync scp umount',
     HOST_CHANGER,
   ),
   '>': { redirect: true },
+  ...forms('iptables ip6tables', iptablesForm),
+  ...forms(
+    'iptables-restore ip6tables-restore',
+    unless(/^(?:-t|--test)$/, 'which changes the rules'),
+  ),
+  nft: {
+    judge: (args) => {
+      const words = args.flatMap((item) => item.split(/[\s;]+/));
+      if (words.some((item) => /^(?:-c|--check)$/.test(item))) {
+        return { unverified: 'nft -c' };
+      }
+      const changes = /^(?:add|create|delete|destroy|flush|insert|replace|rename|reset|-f|--file)$/;
+      if (words.some((item) => changes.test(item))) {
+        return { write: 'with a rule change' };
+      }
+      return words.includes('list') ? {} : { unverified: 'nft' };
+    },
+  },
+  ufw: subcommands(
+    'enable disable reset reload default allow deny reject limit delete insert prepend route logging',
+    'status show version',
+  ),
+  mount: {
+    judge: (args) =>
+      when(
+        args.some((item) => isOperand(item) || shortOptionIn(item, 'aoBMR')) &&
+          !args.every((item, at) => /^(?:-l|-t|--types)$/.test(item) || args[at - 1] === '-t'),
+        'with a target, which changes the mounts',
+      ),
+  },
+  timedatectl: subcommands(
+    'set-time set-timezone set-local-rtc set-ntp',
+    'status show list-timezones timesync-status show-timesync',
+  ),
+  hostnamectl: subcommands(
+    'set-hostname set-icon-name set-chassis set-deployment set-location',
+    'status',
+  ),
+  fuser: {
+    judge: (args) =>
+      when(
+        args.some((item) => item === '--kill' || /^-[a-z]*k/.test(item)),
+        '-k, which signals processes',
+      ),
+  },
+  modprobe: unless(
+    /^(?:-n|--dry-run|--show-depends|-c|--showconfig|--show-config|-V|--version)$/,
+    'which loads or removes a kernel module',
+  ),
+  unzip: unless(/^-[a-zA-Z]*[lvtpcZ]/, 'without -l or -p, which writes files'),
+  ...forms('7z 7za 7zr', subcommands('x e a d u rn', 'l t i b h')),
+  ...forms('pg_dump pg_dumpall', dumpTo('f', 'file')),
+  ...forms('mysqldump mariadb-dump', dumpTo('r', 'result-file')),
   sudo: { wrapperOptions: { short: 'e', long: ['edit'] } },
   git: {
     judge: (args) => {
@@ -582,6 +804,9 @@ export const KNOWN_WRITE_FORMS: Readonly<Record<string, WriteForm>> = {
       const sub = args[at] ?? '';
       const items = args.slice(at + 1);
       const writes = (what: string): Finding => ({ write: `${what}, which changes something` });
+      if (gitChanges(sub, items)) {
+        return writes(sub);
+      }
       if (sub === 'stash' && !['list', 'show'].includes(items[0] ?? '')) {
         return writes('stash');
       }
@@ -695,7 +920,7 @@ export const KNOWN_WRITE_FORMS: Readonly<Record<string, WriteForm>> = {
   dmesg: {
     judge: (args) =>
       when(
-        optionAmong(args, 'Ccn', 'Ffls', [
+        optionAmong(args, 'CcnDE', 'Ffls', [
           'clear',
           'read-clear',
           'console-level',
@@ -754,7 +979,9 @@ export const KNOWN_WRITE_FORMS: Readonly<Record<string, WriteForm>> = {
   'redis-cli': {
     judge: (args) =>
       args.some((item) =>
-        /^(?:del|unlink|set|flushall|flushdb|expire|rename|shutdown)$/i.test(item),
+        /^(?:del|unlink|set|flushall|flushdb|expire|rename|shutdown|save|bgsave|bgrewriteaof)$/i.test(
+          item,
+        ),
       )
         ? { write: 'with a command that changes data' }
         : { unverified: 'redis-cli' },
@@ -796,8 +1023,6 @@ const ITEMS_ARE_DATA = new Set([
 const LEAD_WORDS = set('! { } if then else elif fi do done while until');
 /** Compound headers whose words are data, not a program to run. */
 const HEADERS = set('for case select');
-const SHELL_PROGRAMS = set('sh bash dash ash zsh ksh');
-
 /** A program that starts another one. */
 interface Wrapper {
   /** Options whose value is the next word. */
@@ -824,7 +1049,30 @@ const WRAPPERS: Record<string, Wrapper> = {
   time: { values: [], operands: 0 },
   exec: { values: ['-a'], operands: 0 },
   command: { values: [], operands: 0 },
+  builtin: { values: [], operands: 0 },
+  busybox: { values: [], operands: 0 },
 };
+
+/** `env -S`/`--split-string` holds a whole command line in one word: that word, or null. */
+function splitString(item: string, next: string): string | null {
+  if (item.startsWith('--')) {
+    const [name = '', ...glued] = item.split('=');
+    if (!abbreviates(name, 'split-string')) {
+      return null;
+    }
+    return glued.length > 0 ? glued.join('=') : next;
+  }
+  const found = /^-[i0v]*S(.*)$/s.exec(item);
+  return found === null ? null : found[1] || next;
+}
+
+/** A value bash runs when it reads it as a variable name or in arithmetic: an array subscript
+ *  holding a substitution, spelled as text. */
+const LATENT_SUBSCRIPT = /(?<![$\w{])[A-Za-z_]\w*\[[^\]]*(?:\$\(|`)/;
+
+/** A word that may turn into any number of words, options included, when the shell fills it. */
+const mayBeAnything = (word: ShellWord): boolean =>
+  (word.dynamic && /^[$`]/.test(word.text)) || /\{[^{}]*,[^{}]*\}/.test(word.text);
 
 /** How many words a wrapper's option takes: itself, and the next one when it, or the last letter
  *  of its cluster (`sudo -nu <user>`), takes a value. */
@@ -857,33 +1105,53 @@ class Guard {
     this.writes.set(reason, everyRun || (this.writes.get(reason) ?? false));
   }
 
+  private readonly judged = new Set<string>();
+
   script(source: string, depth: number): void {
     if (depth > PROBE_GUARD_MAX_DEPTH) {
       this.unverified.add('shell nested too deeply to read');
       return;
     }
-    const scan = scanShell(source, PROBE_GUARD_MAX_DEPTH);
-    if (!scan.complete) {
-      this.unverified.add('a quote, substitution or heredoc that never closes');
+    if (this.judged.has(source)) {
+      return;
     }
-    for (const command of scan.commands) {
-      this.command(command, depth);
+    if (this.judged.size >= PROBE_GUARD_MAX_SCRIPTS) {
+      this.unverified.add('more nested scripts than sshepherd reads');
+      return;
+    }
+    this.judged.add(source);
+    for (const reading of shellReadings(source)) {
+      const scan = scanShell(source, PROBE_GUARD_MAX_DEPTH, reading);
+      if (!scan.complete) {
+        this.unverified.add('a quote, substitution or heredoc that never closes');
+      }
+      for (const command of scan.commands) {
+        this.command(command, depth);
+      }
     }
   }
 
   private command(command: ShellCommand, depth: number): void {
-    for (const { op, target } of command.redirects) {
+    for (const { op, target, compares } of command.redirects) {
       const duplicates = op === '>&' && /^(?:\d+|-)$/.test(target.text);
       const reads = op.startsWith('<') && op !== '<>';
       const discarded = /^\/dev\/(?:null|stdout|stderr)$/.test(target.text);
       if (!reads && !duplicates && !discarded && formOf('>')?.redirect === true) {
-        this.write(`redirects output into a file (${op})`);
+        // A target with a slash is a path no arithmetic or comparison would name.
+        if (compares && !target.text.includes('/')) {
+          this.unverified.add(`${op} that sh reads as a redirect and bash as a comparison`);
+        } else {
+          this.write(`redirects output into a file (${op})`);
+        }
       }
     }
-    this.argv(command.words, command.stdin, depth);
+    this.argv(command.words, command, depth);
   }
 
-  argv(words: readonly ShellWord[], stdin: readonly string[], depth: number): void {
+  argv(words: readonly ShellWord[], input: Input, depth: number): void {
+    if (words.some((word) => !word.dynamic && LATENT_SUBSCRIPT.test(word.text))) {
+      this.unverified.add('a value bash would run as an array subscript');
+    }
     let at = 0;
     for (;;) {
       const word = words[at]?.text;
@@ -898,6 +1166,7 @@ class Guard {
       if (!LEAD_WORDS.has(word) && !/^[A-Za-z_]\w*\+?=/.test(word)) {
         break;
       }
+      this.assignment(word, depth);
       at += 1;
     }
     const head = words[at] as ShellWord;
@@ -909,22 +1178,24 @@ class Guard {
     const rest = words.slice(at + 1);
     const wrapper = Object.hasOwn(WRAPPERS, program) ? WRAPPERS[program] : undefined;
     if (wrapper !== undefined) {
-      this.wrapped(program, wrapper, rest, stdin, depth);
+      this.wrapped(program, wrapper, rest, input, depth);
       return;
     }
-    this.program(
-      program,
-      rest.map((word) => word.text),
-      stdin,
-      depth,
-    );
+    this.program(program, rest, input, depth);
+  }
+
+  private assignment(word: string, depth: number): void {
+    const found = /^([A-Za-z_]\w*)\+?=([\s\S]*)$/.exec(word);
+    if (found !== null && COMMAND_VARIABLES.has(found[1] ?? '')) {
+      this.script(found[2] ?? '', depth + 1);
+    }
   }
 
   private wrapped(
     name: string,
     wrapper: Wrapper,
     rest: readonly ShellWord[],
-    stdin: readonly string[],
+    input: Input,
     depth: number,
   ): void {
     if (name === 'command' && /^-[vV]$/.test(rest[0]?.text ?? '')) {
@@ -936,10 +1207,20 @@ class Guard {
     const own = formOf(name)?.wrapperOptions;
     let at = 0;
     let operands = wrapper.operands;
+    let shell = false;
+    let replaces = false;
     while (at < rest.length) {
       const item = rest[at]?.text ?? '';
       if (name === 'flock' && item === '-c') {
         this.script(rest[at + 1]?.text ?? '', depth + 1);
+        return;
+      }
+      const split = name === 'env' ? splitString(item, rest[at + 1]?.text ?? '') : null;
+      if (split !== null) {
+        const after = item.includes('=') || !/S$|^--[a-z-]+$/.test(item) ? at + 1 : at + 2;
+        const tail = rest.slice(after).map((word) => word.text);
+        this.script([split, ...tail].join(' '), depth + 1);
+        this.unverified.add('env -S');
         return;
       }
       if (item === '--') {
@@ -951,8 +1232,11 @@ class Guard {
         if (own !== undefined && optionAmong([item], own.short, letters, own.long, ['env'])) {
           this.write(`runs ${name} ${item}, which edits files`);
         }
+        shell ||= name === 'sudo' && /^(?:-[A-Za-z]*[si]|--shell|--login)$/.test(item);
+        replaces ||= name === 'xargs' && /^(?:-I|-i|--replace)/.test(item);
         at += optionWidth(item, wrapper.values);
       } else if (name === 'env' && item.includes('=')) {
+        this.assignment(item, depth);
         at += 1;
       } else if (operands > 0) {
         operands -= 1;
@@ -961,38 +1245,60 @@ class Guard {
         break;
       }
     }
-    if (at < rest.length) {
-      this.argv(rest.slice(at), stdin, depth);
+    const inner = rest.slice(at);
+    if (shell && inner.length === 1 && /\s/.test(inner[0]?.text ?? '')) {
+      this.script(inner[0]?.text ?? '', depth + 1);
+    }
+    if (inner.length > 0) {
+      // xargs adds what it reads to the end of the command unless `-I` places it.
+      const fed = name === 'xargs' && !replaces ? wordsOf(['{}']) : [];
+      this.argv([...inner, ...fed], name === 'xargs' ? { stdin: [] } : input, depth);
     }
   }
 
-  private program(
-    program: string,
-    args: readonly string[],
-    stdin: readonly string[],
-    depth: number,
-  ): void {
+  /** Judges every script `program` is handed to run. */
+  private carried(program: string, args: readonly ShellWord[], input: Input, depth: number): void {
+    const carrier = Object.hasOwn(CARRIERS, program) ? CARRIERS[program] : undefined;
+    if (carrier === undefined) {
+      return;
+    }
+    const texts = args.map((word) => word.text);
+    const found = carrier(args, texts, input);
+    for (const script of found.scripts) {
+      this.script(script, depth + 1);
+    }
+    if (found.write !== undefined) {
+      this.write(`runs ${program} ${found.write}`);
+    }
+    if (found.unverified !== undefined) {
+      this.unverified.add(found.unverified);
+    }
+  }
+
+  private program(program: string, words: readonly ShellWord[], input: Input, depth: number): void {
+    const args = words.map((word) => word.text);
+    if (program === 'export') {
+      for (const item of args) {
+        this.assignment(item, depth);
+      }
+    }
     if (PURE.has(program)) {
       return;
     }
     if (SHELL_PROGRAMS.has(program)) {
-      const flag = args.findIndex((item) => /^-[A-Za-z]*c[A-Za-z]*$/.test(item));
-      if (flag !== -1) {
-        this.script(args[flag + 1] ?? '', depth + 1);
-      } else if (stdin.length > 0) {
-        this.script(stdin.join('\n'), depth + 1);
-      } else {
+      const script = shellScript(words, input, PROBE_GUARD_MAX_DEPTH);
+      if (script === null) {
         this.unverified.add(`${program} running a script sshepherd does not read`);
+      } else {
+        this.script(script, depth + 1);
       }
       return;
     }
-    if (program === 'trap') {
-      this.script(args[0] ?? '', depth + 1);
+    this.carried(program, words, input, depth);
+    if (program === 'eval' || program === 'trap' || program === 'alias') {
       return;
     }
-    if (program === 'eval') {
-      this.script(args.join(' '), depth + 1);
-      this.unverified.add('eval');
+    if (program === 'ip' && this.netnsRuns(words, input, depth)) {
       return;
     }
     const form = formOf(program);
@@ -1000,11 +1306,11 @@ class Guard {
       this.write(`runs ${program}, which ${form.every}`, true);
       return;
     }
-    if (!ITEMS_ARE_DATA.has(program) && this.handsOnWriter(program, args)) {
+    if (!ITEMS_ARE_DATA.has(program) && this.handsOnWriter(program, words, input, depth)) {
       return;
     }
     if ((program === 'docker' || program === 'docker-compose') && form !== undefined) {
-      this.docker(program, args, depth);
+      this.docker(program, args, input, depth);
       return;
     }
     if (program === 'find') {
@@ -1014,24 +1320,63 @@ class Guard {
       this.unverified.add(program);
       return;
     }
+    if (words.some(mayBeAnything)) {
+      this.unverified.add(`${program} with arguments filled in at run time`);
+    }
     const found =
       form.verbs !== undefined
         ? judgeVerb(program, form.verbs, args)
-        : (form.judge?.(args, stdin, program) ?? { unverified: program });
+        : (form.judge?.(args, input.stdin, program) ?? { unverified: program });
     if (found.write !== undefined) {
-      this.write(`runs ${program} ${found.write}`);
+      if (form.writer !== undefined) {
+        this.write(`runs ${program}, which ${form.writer}`, true);
+      } else {
+        this.write(`runs ${program} ${found.write}`);
+      }
     } else if (found.unverified !== undefined) {
       this.unverified.add(found.unverified);
     }
   }
 
-  private handsOnWriter(program: string, args: readonly string[]): boolean {
-    for (const item of args) {
-      const name = programName(item);
-      const every = formOf(name)?.every;
-      if (every === 'writes files' || every === 'signals processes') {
+  /** `ip netns exec <namespace> <command>` starts the command. */
+  private netnsRuns(words: readonly ShellWord[], input: Input, depth: number): boolean {
+    const at = words.findIndex(
+      (word, index) =>
+        /^net(?:ns?)?$/.test(word.text) && /^e(?:x(?:ec?)?)?$/.test(words[index + 1]?.text ?? ''),
+    );
+    if (at === -1) {
+      return false;
+    }
+    this.unverified.add('ip netns exec');
+    this.argv(words.slice(at + 3), input, depth + 1);
+    return true;
+  }
+
+  /** A program not known to treat its arguments as data may start a writer or a shell it is
+   *  handed (`nsenter -t 1 -m rm x`, `chrt 1 sh -c '...'`). */
+  private handsOnWriter(
+    program: string,
+    words: readonly ShellWord[],
+    input: Input,
+    depth: number,
+  ): boolean {
+    for (const [at, word] of words.entries()) {
+      const name = programName(word.text);
+      if (SHELL_PROGRAMS.has(name)) {
+        this.argv(words.slice(at), input, depth + 1);
+        continue;
+      }
+      const form = formOf(name);
+      const after = words.slice(at + 1).map((item) => item.text);
+      const does =
+        form?.writer !== undefined
+          ? form.judge?.(after, [], name).write
+          : form?.every === 'changes the host'
+            ? undefined
+            : form?.every;
+      if (does !== undefined) {
         this.write(
-          `runs ${program}, which may start the ${name} it is handed, and ${name} ${every}`,
+          `runs ${program}, which may start the ${name} it is handed, and ${name} ${does}`,
           true,
         );
         return true;
@@ -1040,7 +1385,7 @@ class Guard {
     return false;
   }
 
-  private docker(program: string, args: readonly string[], depth: number): void {
+  private docker(program: string, args: readonly string[], input: Input, depth: number): void {
     let verbs = program === 'docker' ? DOCKER : COMPOSE;
     let label = program;
     let rest = args.slice(verbAt(args, verbs.values));
@@ -1066,7 +1411,18 @@ class Guard {
     if (rest[0] === 'exec') {
       const inner = rest.slice(1);
       const target = verbAt(inner, DOCKER_EXEC_VALUES);
-      this.argv(wordsOf(inner.slice(target + 1)), [], depth + 1);
+      this.argv(wordsOf(inner.slice(target + 1)), input, depth + 1);
+      return;
+    }
+    if (rest[0] === 'cp' && /^(?:-|\/dev\/stdout)$/.test(rest.at(-1) ?? '')) {
+      return;
+    }
+    if (
+      verbs === DOCKER &&
+      (rest[0] === 'save' || rest[0] === 'export') &&
+      optionAmong(rest.slice(1), 'o', '', ['output']) !== null
+    ) {
+      this.write(`runs ${label} ${rest[0]} -o, which writes a file`);
       return;
     }
     if (verbs === COMPOSE && rest[0] === 'config') {
@@ -1088,7 +1444,8 @@ class Guard {
     for (let at = 0; at < args.length; at += 1) {
       if (/^-(?:exec|execdir|ok|okdir)$/.test(args[at] ?? '')) {
         const end = args.findIndex((word, index) => index > at && (word === ';' || word === '+'));
-        this.argv(wordsOf(args.slice(at + 1, end === -1 ? args.length : end)), [], depth + 1);
+        const inner = args.slice(at + 1, end === -1 ? args.length : end);
+        this.argv(wordsOf(inner), { stdin: [] }, depth + 1);
         at = end === -1 ? args.length : end;
       }
     }
@@ -1106,7 +1463,7 @@ export function judgeScript(source: string): GuardReport {
  *  told. */
 export function knownWrite(argv: readonly string[]): { reason: string; everyRun: boolean } | null {
   const guard = new Guard();
-  guard.argv(wordsOf(argv), [], 0);
+  guard.argv(wordsOf(argv), { stdin: [] }, 0);
   const found = [...guard.writes].sort(([, a], [, b]) => Number(b) - Number(a))[0];
   return found === undefined ? null : { reason: found[0], everyRun: found[1] };
 }

@@ -508,6 +508,9 @@ export const PROBE_TIMEOUT_SEC = 120;
 /** Nesting the read-only guard reads (`sh -c` inside `$(...)` inside `docker exec` ...): a real
  *  script uses 3 or 4 levels; deeper text is reported as unverified instead of recursed into. */
 export const PROBE_GUARD_MAX_DEPTH = 8;
+/** Distinct scripts the read-only guard reads for one command: a hand-written step holds a handful,
+ *  so 256 only stops a generated one from costing seconds; the rest is reported as unverified. */
+export const PROBE_GUARD_MAX_SCRIPTS = 256;
 /** `PROBE_READONLY_UNVERIFIED` warnings one run carries: warnings are outside `--max-bytes`
  *  trimming, so 20 steps keep them a few KiB; the rest are counted in the last one. */
 export const PROBE_MAX_WARNINGS = 20;

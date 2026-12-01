@@ -118,7 +118,7 @@ describe('read-only guard', () => {
     'ls /opt 2>/dev/null >/dev/null',
     'echo "rm -rf / is only text"',
     "grep -F 'a > b' file # rm x in a comment",
-    'if [[ $a > b ]]; then echo $((1 > 0)); fi',
+    'if [[ -n $a ]]; then echo $((1 > 0)); fi',
     'case "$1" in rm|mv) echo no ;; *) echo yes ;; esac',
     "cat <<'EOF'\nrm -rf /\nEOF",
     'command -v rm',
@@ -131,6 +131,16 @@ describe('read-only guard', () => {
     'curl -s -- -not-an-option',
     'journalctl --cursor s=1',
   ];
+  // dash has no `[[`: there `>` creates a file, so bash's comparison is warned, never silent.
+  test.each([
+    'if [[ $a > b ]]; then echo x; fi',
+    '(( 2 > 1 )) || true',
+  ])('warned, not refused: %s', (script) => {
+    const report = guardShell(script);
+    expect(report.writes).toEqual([]);
+    expect(report.unverified).toContain('> that sh reads as a redirect and bash as a comparison');
+  });
+
   test.each(READS)('vouched read: %s', (script) => {
     expect(guardShell(script)).toEqual({ writes: [], unverified: [] });
   });

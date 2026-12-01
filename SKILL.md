@@ -289,7 +289,8 @@ sshepherd git pull web-01 /opt/myapp --yes      # fast-forward only, never a reb
 sshepherd exec list web-01                                                        # names, params, mutating
 sshepherd exec run web-01 app-artisan --param cmd=migrate:status                  # shorthand: exec web-01 app-artisan ...
 sshepherd exec change web-01 restart-worker --param c=worker --yes                # mutating = true: --yes, profile deploy
-# a def whose argv runs a shell or interpreter (perl, python, node, awk, find -exec, env perl, ...) needs allow_shell = true
+# a def whose argv runs a shell, find -exec, or an interpreter with a param needs allow_shell = true; a literal interpreter
+# call in a read-only def (awk "{print $1}", node -v) runs with EXEC_READONLY_UNVERIFIED (strict_readonly refuses it)
 
 # probe (read-only recipe-format files in ~/.config/sshepherd/probes/; no --yes. A command known to write is
 # PROBE_NOT_READ_ONLY before ssh; one sshepherd cannot vouch for runs with PROBE_READONLY_UNVERIFIED)

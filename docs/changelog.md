@@ -1,5 +1,13 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.29 — Hidden writes are caught, ordinary reads run
+
+- A command that writes is now refused however it is wrapped: inside shell syntax that Debian, Alpine and bash read differently, or handed to another shell or program (`env -S`, `ssh`, `su -c`, a heredoc or pipe into `sh`, `psql \\!`, `tar --to-command`, git external commands). Probes, `recipe lint` and read-only exec definitions use the same check.
+- No longer refused: `tee` with no file, `kill -0` and `kill -l`, `wget -qO-` and `--spider`, `curl --output /dev/null`, `docker cp ... -`, and SQL words inside a quoted string.
+- A read-only exec definition that runs `awk`, `node -v` or `python3 --version` with no parameter now runs with a warning instead of requiring `allow_shell`; set `strict_readonly = true` to keep it refused.
+- More commands are recognised as writes (firewall, mount, time and host name, git config and remote changes, database dumps to a file, archive extraction).
+- Some commands that only read now carry a warning, for example `(( n > 5 ))`, which plain `sh` would treat as writing a file.
+
 ## v0.4.0-rc.23 — Probes catch commands hidden in more shell syntax
 
 - `probe run` now refuses a command that writes or deletes when it sits inside a heredoc (`<<EOF`), `((...))`, `[[...]]` or a `function name { ... }` block. Before, some of these ran without any warning. `recipe lint` and read-only exec definitions use the same check.
