@@ -1,5 +1,10 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.23 — Probes catch commands hidden in more shell syntax
+
+- `probe run` now refuses a command that writes or deletes when it sits inside a heredoc (`<<EOF`), `((...))`, `[[...]]` or a `function name { ... }` block. Before, some of these ran without any warning. `recipe lint` and read-only exec definitions use the same check.
+- Text in a quoted heredoc (`<<'EOF'`) is still only text.
+
 ## v0.4.0-rc.22 — One rule for "does this write?"
 
 - Read-only exec definitions, `probe run` and `recipe lint` now share one list of commands that write, so a command gets the same answer everywhere.

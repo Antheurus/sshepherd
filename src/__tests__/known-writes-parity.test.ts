@@ -118,7 +118,44 @@ const UNVOUCHED = runs(
   'flock /tmp/l cat x',
   'ionice -c3 cat x',
   './site-script.sh',
-);
+).concat([{ argv: ['psql', '-c', 'SELECT 1'] }]);
+
+const inShell = (interpreter: string, script: string): Example => ({
+  argv: [interpreter, '-c', script],
+  shell: script,
+});
+
+/** Known writes behind shell syntax: exec reaches each through `sh -c`, a probe reads it as is. */
+const HIDDEN: Example[] = [
+  inShell('sh', 'cat <<EOF\n$(rm -rf /tmp/x)\nEOF\necho done'),
+  inShell('sh', 'cat <<EOF\n`rm -rf /tmp/x`\nEOF\necho done'),
+  inShell('sh', "cat <<-EOF\n\t'$(rm -rf /tmp/x)'\n\tEOF"),
+  inShell('sh', 'cat <<EOF\n$(( $(rm -rf /tmp/x) ))\nEOF'),
+  inShell('sh', '(( $(rm -rf /tmp/x) )) || true'),
+  inShell('sh', '(( `rm -rf /tmp/x` )) || true'),
+  inShell('bash', '[[ `rm -rf /tmp/x` ]] || true'),
+  inShell('bash', '[[ -n $(echo $(rm -rf /tmp/x)) ]]'),
+  inShell('bash', '[[ "\'$(rm -rf /tmp/x)\'" ]]'),
+  inShell('sh', 'echo $(( `rm -rf /tmp/x` ))'),
+  inShell('bash', 'function f { rm -rf /tmp/x; }; f'),
+  inShell('bash', 'function f\n{\n  rm -rf /tmp/x\n}\nf'),
+  inShell('sh', 'f() { rm -rf /tmp/x; }; f'),
+  run('git diff --output=/tmp/f'),
+  run('git show --output=/tmp/f'),
+];
+
+/** Text that only looks like those writes: nothing here is a known write. */
+const NOT_WRITES: string[] = [
+  "cat <<'EOF'\n$(rm -rf /tmp/x)\nEOF",
+  'cat <<\\EOF\n`rm -rf /tmp/x`\nEOF',
+  'cat <<"EOF"\n$(rm -rf /tmp/x)\nEOF',
+  'cat <<EOF\n\\$(rm -rf /tmp/x) \\`rm -rf /tmp/x\\` rm -rf /tmp/x\nEOF',
+  "[[ '$(rm -rf /tmp/x)' == x ]]",
+  'function f { [[ b > a ]]; }; f',
+  'function f { (( 2 > 1 )); }; f',
+  'uniq -f 1 /etc/hostname',
+  'uniq -s 3 /etc/hostname',
+];
 
 const shellOf = (example: Example): string =>
   example.shell ??
@@ -211,6 +248,35 @@ describe('one known-write table, two readers', () => {
       runs: 0,
       warnings: [],
     });
+  });
+
+  // exec starts an interpreter only with allow_shell, which also lifts its warning; neither is the
+  // write table, which stays out of both.
+  test('a probe warns on awk, and exec runs it once allow_shell is declared', async () => {
+    const report = guardShell("awk '{print $1}' f");
+    expect(report.writes).toEqual([]);
+    expect(report.unverified).toEqual(['awk']);
+    expect(await drive(['awk', '{print $1}', 'f'], true)).toEqual({
+      code: 'OK',
+      runs: 1,
+      warnings: [],
+    });
+  });
+
+  test.each(
+    HIDDEN.map((example) => [shellOf(example), example] as const),
+  )('hidden: %j is refused by exec and by a probe', async (shell, example) => {
+    expect(guardShell(shell).writes.length).toBeGreaterThan(0);
+    expect(await drive(example.argv, true)).toEqual({
+      code: 'VALIDATION_ERROR',
+      runs: 0,
+      warnings: [],
+    });
+  });
+
+  test.each(NOT_WRITES)('%j is a known write to neither', async (shell) => {
+    expect(guardShell(shell).writes).toEqual([]);
+    expect((await drive(['bash', '-c', shell], true)).runs).toBe(1);
   });
 
   test.each(

@@ -795,7 +795,7 @@ const ITEMS_ARE_DATA = new Set([
 /** Words that open or close a compound command and are followed by the command itself. */
 const LEAD_WORDS = set('! { } if then else elif fi do done while until');
 /** Compound headers whose words are data, not a program to run. */
-const HEADERS = set('for case select function');
+const HEADERS = set('for case select');
 const SHELL_PROGRAMS = set('sh bash dash ash zsh ksh');
 
 /** A program that starts another one. */
@@ -889,6 +889,11 @@ class Guard {
       const word = words[at]?.text;
       if (word === undefined || HEADERS.has(word)) {
         return;
+      }
+      if (word === 'function') {
+        // `function name { body`: the name is skipped, the body is judged.
+        at += 2;
+        continue;
       }
       if (!LEAD_WORDS.has(word) && !/^[A-Za-z_]\w*\+?=/.test(word)) {
         break;

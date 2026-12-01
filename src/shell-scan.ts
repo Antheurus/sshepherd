@@ -31,9 +31,47 @@ const COMMAND_OPENERS = new Set(['!', '{', 'if', 'then', 'else', 'elif', 'do', '
 
 const emptyCommand = (): ShellCommand => ({ words: [], redirects: [], stdin: [] });
 
+/** The index of the `)` closing the `(` before `from`, skipping quoted text; -1 if none. */
+function closing(text: string, from: number): number {
+  let open = 1;
+  for (let at = from; at < text.length; at += 1) {
+    const char = text[at];
+    if (char === '\\') {
+      at += 1;
+    } else if (char === "'" || char === '"') {
+      let end = at + 1;
+      while (end < text.length && text[end] !== char) {
+        end += char === '"' && text[end] === '\\' ? 2 : 1;
+      }
+      at = end;
+    } else if (char === '(') {
+      open += 1;
+    } else if (char === ')') {
+      open -= 1;
+      if (open === 0) {
+        return at;
+      }
+    }
+  }
+  return -1;
+}
+
+/** The index of the backtick closing the one at `at`; past the end of `text` if none. */
+function closingBacktick(text: string, at: number): number {
+  let end = at + 1;
+  while (end < text.length && text[end] !== '`') {
+    end += text[end] === '\\' ? 2 : 1;
+  }
+  return end;
+}
+
+const backtickScript = (text: string, at: number, end: number): string =>
+  text.slice(at + 1, end).replace(/\\([`\\$])/g, '$1');
+
 /** Splits POSIX shell text into its simple commands. It reads, never expands: enough to see which
- *  programs a script names and where it redirects, not a shell implementation. `case` patterns
- *  and `((...))` arithmetic are not commands and are left out. */
+ *  programs a script names and where it redirects, not a shell implementation. `case` patterns are
+ *  left out; of `[[...]]`, `((...))` and an unquoted heredoc body only the substitutions are
+ *  commands. */
 export function scanShell(source: string, maxDepth: number): ShellScan {
   const commands: ShellCommand[] = [];
   let complete = true;
@@ -49,12 +87,48 @@ export function scanShell(source: string, maxDepth: number): ShellScan {
     let quoted = false;
     let dynamic = false;
     let redirect: string | null = null;
-    let heredocs: Array<{ delimiter: string; stripTabs: boolean; owner: ShellCommand }> = [];
+    let heredocs: Array<{
+      delimiter: string;
+      stripTabs: boolean;
+      expands: boolean;
+      owner: ShellCommand;
+    }> = [];
     let casePatterns = 0;
     let caseDepth = 0;
 
     const atCommandStart = (): boolean =>
-      !inWord && command.words.every((done) => COMMAND_OPENERS.has(done.text));
+      !inWord &&
+      command.words
+        .slice(command.words[0]?.text === 'function' ? 2 : 0)
+        .every((done) => COMMAND_OPENERS.has(done.text));
+
+    /** Walks only the command substitutions of text that is not itself commands: a heredoc body,
+     *  where quotes are literal, or a test or arithmetic, where single quotes stop expansion. */
+    const substitutions = (body: string, singleQuotes: boolean): void => {
+      let doubled = false;
+      for (let at = 0; at < body.length; at += 1) {
+        const char = body[at];
+        if (char === '\\') {
+          at += 1;
+        } else if (singleQuotes && char === '"') {
+          doubled = !doubled;
+        } else if (singleQuotes && char === "'" && !doubled) {
+          const end = body.indexOf("'", at + 1);
+          at = end === -1 ? body.length : end;
+        } else if (char === '`') {
+          const end = closingBacktick(body, at);
+          complete = complete && end < body.length;
+          walk(backtickScript(body, at, end), depth + 1);
+          at = end;
+        } else if (char === '$' && body[at + 1] === '(' && body[at + 2] !== '(') {
+          const end = closing(body, at + 2);
+          complete = complete && end !== -1;
+          const stop = end === -1 ? body.length : end;
+          walk(body.slice(at + 2, stop), depth + 1);
+          at = stop;
+        }
+      }
+    };
 
     const endWord = (): void => {
       if (!inWord) {
@@ -63,7 +137,8 @@ export function scanShell(source: string, maxDepth: number): ShellScan {
       const done: ShellWord = { text: word, dynamic };
       const first = command.words[0]?.text;
       if (redirect === '<<' || redirect === '<<-') {
-        heredocs.push({ delimiter: word, stripTabs: redirect === '<<-', owner: command });
+        const stripTabs = redirect === '<<-';
+        heredocs.push({ delimiter: word, stripTabs, expands: !quoted, owner: command });
       } else if (redirect === '<<<') {
         command.stdin.push(word);
       } else if (redirect !== null) {
@@ -96,51 +171,23 @@ export function scanShell(source: string, maxDepth: number): ShellScan {
       command = emptyCommand();
     };
 
-    /** The index of the `)` closing the `(` before `from`, skipping quoted text; -1 if none. */
-    const closing = (from: number): number => {
-      let open = 1;
-      for (let at = from; at < text.length; at += 1) {
-        const char = text[at];
-        if (char === '\\') {
-          at += 1;
-        } else if (char === "'" || char === '"') {
-          let end = at + 1;
-          while (end < text.length && text[end] !== char) {
-            end += char === '"' && text[end] === '\\' ? 2 : 1;
-          }
-          at = end;
-        } else if (char === '(') {
-          open += 1;
-        } else if (char === ')') {
-          open -= 1;
-          if (open === 0) {
-            return at;
-          }
-        }
-      }
-      return -1;
-    };
-
     /** Reads `$...` or a backtick at `at`, scanning any command inside, and returns the index of
      *  its last character. */
     const expansion = (at: number): number => {
       inWord = true;
       if (text[at] === '`') {
-        let end = at + 1;
-        while (end < text.length && text[end] !== '`') {
-          end += text[end] === '\\' ? 2 : 1;
-        }
+        const end = closingBacktick(text, at);
         if (end >= text.length) {
           complete = false;
         }
         dynamic = true;
-        walk(text.slice(at + 1, end).replace(/\\([`\\$])/g, '$1'), depth + 1);
+        walk(backtickScript(text, at, end), depth + 1);
         word += '`...`';
         return Math.min(end, text.length - 1);
       }
       const next = text[at + 1] ?? '';
       if (next === '(') {
-        const end = closing(at + 2);
+        const end = closing(text, at + 2);
         if (end === -1) {
           complete = false;
         }
@@ -149,9 +196,7 @@ export function scanShell(source: string, maxDepth: number): ShellScan {
         if (text[at + 2] !== '(') {
           walk(text.slice(at + 2, stop), depth + 1);
         } else {
-          for (const inner of text.slice(at + 2, stop).match(/\$\([^()]*\)/g) ?? []) {
-            walk(inner.slice(2, -1), depth + 1);
-          }
+          substitutions(text.slice(at + 2, stop), true);
         }
         word += '$(...)';
         return stop;
@@ -173,7 +218,7 @@ export function scanShell(source: string, maxDepth: number): ShellScan {
         if (text.startsWith('esac', i) && !/[A-Za-z0-9_]/.test(text[i + 4] ?? '')) {
           casePatterns = 0;
         } else {
-          const end = closing(char === '(' ? i + 1 : i);
+          const end = closing(text, char === '(' ? i + 1 : i);
           if (end === -1) {
             complete = false;
             return;
@@ -242,6 +287,9 @@ export function scanShell(source: string, maxDepth: number): ShellScan {
             i = end;
           }
           doc.owner.stdin.push(body.join('\n'));
+          if (doc.expands) {
+            substitutions(body.join('\n'), false);
+          }
           complete = complete && closed;
         }
         heredocs = [];
@@ -251,20 +299,19 @@ export function scanShell(source: string, maxDepth: number): ShellScan {
           complete = false;
           return;
         }
-        for (const inner of text.slice(i + 2, end).match(/\$\([^()]*\)/g) ?? []) {
-          walk(inner.slice(2, -1), depth + 1);
-        }
+        substitutions(text.slice(i + 2, end), true);
         i = end + 1;
       } else if (char === '(' && next === '(' && atCommandStart()) {
-        const end = closing(i + 1);
+        const end = closing(text, i + 1);
         if (end === -1) {
           complete = false;
           return;
         }
+        substitutions(text.slice(i + 1, end), true);
         i = end;
       } else if (char === '>' || char === '<' || (char === '&' && next === '>')) {
         if ((char === '>' || char === '<') && next === '(') {
-          const end = closing(i + 2);
+          const end = closing(text, i + 2);
           if (end === -1) {
             complete = false;
           }

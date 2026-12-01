@@ -70,6 +70,9 @@ export const MIN_BARE_HOSTNAME_CHARS = 6;
 /** A target user name shorter than this is not masked: two letters match too much (`id`, `pi`
  *  aside, nothing real is that short) and say nothing about who connects. */
 export const MIN_MASKED_USER_CHARS = 3;
+/** `recipe lint` reads a literal run shorter than this as no secret: shorter ones are flags, ports
+ *  and words. */
+export const MIN_SECRET_CHARS = 6;
 /** Blanks allowed between an identity keyword and its value (`for  opsuser`, `-p   2222`): a
  *  bound keeps the context rules linear on a line of spaces; real output never pads more than 8. */
 export const MAX_IDENTITY_GAP_CHARS = 8;

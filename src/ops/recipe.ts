@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describeError } from '../errors.ts';
 import {
+  MIN_SECRET_CHARS,
   RECIPE_LINT_MAX_FILES,
   RECIPE_LINT_MAX_STEP_CHARS,
   RECIPE_LINT_TIMEOUT_SEC,
@@ -124,9 +125,6 @@ const SQL_WRITE_VERB =
  *  used as an image tag or ref. */
 const PINNED_SHA =
   /(?<![0-9a-f])(?:[0-9a-f]{64}|[0-9a-f]{40})(?![0-9a-f])|[:@](?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,12}(?![\w.-])/;
-
-/** Shortest run of literal characters read as a secret: shorter ones are flags, ports and words. */
-const MIN_SECRET_CHARS = 6;
 
 /** The scrubber's verdict on one line, kept only where what it masked is written into the recipe.
  *  The scrubber masks output, so it also masks `PASSWORD="$X"`, `KEY=$(...)` and the empty
