@@ -20,7 +20,7 @@ import type { Envelope, OpSpec } from '../types.ts';
 
 /**
  * Phase 13: `db exec` (one transaction as the target's write_role, per-statement row counts,
- * `--dry-run` rolls back, DDL refused without `--allow-ddl`, sha256 + tables in the audit row and
+ * `--rollback` rolls back, DDL refused without `--allow-ddl`, sha256 + tables in the audit row and
  * the scrubbed text only in a 0600 side file), `db backup` and `db backup-verify`.
  *
  * Gotcha B2: a restore is verified by real per-table COUNT(*) on both sides, never by a hash or an
@@ -273,19 +273,19 @@ describe('db exec gates before any ssh call (scripted runner)', () => {
     expect(readFileSync(side, 'utf8')).toContain('DROP TABLE orders;');
   });
 
-  test('--dry-run runs for real then rolls back: no confirm gate, but the deploy profile and an audit row with dry_run; --allow-ddl lets the plan through to ssh', async () => {
+  test('--rollback runs for real: the deploy profile, --yes and an audit row; --allow-ddl lets it through to ssh; --dry-run never reaches ssh', async () => {
     const savedProfile = process.env.SSHEPHERD_PROFILE;
     try {
       process.env.SSHEPHERD_PROFILE = 'read';
       const readLog = join(dir, 'dry-read.jsonl');
-      const denied = await exec('prod', { file: join(dir, 'ok.sql'), 'dry-run': true }, readLog);
+      const denied = await exec('prod', { file: join(dir, 'ok.sql'), rollback: true }, readLog);
       expect([denied.envelope.error?.code, denied.calls]).toEqual(['PROFILE_DENIED', 0]);
 
       process.env.SSHEPHERD_PROFILE = 'deploy';
       const auditLogPath = join(dir, 'dry.jsonl');
       const dry = await exec(
         'prod',
-        { file: join(dir, 'drop.sql'), 'dry-run': true, 'allow-ddl': true },
+        { file: join(dir, 'drop.sql'), rollback: true, 'allow-ddl': true },
         auditLogPath,
       );
       expect(dry.calls).toBe(1);
@@ -294,10 +294,16 @@ describe('db exec gates before any ssh call (scripted runner)', () => {
         .digest('hex');
       expect(JSON.parse(readFileSync(auditLogPath, 'utf8').trim())).toMatchObject({
         command: 'db exec',
-        dry_run: true,
         sql_sha256: sha,
         tables: ['orders', 'users'],
       });
+
+      const planned = await exec(
+        'prod',
+        { file: join(dir, 'ok.sql'), 'dry-run': true, rollback: true },
+        auditLogPath,
+      );
+      expect([planned.envelope.error, planned.calls]).toEqual([null, 0]);
     } finally {
       if (savedProfile === undefined) {
         delete process.env.SSHEPHERD_PROFILE;
@@ -482,12 +488,12 @@ describe.skipIf(!fixtureUp())('db exec / backup / backup-verify (smoke fixture)'
     rmSync(runtimeDir, { recursive: true, force: true });
   }, 60_000);
 
-  test('--dry-run reports per-statement row counts and changes nothing; --yes commits the same change', () => {
+  test('--rollback reports per-statement row counts and changes nothing; --yes commits the same change', () => {
     expect(demoCount()).toBe(0);
-    const dry = cli('db', 'exec', 'prod', '--file', './fixtures/change.sql', '--dry-run');
+    const dry = cli('db', 'exec', 'prod', '--file', './fixtures/change.sql', '--rollback', '--yes');
     expect(dry.exitCode).toBe(0);
     expect(dry.envelope.data).toMatchObject({
-      dry_run: true,
+      rollback: true,
       committed: false,
       tables: ['exec_demo'],
       statements: [
@@ -498,11 +504,11 @@ describe.skipIf(!fixtureUp())('db exec / backup / backup-verify (smoke fixture)'
     });
     expect(demoCount()).toBe(0);
     expect(auditRows()).toEqual([
-      expect.objectContaining({ command: 'db exec', dry_run: true, tables: ['exec_demo'] }),
+      expect.objectContaining({ command: 'db exec', outcome: 'ok', tables: ['exec_demo'] }),
     ]);
 
     const real = cli('db', 'exec', 'prod', '--file', './fixtures/change.sql', '--yes');
-    expect(real.envelope.data).toMatchObject({ dry_run: false, committed: true });
+    expect(real.envelope.data).toMatchObject({ rollback: false, committed: true });
     expect(demoCount()).toBe(1);
     expect(psqlDirect('fixture', `SELECT note FROM ${schema}.exec_demo;`)).toBe('first, edited');
     const sha = new Bun.CryptoHasher('sha256')
@@ -566,10 +572,11 @@ describe.skipIf(!fixtureUp())('db exec / backup / backup-verify (smoke fixture)'
       '--file',
       join(scratch, 'create.sql'),
       '--allow-ddl',
-      '--dry-run',
+      '--rollback',
+      '--yes',
     );
     expect(ddlDry.envelope.data).toMatchObject({
-      dry_run: true,
+      rollback: true,
       committed: false,
       statements: [{ command: 'CREATE' }],
     });

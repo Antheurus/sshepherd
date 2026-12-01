@@ -79,6 +79,7 @@ export type SshErrorCode =
   | 'LOCK_HELD'
   | 'PROBE_NOT_READ_ONLY'
   | 'LINT_FINDINGS'
+  | 'DRY_RUN_UNSUPPORTED'
   | 'INTERNAL_ERROR';
 
 /**
@@ -199,7 +200,7 @@ export interface AuditExtra {
 
 export type OutputMode = 'native-json' | 'ndjson' | 'raw' | { parse: (stdout: string) => unknown };
 
-/** What a mutating op's `--dry-run` reports instead of running. */
+/** What an op's `--dry-run` reports instead of running. */
 export interface OpPlan {
   /** The remote command the op would run, with any payload it carries (file content, a request
    *  body) replaced by `maskedPayload`; null for an op that changes only this machine. */
@@ -210,6 +211,11 @@ export interface OpPlan {
   undo: string;
   /** Op-specific counts (`files sync`: files, directories, bytes). */
   counts?: Record<string, number>;
+  /** `exec run`: the definition the call names, its argv with the params bound, and whether
+   *  sshepherd found nothing in it that may write (`false` comes with a warning). */
+  definition?: { name: string; argv: string[]; container: string | null; read_only: boolean };
+  /** `exec run`: the ssh alias the command would run on. */
+  alias?: string;
 }
 
 /** A payload's stand-in inside a planned command: its size and sha256, never its bytes. */
@@ -329,11 +335,11 @@ export interface OpSpec<T = unknown> {
     transport?: TransportDeps,
     lock?: RemoteLockHandle,
   ) => T | Promise<T>;
-  /** Required on every mutating op (the registry contract test holds it): what `--dry-run` reports
-   *  instead of running. */
+  /** What `--dry-run` reports instead of running. Required on every mutating op (the registry
+   *  contract test holds it); an op without one refuses `--dry-run`. */
   plan?: (ctx: OpContext) => OpPlan;
-  /** The op's own `--dry-run` path runs instead of `plan()`'s report: `deploy run` resolves its
-   *  recipe, `hosts trust` lists the presented fingerprints, `db exec` runs then rolls back. */
+  /** The op's own `--dry-run` path runs instead of `plan()`'s report (`deploy run` prints its
+   *  resolved recipe); it must contact nothing. */
   ownDryRun?: true;
   /** Optional: what a run that goes ahead should still tell the caller, beside its result; the
    *  warnings are scrubbed with the envelope and their codes go on the audit row. */

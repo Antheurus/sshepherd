@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { run } from '../cli.ts';
+import { printFailure, run } from '../cli.ts';
 import { RemoteLock, remoteLockPath } from '../lock.ts';
 import { listOps } from '../registry.ts';
 import type { SshRunner } from '../transport.ts';
@@ -159,16 +159,96 @@ describe('audit 14a — --dry-run reaches every mutating op through the CLI', ()
     }
   });
 
-  test('falsification: a mutating op that loses its declared dry-run arg runs for real under --dry-run --yes', async () => {
+  test('--dry-run wins over --yes even for an op that does not declare the arg', async () => {
     const op = listOps().find((entry) => nameOf(entry) === 'services restart') as OpSpec;
     const saved: ArgSpec[] = op.args;
     op.args = saved.filter((spec) => spec.name !== 'dry-run');
     try {
       const { runnerCalls, envelope } = await runCli(argvFor(op));
-      expect(runnerCalls).toBeGreaterThan(0);
-      expect(envelope?.data?.dry_run ?? null).toBeNull();
+      expect({ runnerCalls, dryRun: envelope?.data?.dry_run ?? null }).toEqual({
+        runnerCalls: 0,
+        dryRun: true,
+      });
     } finally {
       op.args = saved;
+    }
+  });
+
+  test.each([
+    [['check', 'mem', ALIAS]],
+    [['hosts', 'fingerprints', ALIAS]],
+    [['doctor', 'hosts']],
+    [['doctor']],
+  ])('%p --dry-run is refused DRY_RUN_UNSUPPORTED with exit 2 and no ssh', async (argv) => {
+    let runnerCalls = 0;
+    let out = '';
+    const write = spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => {
+      out += String(chunk);
+      return true;
+    });
+    const savedExit = process.exitCode;
+    let exit: typeof process.exitCode;
+    try {
+      const full = [...argv, '--dry-run'];
+      await run(full, {
+        transport: {
+          runner: async () => {
+            runnerCalls += 1;
+            return { code: 0, stdout: '', stderr: '', timedOut: false };
+          },
+        },
+        sshConfigPath: join(scratch, 'ssh_config'),
+        auditLogPath: join(scratch, 'audit.jsonl'),
+      }).catch((err) => printFailure(full, err));
+      exit = process.exitCode;
+    } finally {
+      write.mockRestore();
+      process.exitCode = savedExit ?? 0;
+    }
+    expect({ runnerCalls, exit, code: JSON.parse(out).error?.code }).toEqual({
+      runnerCalls: 0,
+      exit: 2,
+      code: 'DRY_RUN_UNSUPPORTED',
+    });
+  });
+});
+
+describe('fix dry-run — exec run plans instead of running', () => {
+  test('returns the definition, alias, bound argv and read-only verdict, and never calls ssh', async () => {
+    const path = join(scratch, 'exec', `${ALIAS}.toml`);
+    const saved = readFileSync(path, 'utf8');
+    writeFileSync(
+      path,
+      '[show]\nargv = ["echo", "{marker}"]\nmutating = false\n[show.params.marker]\ntype = "enum"\nvalues = ["abc"]\n[maker]\nargv = ["myapp-maker"]\nmutating = false\n',
+    );
+    try {
+      const clean = await runCli([
+        'exec',
+        ALIAS,
+        'show',
+        '--param',
+        'marker=abc',
+        '--yes',
+        '--dry-run',
+      ]);
+      expect(clean.runnerCalls).toBe(0);
+      expect(clean.envelope).toMatchObject({
+        error: null,
+        data: {
+          dry_run: true,
+          alias: ALIAS,
+          definition: { name: 'show', argv: ['echo', 'abc'], container: null, read_only: true },
+        },
+      });
+      const writer = await runCli(['exec', 'run', ALIAS, 'maker', '--dry-run']);
+      expect(writer.runnerCalls).toBe(0);
+      expect(writer.envelope).toMatchObject({
+        error: null,
+        data: { definition: { read_only: false } },
+        warnings: [expect.objectContaining({ code: 'EXEC_READONLY_UNVERIFIED' })],
+      });
+    } finally {
+      writeFileSync(path, saved);
     }
   });
 });

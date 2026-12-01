@@ -193,11 +193,11 @@ describe.skipIf(!LIVE)(
 );
 
 describe.skipIf(!LIVE)('P07 hosts trust on the live fixture', () => {
-  test('--dry-run shows every key type the host presents', () => {
+  test('hosts fingerprints shows every key type the host presents', () => {
     const presented = hostKeyLines()
       .map(({ type }) => type)
       .sort();
-    const result = cli('hosts', 'trust', 'audit-fresh', '--dry-run');
+    const result = cli('hosts', 'fingerprints', 'audit-fresh');
     const shown = ((result.json.data?.fingerprints ?? []) as { type: string }[])
       .map((entry) => entry.type)
       .sort();

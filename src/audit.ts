@@ -25,7 +25,7 @@ export interface AuditEntryInput {
   bytes?: number;
   /** Op-specific fields (`db exec`: `sql_sha256`, `tables`; `deploy run`: `step_sha256`). */
   extra?: AuditExtra;
-  /** Set on the row of every mutating `--dry-run`, the one that ran for real (`db exec`) too. */
+  /** Set on the row of every audited `--dry-run`. */
   dryRun?: boolean;
   /** The mutating run's id, the one its remote lock's holder record carries. */
   runId?: string;

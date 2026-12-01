@@ -186,7 +186,7 @@ They run on `container` and `host` targets only: a `container-env` URL names its
 
 | Op | Shape |
 |---|---|
-| `db exec <target> --file <local.sql> [--dry-run] [--allow-ddl] --yes` | `{ dry_run, committed, sql_sha256, tables, statements: [{index, command, row_count}] }`. A failure mid-file is `COMMAND_FAILED` with `data: {committed: false, statements_ok}` and psql's `sql_error` |
+| `db exec <target> --file <local.sql> [--rollback] [--allow-ddl] --yes` | `{ rollback, committed, sql_sha256, tables, statements: [{index, command, row_count}] }`. A failure mid-file is `COMMAND_FAILED` with `data: {committed: false, statements_ok}` and psql's `sql_error` |
 | `db backup <target> [--keep N] --yes` | `{ path, name, bytes, sha256, table_data_entries, kept, kept_bytes, pruned }` |
 | `db backup-verify <target> [--dump <name>]` | `{ dump, verified, restore_errors, tables_compared, mismatched, throwaway_dropped, tables: [{table, source, restored}] }` |
 
@@ -196,7 +196,7 @@ uses; each statement becomes its own psql buffer, followed by an `\echo` of psql
 The session gets the bounded-read limits (`statement_timeout` = budget less 15 s, default budget
 300 s; `lock_timeout` 2 s), `idle_in_transaction_session_timeout` and, on Postgres 17+,
 `transaction_timeout` at the same value, then `BEGIN`, the statements, and `COMMIT` — or `ROLLBACK`
-for `--dry-run`. `ON_ERROR_STOP` ends psql at the first failing statement and the server rolls the
+for `--rollback`. `ON_ERROR_STOP` ends psql at the first failing statement and the server rolls the
 open transaction back. Statement output goes to `/dev/null` (`\o`), so a `SELECT` in the file returns
 only its row count. The whole remote command must fit one 128 KiB shell argument; a file whose
 statements, pins and quoting would not (many statements, many quotes) is refused with its size
@@ -255,12 +255,14 @@ reads. Let through on purpose, because only the role can decide them: `pg_termin
 `lo_export()`, `dblink` calls, `LOCK`, `LISTEN` / `NOTIFY`, `SET search_path`, and a data-modifying
 `WITH ... DELETE|UPDATE|INSERT`. Give `write_role` only the grants the change needs.
 
-**`--dry-run` runs for real, then ROLLBACK — it is not a simulation.** Every statement executes:
+**`--dry-run` never executes; plan or `DRY_RUN_UNSUPPORTED`.** For `db exec` it returns the planned
+command and contacts nothing.
+
+**`--rollback` runs for real, then ROLLBACK — it is not a simulation.** Every statement executes:
 sequences advance, rows lock for the length of the call, triggers fire, and anything a function
 does outside the transaction (a `NOTIFY` is held, but `dblink` or a file write is not) stays done.
-Avoid it on a busy production database. It needs no `--yes`, but it needs the `deploy` profile
-like the real run, and both write an audit row carrying `sql_sha256` and `tables` (names only), the
-dry run's with `dry_run: true`; the scrubbed SQL text is written only to
+Avoid it on a busy production database. It needs `--yes` and the `deploy` profile like the commit,
+and both write an audit row carrying `sql_sha256` and `tables` (names only); the scrubbed SQL text is written only to
 `<state dir>/sql/<sha256>.sql` (0600 in a 0700 directory), kept 90 days and 200 MB in total,
 oldest first.
 

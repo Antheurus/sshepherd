@@ -31,7 +31,7 @@ import {
   serializeJson,
   splitNdjson,
 } from './output.ts';
-import { DRY_RUN_EXECUTES, profileDenial } from './profiles.ts';
+import { profileDenial } from './profiles.ts';
 import {
   type ConnectionIdentity,
   isEnvFile,
@@ -272,7 +272,7 @@ function auditFor(
         ? {}
         : { warningCodes: envelope.warnings.map((warning) => warning.code) }),
       ...(extra === undefined ? {} : { extra }),
-      ...(op.mutating && optBool(ctx, 'dry-run', false) ? { dryRun: true } : {}),
+      ...(optBool(ctx, 'dry-run', false) ? { dryRun: true } : {}),
       ...(run.runId === undefined ? {} : { runId: run.runId }),
       ...(run.lockReclaimed === undefined ? {} : { lockReclaimed: run.lockReclaimed }),
     },
@@ -364,9 +364,9 @@ interface OpResult {
  * `confirmGate`/`auditMutating` (the ONE mutating path, no per-op bespoke gating), resolve
  * the remote command (or run the host-local fallback), execute it through `transport.run`
  * (the single execution path) under the alias's remote lock when it changes something, parse
- * per `output`, then `shape` into the final payload. A mutating op's `--dry-run` needs no
- * confirmation and returns its `plan()` (the masked remote command and an undo hint) without
- * running anything, except the ops with their own dry run (`ownDryRun`); every other mutating
+ * per `output`, then `shape` into the final payload. `--dry-run` never executes: an op with a
+ * `plan()` returns it without confirmation (`deploy run` through its own `ownDryRun` path), an op
+ * without one is refused as `DRY_RUN_UNSUPPORTED`; every other mutating
  * call requires `--yes` (or an interactive confirm the CLI resolves into `deps.yes`). Every
  * mutating call, a dry run included, writes exactly one audit line once the op has ended,
  * whether it succeeded, failed, was refused, planned, or threw. Nothing escapes as an exception: a throw
@@ -383,12 +383,11 @@ export async function executeOp(
 ): Promise<Envelope<unknown>> {
   const startedAtMs = Date.now();
   const command = `${op.group} ${op.name}`;
-  const dryRun = op.mutating && optBool(ctx, 'dry-run', false);
+  const dryRun = optBool(ctx, 'dry-run', false);
   const requiresConfirm = op.mutating && !dryRun;
-  const auditedDryRun = dryRun && DRY_RUN_EXECUTES.has(command);
   const audited = op.mutating || op.exposes === 'content';
   const runId = op.mutating ? Bun.randomUUIDv7() : undefined;
-  const lock = requiresConfirm || auditedDryRun ? new RemoteLock(ctx.alias, runId) : undefined;
+  const lock = requiresConfirm ? new RemoteLock(ctx.alias, runId) : undefined;
   let outcome: AuditOutcome = 'error';
   let envelope: Envelope<unknown>;
   let commandStderr = '';
@@ -404,15 +403,8 @@ export async function executeOp(
       outputTruncated: cutAtTransport = false,
       premasked = 0,
       identity: scrubOptions.identity,
-    } = await runOp(
-      op,
-      ctx,
-      deps,
-      command,
-      { requiresConfirm, planOnly: dryRun && !op.ownDryRun, lock },
-      startedAtMs,
-    ));
-    if (dryRun && !auditedDryRun && outcome === 'ok') {
+    } = await runOp(op, ctx, deps, command, { requiresConfirm, dryRun, lock }, startedAtMs));
+    if (dryRun && outcome === 'ok') {
       outcome = 'dry-run';
     }
     const verdict = envelope.error === null ? op.resultError?.(envelope.data) : undefined;
@@ -448,7 +440,7 @@ export async function executeOp(
   try {
     auditFor(deps, op, ctx.alias, command, ctx, { outcome, runId, lockReclaimed }, envelope);
   } catch (err) {
-    if (!requiresConfirm && !(dryRun && !auditedDryRun)) {
+    if (!op.mutating && !dryRun) {
       return unauditedEnvelope(envelope, command, outcome);
     }
     const { role, errno } =
@@ -507,8 +499,8 @@ function maskHiddenArgs(op: OpSpec, ctx: OpContext, plan: OpPlan): OpPlan {
 interface RunMode {
   /** A mutating op without `--dry-run`: the confirm gate applies. */
   requiresConfirm: boolean;
-  /** `--dry-run` on a mutating op without its own dry run: report `plan()`, run nothing. */
-  planOnly: boolean;
+  /** `--dry-run`: nothing executes. */
+  dryRun: boolean;
   /** Set when the op is about to change the host: its remote command runs under this lock. */
   lock: RemoteLock | undefined;
 }
@@ -532,6 +524,13 @@ async function runOp(
     outcome,
   });
 
+  if (mode.dryRun && op.plan === undefined) {
+    const error = describeError('DRY_RUN_UNSUPPORTED', `'${command}' has no plan to preview`, {
+      next: `sshepherd ${op.group} --help`,
+    });
+    return finish(null, error, 'refused');
+  }
+
   const denied = profileDenial(op, ctx);
   if (denied !== null) {
     return finish(null, denied, 'refused');
@@ -543,10 +542,7 @@ async function runOp(
 
   assertOpPositionals(op, ctx);
   enforceAllowlist(op.allowlist, ctx);
-  if (mode.planOnly) {
-    if (op.plan === undefined) {
-      throw new Error(`registry: mutating op '${command}' declares no plan()`);
-    }
+  if (mode.dryRun && op.plan !== undefined && !op.ownDryRun) {
     return finish({ dry_run: true, ...maskHiddenArgs(op, ctx, op.plan(ctx)) }, null, 'dry-run');
   }
   const remoteCmd = op.buildRemote(ctx);

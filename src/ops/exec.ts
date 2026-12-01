@@ -40,6 +40,7 @@ import {
   type ErrorInfo,
   type OpContext,
   OpError,
+  type OpPlan,
   type OpSpec,
   Premasked,
 } from '../types.ts';
@@ -3163,12 +3164,32 @@ const PARAM_ARG = arg(
   `name=value for one declared param; repeat per param (at most ${EXEC_MAX_PARAMS}, ${EXEC_MAX_PARAM_BYTES} bytes each).`,
 );
 
+function execRunPlan(ctx: OpContext): OpPlan {
+  const remote = buildExec(ctx, 'run');
+  const def = findDef(ctx.alias, reqStr(ctx, 'name'));
+  const values = readParamValues(ctx, def, ctx.alias);
+  return {
+    alias: ctx.alias,
+    definition: {
+      name: def.name,
+      argv: def.argv.map((item) => {
+        const slot = SLOT.exec(item)?.[1];
+        return slot === undefined ? item : (values.get(slot) ?? '');
+      }),
+      container: def.container,
+      read_only: execWarnings(ctx).length === 0,
+    },
+    remote_command: remote,
+    undo: 'nothing was run, so there is nothing to undo; a definition with a warning may change the host once it runs',
+  };
+}
+
 const execRun: OpSpec<ExecResult> = {
   group: 'exec',
   name: 'run',
   summary:
     'Run a declared read-only command (mutating = false) from exec/<alias>.toml; output scrubbed.',
-  args: [NAME_ARG, PARAM_ARG],
+  args: [NAME_ARG, PARAM_ARG, DRY_RUN_ARG],
   mutating: false,
   exposes: 'content',
   maskEnvBlocks: true,
@@ -3178,6 +3199,7 @@ const execRun: OpSpec<ExecResult> = {
   capLines,
   recount: recountLines,
   buildRemote: (ctx) => buildExec(ctx, 'run'),
+  plan: execRunPlan,
   warnings: execWarnings,
   shape: shapeExec,
   refineError: refineGuardError,

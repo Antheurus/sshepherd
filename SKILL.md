@@ -130,7 +130,7 @@ The **first positional** differs by group:
 | Flag | Effect |
 |---|---|
 | `--yes` | confirm a mutating op — required; sshepherd never prompts interactively |
-| `--dry-run` | any mutating op: return `remote_command` (payloads as `<payload: N bytes, sha256 ...>`, target names as `<arg>`) and an `undo` hint, run nothing, no `--yes` needed, audited with `outcome: "dry-run"`. Three keep their own dry run: `deploy run` prints the resolved plan, `hosts trust` lists the presented fingerprints, `db exec` runs then rolls back |
+| `--dry-run` | never executes; plan or `DRY_RUN_UNSUPPORTED`. A mutating op and `exec run` return their plan (`remote_command` with payloads as `<payload: N bytes, sha256 ...>` and target names as `<arg>`, an `undo` hint; `exec run` adds `alias` and `definition {name, argv, container, read_only}`), need no `--yes` (it wins over `--yes`) and are audited with `outcome: "dry-run"`; `deploy run` prints the resolved recipe. Every other command, `doctor` included, is refused with exit `2` before any ssh |
 | `--timeout <sec>` | any op: seconds the remote command may run, 1-3600 (each op has its own default); out of range returns `INVALID_ARGS` |
 | `--max-bytes <n>` | any op: the printed JSON never exceeds n bytes, 8192-2097152 (default 65536); a cut sets `output_truncated: true` and keeps `error` whole |
 | `--fields <a,b.c>` | any op: keep only these dot paths of `data` (a leading `data.` is optional; a list is walked per item); paths that matched nothing come back in `fields_unmatched` |
@@ -159,7 +159,7 @@ Exit codes: `0` success, `1` the op ran and failed (transport/command error, or 
 `CONFIRMATION_REQUIRED`), `2` a usage error (unknown group/action, missing required
 argument — no ssh connection was attempted).
 
-## Quick reference — 18 registry-driven groups (83 ops) + 1 `setup` group (7 sub-groups, 16 actions)
+## Quick reference — 18 registry-driven groups (84 ops) + 1 `setup` group (7 sub-groups, 16 actions)
 
 ```bash
 # hosts
@@ -168,7 +168,7 @@ sshepherd hosts test web-01
 sshepherd hosts test web-01 --diagnose   # stages master, dns, tcp, banner, auth, echo, each with a verdict
 sshepherd hosts info web-01
 sshepherd hosts disconnect web-01   # or --all; connections self-close after 5 idle minutes
-sshepherd hosts trust web-01 --dry-run                          # the host key fingerprint it presents
+sshepherd hosts fingerprints web-01                              # the host key fingerprints it presents
 sshepherd hosts trust web-01 --fingerprint SHA256:<fp> --yes    # record it once a human confirmed it
 sshepherd hosts trust web-01 --fingerprint SHA256:<fp> --all-types --yes   # and every other key type it presents
 
@@ -240,7 +240,8 @@ sshepherd db describe prod users
 sshepherd db count prod users --where-eq org_id=1
 sshepherd db migrations prod
 sshepherd db migrations prod --table schema_migrations --dir /opt/myapp/migrations   # current version + pending
-sshepherd db exec prod --file ./change.sql --dry-run   # runs for real as write_role, then ROLLBACK (not a simulation); deploy profile, audited
+sshepherd db exec prod --file ./change.sql --dry-run   # the planned command only; nothing runs
+sshepherd db exec prod --file ./change.sql --rollback --yes   # runs for real as write_role, then ROLLBACK (not a simulation)
 sshepherd db exec prod --file ./change.sql --yes       # COMMIT; DROP/ALTER/TRUNCATE/CREATE/DO without --allow-ddl -> DDL_REFUSED
 sshepherd db backup prod --keep 7 --yes                # pg_dump -Fc on the host: {path, bytes, sha256, table_data_entries}
 sshepherd db backup-verify prod                        # restore into a throwaway db, COUNT(*) per table both sides, drop it
@@ -337,7 +338,7 @@ sshepherd setup ssh-alias adopt-env ./my-project --yes                 # SSH_* /
    crash is reclaimed once it is older than its holder's timeout plus 60 s, and the reclaim is
    recorded in the audit row (`lock_reclaimed`). Reads never take it.
    **`SSHEPHERD_PROFILE` caps what a caller may run, before any ssh call:** `read` (every
-   read-only op and any `--dry-run` but `db exec`'s), `deploy` (adds services/config/files/deploy/tunnel
+   read-only op and any `--dry-run`), `deploy` (adds services/config/files/deploy/tunnel
    changes), `admin` (adds `security harden` and `hosts trust`). Unset means `admin`; any other
    value (`root`, an empty string) is refused with `PROFILE_DENIED` rather than read as admin. A
    pg-target's `max_profile = "read"` in `targets.toml` caps every db op on that target. A
@@ -345,7 +346,7 @@ sshepherd setup ssh-alias adopt-env ./my-project --yes                 # SSH_* /
    **Host keys are checked strictly** (`StrictHostKeyChecking=yes` on every connection): an
    unknown key is `HOST_KEY_UNKNOWN`, a different one `HOST_KEY_CHANGED`, and the only way to
    record one is `hosts trust <alias> --fingerprint SHA256:... --yes` after a human confirmed
-   the fingerprint `--dry-run` shows (`--all-types` records every key type the host presents once
+   the fingerprint `hosts fingerprints <alias>` shows (`--all-types` records every key type the host presents once
    that fingerprint matched one of them).
 3. **No raw exec, ever.** There is no `sshepherd exec "<any command>"`. A genuinely novel
    need is a named, typed definition a human writes in `~/.config/sshepherd/exec/<alias>.toml`
@@ -370,10 +371,10 @@ sshepherd setup ssh-alias adopt-env ./my-project --yes                 # SSH_* /
    (500) rows, `statement_timeout` 60 s, `lock_timeout` 2 s. `db exec`, `db backup` and
    `db backup-verify` connect as the target's separate `write_role` and need the `deploy`
    profile; `db exec` runs a local file as one transaction, refuses transaction control, role,
-   timer and parser-setting changes, and DDL without `--allow-ddl`. **`db exec --dry-run` runs
+   timer and parser-setting changes, and DDL without `--allow-ddl`. **`db exec --rollback` runs
    for real, then ROLLBACK — not a simulation; sequences advance, rows lock, triggers fire;
-   avoid on a busy production database.** It needs `deploy` and writes an audit row
-   (`dry_run: true`). Let through on purpose, because the DB role is the boundary:
+   avoid on a busy production database.** It needs `--yes` and `deploy` like a commit
+   (`--dry-run` only shows the planned command). Let through on purpose, because the DB role is the boundary:
    `pg_terminate_backend`, `COPY … TO` a file, `lo_import`, dblink, `LOCK`, `LISTEN`/`NOTIFY`,
    `SET search_path`, `WITH … DELETE` — grant `write_role` only what the change needs.
 7. **A deploy failure names the step that failed.** `deploy run`/`deploy migrate` surface
@@ -476,10 +477,10 @@ sshepherd setup ssh-alias adopt-env ./my-project --yes                 # SSH_* /
 | `UNKNOWN_ALIAS` | the ssh alias isn't defined in `~/.ssh/config` (or any file it `Include`s) and no wildcard `Host` line or `Match` block could apply to it |
 | `CONNECT_TIMEOUT` | couldn't reach the host within the connect timeout |
 | `AUTH_FAILED` | SSH authentication failed for this alias |
-| `HOST_KEY_CHANGED` | the host presented a different key than `known_hosts` holds for the alias (a reinstalled server, or someone in the middle); from `hosts trust`, `known_hosts` holds a key the host no longer presents and none it presents matches `--fingerprint` — find out why before trusting anything; `next` is `hosts trust <alias> --dry-run` |
+| `HOST_KEY_CHANGED` | the host presented a different key than `known_hosts` holds for the alias (a reinstalled server, or someone in the middle); from `hosts trust`, `known_hosts` holds a key the host no longer presents and none it presents matches `--fingerprint` — find out why before trusting anything; `next` is `hosts fingerprints <alias>` |
 | `HOST_KEY_FINGERPRINT_MISMATCH` | `hosts trust --fingerprint` named no key the host presents, while `known_hosts` trusts no key for the host yet or already trusts one it presents (a stale key beside it does not change that): a mistyped or wrong fingerprint, not a changed key; compare with the provider console or `ssh-keygen -l` on the host; exit `2` |
 | `KNOWN_HOSTS_UNWRITABLE` | `hosts trust` cannot record the key: the alias's `known_hosts` (or its directory) is not writable, is `/dev/null` or not a regular file, or the write did not read back; nothing was recorded; exit `2` |
-| `HOST_KEY_UNKNOWN` | `known_hosts` has no key for the alias; sshepherd never accepts one on first use — confirm it with `hosts trust` |
+| `HOST_KEY_UNKNOWN` | `known_hosts` has no key for the alias; sshepherd never accepts one on first use — read it with `hosts fingerprints`, confirm it, record it with `hosts trust` |
 | `SSH_TRANSPORT_ERROR` | ssh failed before the remote command could run, unclassified |
 | `COMMAND_FAILED` | the remote command exited non-zero (`error.remote_exit` carries the code) |
 | `COMMAND_TIMEOUT` | the remote command exceeded its timeout (`error.budget_sec`, `error.elapsed_ms`; `data.partial_stdout` holds what it printed) |
@@ -490,6 +491,7 @@ sshepherd setup ssh-alias adopt-env ./my-project --yes                 # SSH_* /
 | `CONFIG_PARSE_ERROR` | a sshepherd config file is malformed: the message names the file (`targets.toml`) and the line, never the line's content |
 | `AUDIT_WRITE_FAILED` | a content read (`logs *`, `files cat`, …) finished but its audit line could not be written; `data` keeps the op's result, `error.op_outcome` says how it ended (`ok`/`error` ran, `refused` did not) and `error.op_error` holds its own error. A mutating op is never failed for this: it keeps its own envelope plus a `warnings[]` entry `AUDIT_UNWRITABLE` (`path_role` `state_dir`/`audit_archive`/`audit_file`, `errno`, a `hint` naming the fix) — do not re-run either just to record it |
 | `INTERNAL_ERROR` | sshepherd failed while running the op (a bug or an unparseable reply from the host); the message names only the error class |
+| `DRY_RUN_UNSUPPORTED` | `--dry-run` was given to a command with no plan to preview; nothing ran (`--dry-run` never executes); exit `2` |
 | `CONFIRMATION_REQUIRED` | a mutating op ran without `--yes` — refused before any ssh call |
 | `LOCK_HELD` | another sshepherd run holds the alias's remote lock (it is changing that host right now); nothing ran; `error.data.holder_run_id` names it; retryable once it is done |
 | `PROFILE_DENIED` | the op needs a higher `SSHEPHERD_PROFILE` than the caller holds (or a target's `max_profile` caps it, or the profile value is unknown) — refused before any ssh call |

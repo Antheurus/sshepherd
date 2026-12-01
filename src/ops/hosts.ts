@@ -11,13 +11,19 @@ import {
 import { dirname } from 'node:path';
 import { type DiagnoseStage, type DiagnoseStageName, diagnoseHost } from '../hosts-diagnose.ts';
 import { HOSTS_TEST_TIMEOUT_SEC } from '../limits.ts';
-import { arg, DEFAULT_TIMEOUT_SEC, optBool } from '../op-args.ts';
+import { arg, DEFAULT_TIMEOUT_SEC, DRY_RUN_ARG, optBool } from '../op-args.ts';
 import { parseOsRelease } from '../parsers/os-release.ts';
 import { splitSections } from '../parsers/sections.ts';
 import { listHostAliases } from '../parsers/ssh-config.ts';
 import { parseUptime } from '../parsers/uptime.ts';
 import { shellJoin } from '../quote.ts';
-import { closeAllMasters, closeMaster, type ScannedHostKey, scanHostKeys } from '../transport.ts';
+import {
+  closeAllMasters,
+  closeMaster,
+  type ScannedHostKey,
+  scanHostKeys,
+  type TransportDeps,
+} from '../transport.ts';
 import { OpError, OpRunLocalError, type OpSpec } from '../types.ts';
 
 // ---------------------------------------------------------------------------
@@ -340,13 +346,44 @@ function assertRecorded(file: string, trusted: ScannedHostKey[]): void {
 }
 
 const TRUST_HINT =
-  'Run hosts trust <alias> --dry-run, have a human confirm a fingerprint out of band (the provider console, or ssh-keygen -l on the host itself), then pass it with --fingerprint <SHA256:...> --yes.';
+  'Run hosts fingerprints <alias>, have a human confirm a fingerprint out of band (the provider console, or ssh-keygen -l on the host itself), then pass it with --fingerprint <SHA256:...> --yes.';
+
+async function scanOrThrow(alias: string, transport: TransportDeps | undefined) {
+  const scan = await scanHostKeys(alias, transport);
+  if (scan.error !== null) {
+    throw new OpError(scan.error.code, scan.error.message, {
+      hint: scan.error.hint,
+      next: scan.error.next,
+      did_you_mean: scan.error.did_you_mean,
+    });
+  }
+  return scan;
+}
+
+const fingerprintList = (keys: ScannedHostKey[]) =>
+  keys.map((key) => ({ type: key.type, fingerprint: fingerprintOf(key) }));
+
+const hostsFingerprints: OpSpec<Pick<HostsTrustResult, 'fingerprints'>> = {
+  group: 'hosts',
+  name: 'fingerprints',
+  summary: 'Show every host key fingerprint the alias presents; record nothing.',
+  args: [],
+  mutating: false,
+  exposes: 'none',
+  timeoutSec: DEFAULT_TIMEOUT_SEC,
+  output: 'raw',
+  buildRemote: () => null,
+  shape: (parsed) => parsed as Pick<HostsTrustResult, 'fingerprints'>,
+  runLocal: async (ctx, _sshConfigPath, transport) => ({
+    fingerprints: fingerprintList((await scanOrThrow(ctx.alias, transport)).keys),
+  }),
+};
 
 const hostsTrust: OpSpec<HostsTrustResult> = {
   group: 'hosts',
   name: 'trust',
   summary:
-    "Show every host key fingerprint the alias presents (--dry-run), or record the key whose fingerprint --fingerprint names in the alias's known_hosts (--yes; --all-types records every presented key).",
+    "Record the host key whose fingerprint --fingerprint names in the alias's known_hosts (--yes; --all-types records every presented key). hosts fingerprints shows what the host presents.",
   args: [
     arg(
       'fingerprint',
@@ -354,7 +391,7 @@ const hostsTrust: OpSpec<HostsTrustResult> = {
       false,
       'SHA256:... fingerprint a human confirmed out of band; recorded only when the host presents a key with exactly this one.',
     ),
-    arg('dry-run', 'flag', false, 'Show the presented fingerprints; record nothing.'),
+    DRY_RUN_ARG,
     arg(
       'all-types',
       'flag',
@@ -368,34 +405,20 @@ const hostsTrust: OpSpec<HostsTrustResult> = {
   output: 'raw',
   buildRemote: () => null,
   shape: (parsed) => parsed as HostsTrustResult,
-  ownDryRun: true,
   plan: (ctx) => ({
     remote_command: null,
     local_action: `record in the known_hosts '${ctx.alias}' uses the host key whose fingerprint is ${typeof ctx.args.fingerprint === 'string' ? ctx.args.fingerprint : '<--fingerprint>'}${optBool(ctx, 'all-types', false) ? ', and every other key type the host presents' : ''}`,
     undo: "remove the host's lines from that known_hosts file (ssh-keygen -R <host> -f <that file>); the next connection is then refused until the key is trusted again.",
   }),
   runLocal: async (ctx, _sshConfigPath, transport) => {
-    const scan = await scanHostKeys(ctx.alias, transport);
-    if (scan.error !== null) {
-      throw new OpError(scan.error.code, scan.error.message, {
-        hint: scan.error.hint,
-        next: scan.error.next,
-        did_you_mean: scan.error.did_you_mean,
-      });
-    }
-    const fingerprints = scan.keys.map((key) => ({
-      type: key.type,
-      fingerprint: fingerprintOf(key),
-    }));
-    if (optBool(ctx, 'dry-run', false)) {
-      return { fingerprints, written: false, replaced_entries: 0 };
-    }
+    const scan = await scanOrThrow(ctx.alias, transport);
+    const fingerprints = fingerprintList(scan.keys);
     const expected = ctx.args.fingerprint;
     if (typeof expected !== 'string' || !FINGERPRINT_SHAPE.test(expected)) {
       throw new OpRunLocalError(
         'VALIDATION_ERROR',
         'hosts trust: pass --fingerprint SHA256:<43 base64 chars> — the fingerprint a human confirmed',
-        { hint: TRUST_HINT, next: `sshepherd hosts trust ${ctx.alias} --dry-run` },
+        { hint: TRUST_HINT, next: `sshepherd hosts fingerprints ${ctx.alias}` },
       );
     }
     const match = scan.keys.find((key) => fingerprintOf(key) === expected);
@@ -419,7 +442,7 @@ const hostsTrust: OpSpec<HostsTrustResult> = {
             : known.length > 0
               ? 'known_hosts already trusts a key this host presents, so this is a fingerprint that does not match rather than a changed key: compare with the fingerprint from the provider console (or ssh-keygen -l on the host itself) and pass the one the host presents.'
               : 'compare with the fingerprint from the provider console (or ssh-keygen -l on the host itself) and pass the one the host presents; nothing was trusted for this host yet.',
-          next: `sshepherd hosts trust ${ctx.alias} --dry-run`,
+          next: `sshepherd hosts fingerprints ${ctx.alias}`,
         },
       );
     }
@@ -431,4 +454,11 @@ const hostsTrust: OpSpec<HostsTrustResult> = {
   },
 };
 
-export const hostsOps = [hostsList, hostsTest, hostsInfo, hostsDisconnect, hostsTrust] as OpSpec[];
+export const hostsOps = [
+  hostsList,
+  hostsTest,
+  hostsInfo,
+  hostsDisconnect,
+  hostsFingerprints,
+  hostsTrust,
+] as OpSpec[];

@@ -49,8 +49,8 @@ sitting in a log verbatim), and outcome (`ok` / `error` / `refused`). Read-only 
 prompt and never write an audit line — they can't mutate anything, so there's nothing to
 gate or record.
 
-`deploy run --dry-run` is the one exemption: it plans a recipe locally and executes nothing,
-so it needs no `--yes` and touches no ssh connection.
+`--dry-run` never executes; plan or `DRY_RUN_UNSUPPORTED`. A planned call needs no `--yes` and
+touches no ssh connection.
 
 ### Database read-only enforcement — three layers
 

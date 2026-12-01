@@ -365,14 +365,14 @@ run_matrix() {
   # A master left by an earlier run on this state dir would answer without a key exchange.
   run_cli hk_pre_disconnect hosts disconnect "$alias"
   run_cli_any hk_unknown hosts test "$alias"
-  assert_json "[$variant] no known_hosts entry: HOST_KEY_UNKNOWN, next names hosts trust" hk_unknown \
-    "d['ok'] is False and d['error']['code'] == 'HOST_KEY_UNKNOWN' and 'hosts trust' in d['error']['next']"
-  run_cli hk_dry hosts trust "$alias" --dry-run
+  assert_json "[$variant] no known_hosts entry: HOST_KEY_UNKNOWN, next names hosts fingerprints" hk_unknown \
+    "d['ok'] is False and d['error']['code'] == 'HOST_KEY_UNKNOWN' and 'hosts fingerprints' in d['error']['next']"
+  run_cli hk_dry hosts fingerprints "$alias"
   fp="$(python3 -c "import json; print(json.load(open('$OUT/hk_dry.json'))['data']['fingerprints'][0]['fingerprint'])")"
   if grep -qxF "$fp" <<<"$fingerprints"; then
-    pass "[$variant] hosts trust --dry-run shows a fingerprint of the container's own host key"
+    pass "[$variant] hosts fingerprints shows a fingerprint of the container's own host key"
   else
-    fail "[$variant] hosts trust --dry-run fingerprint is not one of the container's host keys"
+    fail "[$variant] hosts fingerprints: the fingerprint is not one of the container's host keys"
   fi
   run_cli_any hk_wrong hosts trust "$alias" --fingerprint "SHA256:$(printf 'x%.0s' $(seq 1 43))" --yes
   assert_json "[$variant] hosts trust with a fingerprint the host did not present, nothing trusted yet: HOST_KEY_FINGERPRINT_MISMATCH" hk_wrong \

@@ -286,10 +286,10 @@ function explicitDrives(alias: string): Record<string, Record<string, string | b
       { local_path: join(scratch, 'site'), remote_path: CANARY_SYNC_DEST },
     ],
     'db exec': [
-      { target: alias, file: join(scratch, 'exec-read.sql'), 'dry-run': true },
+      { target: alias, file: join(scratch, 'exec-read.sql'), rollback: true },
       { target: alias, file: join(scratch, 'exec-noop.sql') },
-      { target: alias, file: join(scratch, 'exec-unique.sql'), 'dry-run': true },
-      { target: alias, file: join(scratch, 'exec-cast.sql'), 'dry-run': true },
+      { target: alias, file: join(scratch, 'exec-unique.sql'), rollback: true },
+      { target: alias, file: join(scratch, 'exec-cast.sql'), rollback: true },
     ],
     'db backup': [{ target: alias }],
     'db backup-verify': [{ target: alias }],

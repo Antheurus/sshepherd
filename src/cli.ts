@@ -46,6 +46,7 @@ import { versionLine } from './version.ts';
 const BOOLEAN_FLAG_NAMES = new Set([
   'yes',
   'dry-run',
+  'rollback',
   'keep-session',
   'pretty',
   'help',
@@ -97,7 +98,7 @@ const DEFAULT_FIRST_POSITIONAL_NOTE =
 
 const GLOBAL_FLAGS = [
   '--yes              confirm a mutating op (required — sshepherd never prompts interactively)',
-  '--dry-run          any mutating op: the masked remote command and an undo hint, run nothing; deploy run: the resolved plan; db exec: run, then roll back',
+  '--dry-run          never executes: a mutating op or exec run returns its plan (deploy run: the resolved recipe); any other command is refused as DRY_RUN_UNSUPPORTED',
   `--timeout <sec>    any op: seconds the remote command may run (1-${MAX_TIMEOUT_SEC}; each op has its own default)`,
   `--max-bytes <n>   any op: the printed JSON never exceeds n bytes (${MIN_MAX_BYTES}-${CEILING_MAX_BYTES}, default ${DEFAULT_MAX_BYTES}); a cut sets output_truncated`,
   '--fields <a,b.c>   any op: keep only these dot paths of data (a list is walked per item)',
@@ -124,6 +125,7 @@ const USER_ERROR_CODES: ReadonlySet<SshErrorCode> = new Set([
   'KNOWN_HOSTS_UNWRITABLE',
   'PROBE_NOT_READ_ONLY',
   'LINT_FINDINGS',
+  'DRY_RUN_UNSUPPORTED',
 ]);
 
 /** Prints an envelope the CLI built itself (doctor, an argument error, the catch-all), which never
@@ -529,6 +531,10 @@ export async function run(argv: string[], baseDeps: ExecuteDeps = {}): Promise<v
     return;
   }
 
+  if (first === 'doctor' && rest.includes('--dry-run')) {
+    throw new OpError('DRY_RUN_UNSUPPORTED', "'doctor' has no plan to preview");
+  }
+
   if (first === 'doctor' && rest[0] === 'hosts') {
     const startedAtMs = Date.now();
     printLocalEnvelope(
@@ -597,6 +603,10 @@ export async function run(argv: string[], baseDeps: ExecuteDeps = {}): Promise<v
   applyConfigPutFromFlag(group, action, flags);
   packParamFlags(group, flags);
   const ctx = resolveContext(group, action, op, positionals, flags);
+  // The flag reaches executeOp for every op, declared or not, so none can drop it and run.
+  if (hasFlag(flags, 'dry-run')) {
+    ctx.args['dry-run'] = true;
+  }
   const global = parseGlobalOptions(flags);
   if (global.problem !== undefined) {
     const envelope: Envelope<null> = buildEnvelope({

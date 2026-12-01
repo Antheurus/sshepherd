@@ -78,17 +78,17 @@ function scriptedHost(hashKnownHosts = false, file = knownHosts): Scripted {
   return { runner, calls };
 }
 
-function trustOp(): OpSpec {
-  const op = getOp('hosts', 'trust');
+function hostsOp(name: 'trust' | 'fingerprints'): OpSpec {
+  const op = getOp('hosts', name);
   if (!op) {
-    throw new Error('hosts trust op missing');
+    throw new Error(`hosts ${name} op missing`);
   }
   return op;
 }
 
 async function trust(args: Record<string, string | boolean>, host: Scripted, yes = true) {
   return executeOp(
-    trustOp(),
+    hostsOp('trust'),
     { alias: ALIAS, args },
     {
       transport: { runner: host.runner },
@@ -99,26 +99,38 @@ async function trust(args: Record<string, string | boolean>, host: Scripted, yes
   );
 }
 
+const fingerprints = (host: Scripted) =>
+  executeOp(
+    hostsOp('fingerprints'),
+    { alias: ALIAS, args: {} },
+    { transport: { runner: host.runner }, sshConfigPath: join(dir, 'ssh_config') },
+  );
+
 describe('hosts trust', () => {
-  test('--dry-run shows the presented fingerprint (the same one ssh-keygen -l prints) and writes nothing', async () => {
+  test('hosts fingerprints shows the presented fingerprint (the same one ssh-keygen -l prints) and writes nothing', async () => {
     writeFileSync(knownHosts, '');
-    const envelope = await trust({ 'dry-run': true }, scriptedHost(), false);
+    const envelope = await fingerprints(scriptedHost());
     expect(envelope.error).toBeNull();
     expect(envelope.data).toEqual({
       fingerprints: [
         { type: 'ssh-ed25519', fingerprint: hostKeyFingerprint },
         { type: 'ssh-rsa', fingerprint: rsaFingerprint },
       ],
-      written: false,
-      replaced_entries: 0,
     });
     expect(readFileSync(knownHosts, 'utf8')).toBe('');
     expect(JSON.stringify(envelope)).not.toContain('10.0.0.9');
   });
 
+  test('--dry-run plans the known_hosts write and fetches no key', async () => {
+    const host = scriptedHost();
+    const envelope = await trust({ 'dry-run': true }, host, false);
+    expect(envelope.data).toMatchObject({ dry_run: true, remote_command: null });
+    expect(host.calls).toHaveLength(0);
+  });
+
   test('the key fetch records only into a scratch file, offers no authentication and skips the ControlMaster', async () => {
     const host = scriptedHost();
-    await trust({ 'dry-run': true }, host, false);
+    await fingerprints(host);
     const fetch = host.calls.find((args) => args.includes('PreferredAuthentications=none'));
     expect(fetch).toBeDefined();
     const joined = (fetch ?? []).join(' ');
@@ -142,7 +154,7 @@ describe('hosts trust', () => {
     writeFileSync(knownHosts, '');
     const envelope = await trust({}, scriptedHost());
     expect(envelope.error?.code).toBe('VALIDATION_ERROR');
-    expect(envelope.error?.next).toBe(`sshepherd hosts trust ${ALIAS} --dry-run`);
+    expect(envelope.error?.next).toBe(`sshepherd hosts fingerprints ${ALIAS}`);
     expect(readFileSync(knownHosts, 'utf8')).toBe('');
   });
 

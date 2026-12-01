@@ -11,7 +11,7 @@ describe('parseArgv — boolean flags never swallow a positional', () => {
     expect(flags.get('yes')).toEqual(['true']);
   });
 
-  for (const flag of ['yes', 'dry-run', 'keep-session', 'pretty', 'help', 'all']) {
+  for (const flag of ['yes', 'dry-run', 'rollback', 'keep-session', 'pretty', 'help', 'all']) {
     test(`--${flag} before a positional`, () => {
       const { positionals, flags } = parseArgv([`--${flag}`, 'target']);
 

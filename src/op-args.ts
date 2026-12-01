@@ -111,7 +111,7 @@ export function arg(
   return { name, kind, required, description };
 }
 
-/** `--dry-run` on a mutating op without a dry run of its own: `executeOp` returns its `plan()`. */
+/** Declared by every op with a `plan()`: under `--dry-run`, `executeOp` returns it. */
 export const DRY_RUN_ARG = arg(
   'dry-run',
   'flag',

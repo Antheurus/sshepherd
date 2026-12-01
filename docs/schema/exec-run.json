@@ -20,6 +20,11 @@
         "name": "param",
         "kind": "flag",
         "required": false
+      },
+      {
+        "name": "dry-run",
+        "kind": "flag",
+        "required": false
       }
     ]
   },
