@@ -161,13 +161,24 @@ function scrubEnvelope(
           echoText: argValues(op.echoArgs, ctx).join('\n'),
         };
   const { value, count } = scrub(
-    { data: envelope.data, error: envelope.error, stderr: commandStderr },
+    {
+      data: envelope.data,
+      error: envelope.error,
+      stderr: commandStderr,
+      ...(envelope.warnings === undefined ? {} : { warnings: envelope.warnings }),
+    },
     effective,
   );
   const tail = stderrTail(value.stderr);
   const error =
     value.error !== null && tail.length > 0 ? { ...value.error, stderr_tail: tail } : value.error;
-  return { ...envelope, data: value.data, error, scrubbed: count };
+  return {
+    ...envelope,
+    data: value.data,
+    error,
+    scrubbed: count,
+    ...(value.warnings === undefined ? {} : { warnings: value.warnings }),
+  };
 }
 
 export interface ExecuteDeps {
@@ -400,6 +411,19 @@ export async function executeOp(
     ));
     if (dryRun && !auditedDryRun && outcome === 'ok') {
       outcome = 'dry-run';
+    }
+    const verdict = envelope.error === null ? op.resultError?.(envelope.data) : undefined;
+    if (verdict !== undefined) {
+      envelope = { ...envelope, ok: false, error: verdict };
+      outcome = 'error';
+    }
+    const ran =
+      envelope.error === null ||
+      envelope.error.remote_exit !== undefined ||
+      envelope.error.code === 'COMMAND_TIMEOUT';
+    const warnings = ran ? (op.warnings?.(ctx) ?? []) : [];
+    if (warnings.length > 0) {
+      envelope = { ...envelope, warnings };
     }
   } catch (err) {
     const error = err instanceof OpError ? opErrorInfo(err) : internalErrorInfo(command, err);

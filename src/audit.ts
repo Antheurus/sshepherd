@@ -13,7 +13,7 @@ export interface AuditEntryInput {
   /** Arg values, not logged raw — they could contain sensitive paths — only their hash is written. */
   argsSummary: Record<string, string | boolean>;
   outcome: AuditOutcome;
-  /** Names that identify what ran (recipe, target, container, unit) — never arg values. */
+  /** Names that identify what ran (recipe, probe, target, container, unit) — never arg values. */
   identifiers?: Partial<Record<AuditIdentifier, string>>;
   durationMs?: number;
   /** Exit status of the remote command; absent when it never ran. */
@@ -32,7 +32,7 @@ export interface AuditEntryInput {
 }
 
 /** The arg names whose values are safe to log: they name a thing, they are not its contents. */
-export const AUDIT_IDENTIFIER_ARGS = ['recipe', 'target', 'container', 'unit'] as const;
+export const AUDIT_IDENTIFIER_ARGS = ['recipe', 'probe', 'target', 'container', 'unit'] as const;
 export type AuditIdentifier = (typeof AUDIT_IDENTIFIER_ARGS)[number];
 
 export interface AuditDeps {

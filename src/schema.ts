@@ -59,14 +59,17 @@ const ENVELOPE_FIELDS: Record<keyof Envelope<unknown>, JsonSchema> = {
     items: {
       type: 'object',
       properties: {
-        code: { const: 'AUDIT_UNWRITABLE' },
+        code: { enum: ['AUDIT_UNWRITABLE', 'PROBE_READONLY_UNVERIFIED'] },
         message: { type: 'string' },
         hint: { type: 'string' },
         path_role: { enum: ['state_dir', 'audit_archive', 'audit_file'] },
         errno: { type: 'string' },
+        step: { type: 'string' },
+        reason: { type: 'string' },
       },
     },
-    description: 'Present only when something beside the op failed; the op result still stands.',
+    description:
+      'Present only when there is something to say beside the result, which still stands.',
   },
 };
 

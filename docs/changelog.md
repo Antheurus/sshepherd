@@ -1,5 +1,11 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.17 — Read-only probes and a recipe checker
+
+- New `sshepherd probe run <name> [--alias <a>] [--param k=v]` runs a check from `~/.config/sshepherd/probes/<name>.toml` (same format as a recipe) without `--yes`. A command sshepherd knows writes (`rm`, `tee`, `mv`, writing into a file, `git push`, `docker restart`, `systemctl restart`, `curl -d`, SQL that writes, ...) is refused with `PROBE_NOT_READ_ONLY` before anything reaches the server. A command it cannot vouch for (a script, `python3`, `awk`, `psql` with a SELECT) runs and the result carries a `PROBE_READONLY_UNVERIFIED` warning. The check catches mistakes; it is not a sandbox against a script written to hide what it does.
+- Probes can use `shell`, `compose`, `healthcheck`, `http-probe` and `wait` steps. `sql`, `http`, `wait-until` and `env-check` steps still need a deploy recipe.
+- New `sshepherd recipe lint <name>|--all` checks recipe files and runs nothing: files that do not load, shell steps that do not say whether they change anything, steps that say they do not but do, unflagged SQL writes, steps too long to be inline, literal secrets, hardcoded commit hashes, missing description or rollback, and a folder missing from the allowlists. Errors exit 2 and list every finding; warnings alone exit 0; exit 1 means the check itself failed. `SSHEPHERD_RECIPES_DIR` checks another folder. A large set needs `--max-bytes 2097152` to print every finding.
+
 ## v0.4.0-rc.15 — Recipe format 2: typed parameters, several servers, more step kinds
 
 - Recipes can now use format 2. Parameters are typed and passed as `--param tag=v1.4 --param services=api,web`; `--dry-run` shows the commands with the values filled in. One recipe can serve several servers (`hosts = [...]` or `alias = "*"`) and you pick one with `--alias`. A list parameter merges paired recipes. Existing recipes keep working unchanged.

@@ -33,16 +33,23 @@ export interface Envelope<T> {
  *  the append to the log file itself. */
 export type AuditPathRole = 'state_dir' | 'audit_archive' | 'audit_file';
 
-/** `AUDIT_UNWRITABLE`: the op's result stands, but its audit line could not be written. */
+/** Something to say beside a result that stands. `AUDIT_UNWRITABLE`: the audit line could not be
+ *  written. `PROBE_READONLY_UNVERIFIED`: a probe ran, but a step names something sshepherd cannot
+ *  vouch only reads. */
 export interface EnvelopeWarning {
-  code: 'AUDIT_UNWRITABLE';
+  code: 'AUDIT_UNWRITABLE' | 'PROBE_READONLY_UNVERIFIED';
   message: string;
-  /** How to make the audit log writable again. */
+  /** What to do about it. */
   hint: string;
-  /** Which part of the audit log refused the write — a role, never the path. */
-  path_role: AuditPathRole;
-  /** The filesystem's error code (`EACCES`, `ENOSPC`, `EROFS`, `ENOTDIR`), when it gave one. */
+  /** `AUDIT_UNWRITABLE`: which part of the audit log refused the write — a role, never the path. */
+  path_role?: AuditPathRole;
+  /** `AUDIT_UNWRITABLE`: the filesystem's error code (`EACCES`, `ENOSPC`, `EROFS`, `ENOTDIR`),
+   *  when it gave one. */
   errno?: string;
+  /** `PROBE_READONLY_UNVERIFIED`: the probe step. */
+  step?: string;
+  /** `PROBE_READONLY_UNVERIFIED`: what is unverified, program and verb names. */
+  reason?: string;
 }
 
 export type SshErrorCode =
@@ -67,6 +74,8 @@ export type SshErrorCode =
   | 'PROFILE_DENIED'
   | 'DDL_REFUSED'
   | 'LOCK_HELD'
+  | 'PROBE_NOT_READ_ONLY'
+  | 'LINT_FINDINGS'
   | 'INTERNAL_ERROR';
 
 /**
@@ -323,6 +332,11 @@ export interface OpSpec<T = unknown> {
   /** The op's own `--dry-run` path runs instead of `plan()`'s report: `deploy run` resolves its
    *  recipe, `hosts trust` lists the presented fingerprints, `db exec` runs then rolls back. */
   ownDryRun?: true;
+  /** Optional: what a run that goes ahead should still tell the caller, beside its result. */
+  warnings?: (ctx: OpContext) => EnvelopeWarning[];
+  /** Optional: an error a successful result itself amounts to (`recipe lint` findings); `data`
+   *  keeps the result. */
+  resultError?: (data: unknown) => ErrorInfo | undefined;
   /** Optional: one or more allowlist gates `executeOp` enforces before `buildRemote`. */
   allowlist?: AllowlistPolicy[];
   /** Optional: fields for this op's audit row, called once when the row is written; `stateDir` is

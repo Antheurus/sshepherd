@@ -13,6 +13,30 @@ Two-tier lookup, resolved in `resolveRecipePath`:
    versioned alongside the project it deploys.
 3. `~/.config/sshepherd/recipes/<name>.toml` — a central fallback.
 
+## Probes and `recipe lint`
+
+A **probe** is a file in this recipe format kept in `~/.config/sshepherd/probes/<name>.toml`
+(`SSHEPHERD_PROBES_DIR` overrides the directory; the working directory is never read).
+`sshepherd probe run <name> [--alias <a>] [--param k=v]` runs it with no `--yes`.
+
+- Refused before ssh with `PROBE_NOT_READ_ONLY`: a command known to write (`rm`, `tee`, `mv`, a
+  redirection to anything but `/dev/null|stdout|stderr`, `git push`, `docker restart`,
+  `systemctl restart`, `curl -d`, SQL that writes, ...), a shell step saying `mutates = true`, and
+  the `migrate`, `upload`, `image-load`, `snapshot-tag`, `recreate`, `build`, write `sql` and POST
+  `http` kinds.
+- Runs with a `PROBE_READONLY_UNVERIFIED` warning: anything sshepherd cannot vouch for (a script, an
+  interpreter, `psql` with a SELECT).
+- Step kinds a probe can run: `shell`, `compose`, `healthcheck`, `http-probe`, `wait`.
+- The check reads the text. It catches mistakes, not a script written to hide what it does.
+
+`sshepherd recipe lint <name>|--all` reads recipe files (format 1 and 2) and runs nothing.
+`SSHEPHERD_RECIPES_DIR` lints another directory. Errors: `load-error`, `mutates-unset`,
+`mutates-false-writes`, `sql-write-unflagged`, `step-too-long` (over 1,500 characters inline),
+`literal-secret`. Warnings: `hardcoded-sha`, `missing-description`, `no-rollback` (say
+`rollback = "none: <reason>"` above the first table when there is nothing to roll back),
+`workdir-not-allowlisted`. Any error is `LINT_FINDINGS` with exit 2 and `data.findings`; warnings
+alone are exit 0; exit 1 means the lint itself failed.
+
 ## Top-level fields
 
 ```toml

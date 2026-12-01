@@ -496,3 +496,24 @@ export const FILES_SYNC_MAX_LISTED_PATHS = 500;
 /** `git pull`'s ssh budget: a fetch over a slow link plus the fast-forward checkout; 120 s, as a
  *  pull that has not finished by then is waiting on a network that is not coming back. */
 export const GIT_PULL_TIMEOUT_SEC = 120;
+
+// -- probe run / recipe lint -----------------------------------------------------------------
+
+/** ssh budget of one `probe run`: a probe only reads, and the slowest reading ones (a disk walk, a
+ *  log scan over a day) finish within two minutes; `--timeout` raises it. */
+export const PROBE_TIMEOUT_SEC = 120;
+/** Nesting the read-only guard reads (`sh -c` inside `$(...)` inside `docker exec` ...): a real
+ *  script uses 3 or 4 levels; deeper text is reported as unverified instead of recursed into. */
+export const PROBE_GUARD_MAX_DEPTH = 8;
+/** `PROBE_READONLY_UNVERIFIED` warnings one run carries: warnings are outside `--max-bytes`
+ *  trimming, so 20 steps keep them a few KiB; the rest are counted in the last one. */
+export const PROBE_MAX_WARNINGS = 20;
+/** `recipe lint`: a step longer than this belongs in a `script` file, where it is pinned by sha256
+ *  and can be read and tested on its own. 1,500 characters is about a screen of shell. */
+export const RECIPE_LINT_MAX_STEP_CHARS = 1_500;
+/** Budget `recipe lint` declares: it reads local files and never opens ssh, so this only bounds the
+ *  registry entry; a few thousand small files parse well inside it. */
+export const RECIPE_LINT_TIMEOUT_SEC = 60;
+/** Recipe files one `recipe lint --all` reads: far above any hand-written set, and it bounds the
+ *  work when `SSHEPHERD_RECIPES_DIR` points at the wrong directory. */
+export const RECIPE_LINT_MAX_FILES = 2_000;

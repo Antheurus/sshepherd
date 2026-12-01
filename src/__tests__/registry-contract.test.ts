@@ -19,6 +19,7 @@ const ENV_KEYS = [
   'SSHEPHERD_TUNNEL_STATE_DIR',
   'SSHEPHERD_RECIPE_PATH',
   'SSHEPHERD_EXEC_DIR',
+  'SSHEPHERD_PROBES_DIR',
 ] as const;
 
 const FAILING_OUTCOME: SpawnOutcome = { code: 255, stdout: '', stderr: '', timedOut: false };
@@ -115,6 +116,12 @@ beforeAll(() => {
     },
   );
   process.env.SSHEPHERD_EXEC_DIR = join(scratch, 'exec');
+  mkdirSync(join(scratch, 'probes'));
+  writeFileSync(
+    join(scratch, 'probes', 'demo.toml'),
+    `alias = "${ALIAS}"\nworkdir = "/opt/myapp"\n\n[[step]]\nname = "load"\nkind = "shell"\nrun = "uptime"\n`,
+  );
+  process.env.SSHEPHERD_PROBES_DIR = join(scratch, 'probes');
 });
 
 afterAll(() => {
@@ -135,6 +142,7 @@ const ARG_VALUES: Record<string, () => string> = {
   against: () => join(scratch, 'source.txt'),
   'content-base64': () => Buffer.from('content\n').toString('base64'),
   recipe: () => 'demo',
+  probe: () => 'demo',
   id: () => 'no-such-tunnel',
   kind: () => 'local',
   duration: () => 'not-a-number',
