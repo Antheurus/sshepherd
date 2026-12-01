@@ -379,15 +379,17 @@ interface OpResult {
  */
 export async function executeOp(
   op: OpSpec,
-  ctx: OpContext,
+  request: OpContext,
   deps: ExecuteDeps = {},
 ): Promise<Envelope<unknown>> {
   const startedAtMs = Date.now();
   const command = `${op.group} ${op.name}`;
-  const dryRun = optBool(ctx, 'dry-run', false);
+  const dryRun = optBool(request, 'dry-run', false);
   const requiresConfirm = op.mutating && !dryRun;
   const audited = op.mutating || op.exposes === 'content';
   const runId = op.mutating ? Bun.randomUUIDv7() : undefined;
+  // one object for the whole call: ops keep per-call state keyed on it (exec warnings, db exec SQL)
+  const ctx = runId === undefined ? request : { ...request, runId };
   const lock = requiresConfirm ? new RemoteLock(ctx.alias, runId) : undefined;
   let outcome: AuditOutcome = 'error';
   let envelope: Envelope<unknown>;
@@ -404,14 +406,7 @@ export async function executeOp(
       outputTruncated: cutAtTransport = false,
       premasked = 0,
       identity: scrubOptions.identity,
-    } = await runOp(
-      op,
-      runId === undefined ? ctx : { ...ctx, runId },
-      deps,
-      command,
-      { requiresConfirm, dryRun, lock },
-      startedAtMs,
-    ));
+    } = await runOp(op, ctx, deps, command, { requiresConfirm, dryRun, lock }, startedAtMs));
     if (dryRun && outcome === 'ok') {
       outcome = 'dry-run';
     }

@@ -131,7 +131,7 @@ The **first positional** differs by group:
 | Flag | Effect |
 |---|---|
 | `--yes` | confirm a mutating op — required; sshepherd never prompts interactively |
-| `--dry-run` | never executes; plan or `DRY_RUN_UNSUPPORTED`. A mutating op and `exec run` return their plan (`remote_command` with payloads as `<payload: N bytes, sha256 ...>` and target names as `<arg>`, an `undo` hint; `exec run` adds `alias` and `definition {name, argv, container, read_only}`), need no `--yes` (it wins over `--yes`) and are audited with `outcome: "dry-run"`; `deploy run` prints the resolved recipe. Every other command, `doctor` included, is refused with exit `2` before any ssh |
+| `--dry-run` | never executes; plan or `DRY_RUN_UNSUPPORTED`. A mutating op and `exec run` return their plan (`remote_command` with payloads as `<payload: N bytes, sha256 ...>` and target names as `<arg>`, an `undo` hint; `exec run` adds `alias` and `definition {name, argv, container, read_only}`), need no `--yes` (it wins over `--yes`) and are audited with `outcome: "dry-run"`; `deploy run` prints the resolved recipe, `recipe migrate` its local report, `deploy gc` its local list (no ssh, even with `--alias`). Every other command, `doctor` included, is refused with exit `2` before any ssh |
 | `--timeout <sec>` | any op: seconds the remote command may run, 1-3600 (each op has its own default); out of range returns `INVALID_ARGS` |
 | `--max-bytes <n>` | any op: the printed JSON never exceeds n bytes, 8192-2097152 (default 65536); a cut sets `output_truncated: true` and keeps `error` whole |
 | `--fields <a,b.c>` | any op: keep only these dot paths of `data` (a leading `data.` is optional; a list is walked per item); paths that matched nothing come back in `fields_unmatched` |

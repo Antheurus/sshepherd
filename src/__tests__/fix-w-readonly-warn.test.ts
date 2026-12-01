@@ -187,6 +187,13 @@ describe('fix W: read-only exec warns, strict_readonly refuses', () => {
     expect(outcome.warnings?.[0]?.code).toBe('EXEC_READONLY_UNVERIFIED');
   });
 
+  test('a confirmed exec change carries the warning in the envelope and the audit row', async () => {
+    const outcome = await drive(['php', '-v'], { op: 'change' });
+    expect({ code: outcome.code, runs: outcome.runs }).toEqual({ code: 'OK', runs: 1 });
+    expect(outcome.warnings?.[0]?.code).toBe('EXEC_READONLY_UNVERIFIED');
+    expect(outcome.row.warning_codes).toEqual(['EXEC_READONLY_UNVERIFIED']);
+  });
+
   test('the warning is scrubbed like the rest of the envelope', async () => {
     const value = ['hunter2', 'topsecret', '9Kq2'].join('');
     const outcome = await drive(['nice', `--password=${value}`, 'cat', '/etc/hostname']);

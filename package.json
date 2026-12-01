@@ -1,6 +1,6 @@
 {
   "name": "sshepherd",
-  "version": "0.4.0-rc.22",
+  "version": "0.4.0-rc.30",
   "module": "src/cli.ts",
   "type": "module",
   "license": "MIT",

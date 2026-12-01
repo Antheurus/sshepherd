@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { configDir } from './config-dir.ts';
+import { SHELL_PROGRAMS } from './known-writes.ts';
 import {
   DB_EXEC_MAX_SQL_BYTES,
   DB_QUERY_MAX_ROWS,
@@ -1277,6 +1278,10 @@ function stepMutates(step: RecipeStep): boolean {
  *  to the step that actually failed. */
 export const STEP_FAILURE_MARKER = '__SSHEPHERD_STEP_FAILED__';
 
+/** A `run` whose last line cannot take ` ; }` after it: a trailing newline, a heredoc (its
+ *  terminator must stand alone), a comment, or a trailing `;` or `&`. */
+const NEEDS_OWN_LINE = /<<|\n\s*$|#[^\n]*$|[;&]\s*$/;
+
 /**
  * Wraps one step's inner script so a non-zero exit echoes a parseable failure marker
  * before aborting the `&&` chain (`exit 1` keeps the stop-on-first-failure semantics).
@@ -1294,10 +1299,11 @@ function wrapStepScript(
   const marker = `${STEP_FAILURE_MARKER} ${index} ${kind} ${name}`;
   // these two poll in a loop that ends in `exit 0`, which would end the whole run there
   const body = kind === 'healthcheck' || kind === 'http-probe' ? `( ${inner} )` : inner;
+  const close = NEEDS_OWN_LINE.test(body) ? '\n}' : ' ; }';
   if (!track) {
-    return `{ ${body} ; } || { echo ${shq(marker)}; exit 1; }`;
+    return `{ ${body}${close} || { echo ${shq(marker)}; exit 1; }`;
   }
-  return `{ _sshf=${shq(marker)}; _sshm ${index} begin; { ${body} ; } && _sshm ${index} ok; } || { _sshm ${index} fail; echo ${shq(marker)}; exit 1; }`;
+  return `{ _sshf=${shq(marker)}; _sshm ${index} begin; { ${body}${close} && _sshm ${index} ok; } || { _sshm ${index} fail; echo ${shq(marker)}; exit 1; }`;
 }
 
 /** `_sshm <index> <event>`: one status marker on a line of its own, with the host's clock in ms.
@@ -1860,7 +1866,6 @@ const SHELL_FRAME_LABEL: Record<ShellFrameKind, string> = {
   brace: `inside \${...}`,
 };
 
-const REPARSING_SHELLS = new Set(['sh', 'bash', 'dash', 'ash', 'zsh', 'ksh']);
 const REPARSING_COMMANDS = new Set(['eval', 'ssh', 'xargs', 'watch']);
 const RUNS_COMMAND_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
 const SUDO_SHELL_FLAG = /^-[A-Za-z]*[si][A-Za-z]*$/;
@@ -2300,7 +2305,7 @@ function reparseReason(words: string[]): string | null {
       return `runs ${name}`;
     }
     const runsFlag = rest.some((next) => RUNS_COMMAND_FLAG.test(next));
-    if (REPARSING_SHELLS.has(name)) {
+    if (SHELL_PROGRAMS.has(name)) {
       if (runsFlag) {
         return `runs ${name} -c`;
       }

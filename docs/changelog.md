@@ -7,6 +7,8 @@
 - `recipe migrate --verify <server> <probe>` checks that a new probe shows the same output as the recipe it replaces.
 - `SSHEPHERD_CONFIG_DIR` points sshepherd at another config folder.
 - Action: review the migrated copy before swapping it in with `scripts/landing-config-swap.sh`.
+- A deploy step ending in a line break, a heredoc or a comment now runs instead of failing with a shell syntax error.
+- `deploy gc --dry-run` never connects to a server; run `deploy gc --alias <server>` without `--yes` to preview what it would remove there.
 
 ## v0.4.0-rc.29 — Hidden writes are caught, ordinary reads run
 

@@ -65,7 +65,8 @@ A rewrite is kept only when the dry-run plan is unchanged. The report lists
 
 `sshepherd recipe migrate --verify <alias> <probe>` runs the old recipe's steps and then the probe's
 on the alias, both held to the probe rules (no `--yes`, a writer is refused before ssh), and diffs
-the output with clocks and ages masked. A difference is `MIGRATE_MISMATCH`, exit 2.
+the output with clocks and ages masked. A difference is `MIGRATE_MISMATCH`, exit 2. `--verify` has no
+preview: with `--dry-run` it is `DRY_RUN_UNSUPPORTED`.
 
 `scripts/landing-config-swap.sh [--dry-run]` backs up the live tree, renames it to
 `sshepherd.v1-<stamp>` and moves `sshepherd.v2-staging` into place. It refuses when the live tree
@@ -258,7 +259,8 @@ records are not trimmed. A failed trim of run records also answers with the move
 
 `--alias <alias>` also prunes `$HOME/.local/state/sshepherd/runs/<run_id>/` on that host: only
 run-id directories in which nothing was written within the age, at most 200 per call
-(`host_runs.more`), under the alias lock with `--yes`. Their logs are gone afterwards, and
+(`host_runs.more`), under the alias lock with `--yes`. The host is read by the default preview (neither `--yes` nor
+`--dry-run`) and by `--yes`; an explicit `--dry-run` never opens ssh and lists this machine only. Their logs are gone afterwards, and
 `deploy wait` on such a run reports no log.
 
 ## `--timeout` — overriding the whole-recipe budget
