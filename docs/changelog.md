@@ -1,5 +1,15 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.16b — Deploys you can leave, resume and undo
+
+- Every `deploy run` now returns a `run_id` and each step with its status and duration. A failure names the step and shows the last lines of its error output, with secrets masked.
+- `deploy run --detach` starts the deploy on the server and returns at once; `deploy wait --run <id>` reports how it went, including when it is still running, failed, or the process on the server disappeared. No more `nohup` loops.
+- `deploy run --from-step <name> --run <id>` continues a run from a step. It refuses to skip a step that did not succeed in that run unless the recipe marks it `idempotent = true`.
+- `deploy rollback` now puts back the exact image a `snapshot-tag` step recorded and checks the containers run it. Without a snapshot it uses the recipe's `[rollback]` block as before.
+- Fixed: a recipe with a `healthcheck` or `http-probe` step stopped right after that step succeeded, skipped everything behind it and still reported success. ACTION: if a recipe has steps after one of these, they run now; check they are safe to run, and whether earlier deploys missed them.
+- Fixed: a step that ended with `exit` was not named as the failed step.
+- Fixed: deploys with upload, snapshot, build or database steps now mask the server's name and user in their output and return the error output.
+
 ## v0.4.0-rc.15 — Recipe format 2: typed parameters, several servers, more step kinds
 
 - Recipes can now use format 2. Parameters are typed and passed as `--param tag=v1.4 --param services=api,web`; `--dry-run` shows the commands with the values filled in. One recipe can serve several servers (`hosts = [...]` or `alias = "*"`) and you pick one with `--alias`. A list parameter merges paired recipes. Existing recipes keep working unchanged.

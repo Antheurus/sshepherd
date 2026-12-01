@@ -4,11 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OP_PROFILES, PROFILES } from '../profiles.ts';
 import { executeOp, listOps } from '../registry.ts';
+import { saveRun } from '../runs.ts';
 import * as scrubModule from '../scrub.ts';
 import type { SpawnOutcome, SshRunner } from '../transport.ts';
 import type { OpSpec } from '../types.ts';
 
 const MAX_TIMEOUT_SEC = 3_600;
+const DETACHED_RUN_ID = '0190a0a0-0000-7000-8000-000000000016';
 const ALIAS = 'contract-host';
 const REMOTE_PATH = '/opt/app/config.yml';
 const DEMO_RECIPE_PATH = join(import.meta.dir, 'fixtures', 'deploy.demo.toml');
@@ -115,6 +117,18 @@ beforeAll(() => {
     },
   );
   process.env.SSHEPHERD_EXEC_DIR = join(scratch, 'exec');
+  saveRun(
+    'contract-detached',
+    {
+      run_id: DETACHED_RUN_ID,
+      alias: ALIAS,
+      at: new Date().toISOString(),
+      status: 'running',
+      detached: { attempt: DETACHED_RUN_ID },
+      steps: [],
+    },
+    [],
+  );
 });
 
 afterAll(() => {
@@ -146,6 +160,7 @@ const ARG_VALUES: Record<string, () => string> = {
   url: () => 'http://127.0.0.1/',
   method: () => 'POST',
   until: () => 'port-open:22',
+  run: () => DETACHED_RUN_ID,
 };
 
 function argsFor(op: OpSpec): Record<string, string | boolean> {

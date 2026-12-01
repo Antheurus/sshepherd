@@ -83,6 +83,7 @@ describe('registry — getOp/listOps', () => {
     ['db', 'backup-verify'],
     ['deploy', 'status'],
     ['deploy', 'logs'],
+    ['deploy', 'wait'],
     ['security', 'ssh-audit'],
     ['security', 'listeners'],
     ['security', 'authorized-keys'],

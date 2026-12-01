@@ -296,3 +296,31 @@ run = "up -d --no-deps ${services}"
 ```
 
 `--param services=api`, `--param services=web` or `--param services=api,web`.
+
+## Run lifecycle: step status, resume, detach, rollback
+
+Every `deploy run` reports `data.run_id` and `data.steps[]` (`{index, name, kind, status,
+duration_ms}`; status is `ok`, `failed`, `skipped`, `not_run`, `running` or `unknown`). A failed
+run adds `data.failed_step` and `data.tail_stderr` (the last 20 lines / 2 KiB of the run's stderr,
+scrubbed). Run state is kept on the machine that ran the deploy, the last 20 runs per recipe.
+
+**Resume.** `--from-step <name> --run <run_id>` continues that run. Every step before `<name>` must
+have succeeded in it with an unchanged definition (params included), or carry `idempotent = true`
+in the recipe; otherwise the call is refused and nothing runs. A `snapshot-tag` that already
+succeeded in the run is never tagged again.
+
+**Detach.** `--detach` starts the run in its own session on the host and returns `run_id`. The
+detached run holds the alias's remote lock until it ends, is stopped after 3600 s, and writes
+`~/.local/state/sshepherd/runs/<run_id>/detach-<id>.log` ending in `__SSHEPHERD_RUN_EXIT__ <code>`.
+`deploy wait --run <run_id> [--timeout 600]` polls every 2 s: success returns `status: "ok"`;
+a failed step is `COMMAND_FAILED`; still running at the deadline is `COMMAND_TIMEOUT` (run `wait`
+again); a process that vanished without an exit line is `COMMAND_FAILED` with `status: "died"`.
+A detached run reports no `sql` rows and no `http` bodies. Its snapshot is recorded when `wait`
+reads it, so `deploy rollback` refuses until then.
+
+**Rollback.** `deploy rollback <recipe> [--run <run_id>]` points each snapshot's image reference
+back at the recorded image id, force-recreates the services (the named service, or every service
+whose container used the reference), and fails if a recreated container does not run that id. It
+fails that way when compose now names another image for the service (a changed tag in `.env`):
+restore the tag first. With no recorded snapshot the `[rollback]` block runs, as before.
+

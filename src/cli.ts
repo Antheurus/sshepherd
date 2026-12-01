@@ -11,6 +11,7 @@ import {
   MAX_TIMEOUT_SEC,
   MIN_MAX_BYTES,
 } from './limits.ts';
+import { buildDeployWaitContext } from './ops/deploy.ts';
 import { execDefIsMutating } from './ops/exec.ts';
 import { buildEnvelope, parseFieldPaths, printJson, printPretty } from './output.ts';
 import { buildDeployOpContext } from './recipes.ts';
@@ -52,6 +53,7 @@ const BOOLEAN_FLAG_NAMES = new Set([
   'diagnose',
   'all-types',
   'allow-ddl',
+  'detach',
 ]);
 
 const GROUPS = [...new Set(listOps().map((op) => op.group))];
@@ -62,7 +64,8 @@ const GROUP_FIRST_POSITIONAL_NOTE: Record<string, string> = {
   hosts:
     'First positional (except `list`, and optional for `disconnect`): <alias> — the ssh alias from ~/.ssh/config.',
   db: 'First positional (except `list`): <target> — a pg-target name declared in targets.toml.',
-  deploy: 'First positional: <recipe> — a deploy recipe name (see recipes.md).',
+  deploy:
+    'First positional: <recipe> — a deploy recipe name (see recipes.md). `wait` takes none: --run <id> names the run.',
   tunnel:
     'First positional (open only): <alias>. `list` takes no positional; `close` takes <id> (from `tunnel open`) instead of an alias.',
   http: 'First positional: <alias>. Shorthand: `http <alias> GET <url>` (= http get), `http <alias> POST <url> --yes` (= http send).',
@@ -309,6 +312,9 @@ function buildOpContext(
       throw usageError("missing required positional argument 'target'", 'sshepherd db list');
     }
     return buildDbOpContext(targetName, args);
+  }
+  if (group === 'deploy' && action === 'wait') {
+    return buildDeployWaitContext(mapArgsToCtx(op, positionals, flags));
   }
   if (group === 'deploy') {
     const args = mapArgsToCtx(op, positionals, flags);

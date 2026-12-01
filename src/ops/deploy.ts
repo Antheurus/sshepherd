@@ -1,11 +1,23 @@
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { describeError } from '../errors.ts';
 import {
+  DEPLOY_DETACH_LAUNCH_TIMEOUT_SEC,
+  DEPLOY_DETACH_MAX_SEC,
+  DEPLOY_DETACH_START_WAIT_SEC,
+  DEPLOY_LOG_TAIL_READ_BYTES,
+  DEPLOY_TAIL_STDERR_MAX_BYTES,
+  DEPLOY_TAIL_STDERR_MAX_LINES,
   DEPLOY_TIMEOUT_SEC,
+  DEPLOY_WAIT_DEFAULT_TIMEOUT_SEC,
+  DEPLOY_WAIT_POLL_INTERVAL_SEC,
   FILES_SYNC_CHUNK_BYTES,
-  RECIPE_RUNS_KEEP,
+  KILL_AFTER_SEC,
   RECIPE_STAGE_CALL_TIMEOUT_SEC,
+  WAIT_MAX_TIMEOUT_SEC,
+  WAIT_MIN_TIMEOUT_SEC,
+  WAIT_REPLY_GRACE_SEC,
 } from '../limits.ts';
 import {
   arg,
@@ -45,9 +57,27 @@ import {
   recipeNeedsRuntime,
   runStateDir,
   type SqlStep,
+  STEP_FAILURE_MARKER,
   STEP_RESULT_MARKER,
   type WaitUntilStep,
 } from '../recipes.ts';
+import {
+  findRun,
+  finishedSteps,
+  pendingSteps,
+  planResume,
+  type ResumePlan,
+  type RunEntry,
+  type RunStep,
+  reportSteps,
+  rollbackSnapshots,
+  type SnapshotRecord,
+  STEP_STATUS_MARKER,
+  type StepReport,
+  saveRun,
+  stripStepMarkers,
+} from '../runs.ts';
+import { maskPemBodyChunks, maskPemLines, scrub } from '../scrub.ts';
 import { buildDbOpContext } from '../targets.ts';
 import { run, type TransportDeps } from '../transport.ts';
 import {
@@ -59,6 +89,7 @@ import {
   Premasked,
   type RawResult,
   type RemoteLockHandle,
+  type RemoteReport,
 } from '../types.ts';
 import { dbOps } from './db.ts';
 import { DOTENV_AWK } from './env.ts';
@@ -94,15 +125,55 @@ const PARAM_ARG = arg(
   'name=value for a format-2 recipe param, repeatable; a list param takes comma-separated items.',
 );
 
+/** The last lines of a failed run's stderr: masked first, then cut at a line (or word) boundary so
+ *  a cut cannot split a `KEY=value` pair. The envelope's scrub pass runs over it again. */
+function tailStderr(stderr: string): string {
+  const masked = scrub({ stderr }, { maskAddresses: false, maskEnvBlocks: true }).value.stderr;
+  const lines = masked.trimEnd().split('\n').slice(-DEPLOY_TAIL_STDERR_MAX_LINES);
+  while (lines.length > 1 && Buffer.byteLength(lines.join('\n')) > DEPLOY_TAIL_STDERR_MAX_BYTES) {
+    lines.shift();
+  }
+  const tail = lines.join('\n');
+  const bytes = Buffer.from(tail, 'utf8');
+  if (bytes.length <= DEPLOY_TAIL_STDERR_MAX_BYTES) {
+    return tail;
+  }
+  return bytes
+    .subarray(bytes.length - DEPLOY_TAIL_STDERR_MAX_BYTES)
+    .toString('utf8')
+    .replace(/^\S*\s/, '');
+}
+
 /** Attributes a `COMMAND_FAILED` deploy/migrate failure to the step that actually failed,
- *  by recovering the `STEP_FAILURE_MARKER` line `buildRunScript` wraps each step to echo. */
-function shapeDeployError(raw: RawResult): Record<string, unknown> | undefined {
-  const failedStep = parseFailedStepMarker(raw.stdout);
-  const refused = new RegExp(`^${PATH_REFUSED_MARKER} (\\S+) (.*)$`, 'm').exec(raw.stdout);
+ *  by recovering the `STEP_FAILURE_MARKER` line `buildRunScript` wraps each step to echo, with
+ *  every step's status and the failed run's stderr tail beside it. */
+function failureData(
+  stdout: string,
+  stderr: string,
+  report: StepReport[] | null,
+  runId: string | undefined,
+): Record<string, unknown> | undefined {
+  const refused = new RegExp(`^${PATH_REFUSED_MARKER} (\\S+) (.*)$`, 'm').exec(stdout);
   if (refused !== null) {
     return { path_refused: { param: refused[1], reason: refused[2] } };
   }
-  return failedStep ? { failed_step: failedStep } : undefined;
+  const failedStep = parseFailedStepMarker(stdout);
+  if (failedStep === undefined && report === null) {
+    return undefined;
+  }
+  const tail = tailStderr(stderr);
+  const partial =
+    failedStep === undefined
+      ? maskPemBodyChunks(maskPemLines(stripStepMarkers(stdout).split('\n'))).join('\n')
+      : '';
+  return {
+    ...(failedStep === undefined ? {} : { failed_step: failedStep }),
+    ...(report === null
+      ? {}
+      : { ...(runId === undefined ? {} : { run_id: runId }), steps: report }),
+    ...(tail === '' ? {} : { tail_stderr: tail }),
+    ...(partial === '' ? {} : { partial_stdout: partial }),
+  };
 }
 
 /** What one runtime step reported on success (`STEP_RESULT_MARKER` lines): a build's `pid` and
@@ -441,22 +512,17 @@ function pathRefusal(recipe: Recipe, stdout: string): OpError | null {
   );
 }
 
-interface RuntimeRunResult {
-  output: string;
-  results: StepResult[];
-}
-
 /** Splits the run's stdout into the step results and the rest. `log`/`dest` run to the end of the
  *  line (a path may hold a blank); every other field is one word. */
 function readStepResults(
   stdout: string,
-  recipe: Recipe,
+  steps: ReadonlyArray<{ name: string; kind: string }>,
 ): { output: string; results: StepResult[] } {
   const results: StepResult[] = [];
   const kept: string[] = [];
   for (const line of stdout.split('\n')) {
     const match = new RegExp(`^${STEP_RESULT_MARKER} (\\d+) (.*)$`).exec(line);
-    const step = match ? recipe.steps[Number(match[1])] : undefined;
+    const step = match ? steps[Number(match[1])] : undefined;
     if (match === null || step === undefined) {
       kept.push(line);
       continue;
@@ -481,58 +547,91 @@ function readStepResults(
   return { output: kept.join('\n').trim(), results };
 }
 
-/** `runs/<recipe>.json` beside the audit log's directory (`SSHEPHERD_STATE_DIR`): the image each
- *  `snapshot-tag` step tagged `pre-<run_id>`, newest last, the last `RECIPE_RUNS_KEEP` kept.
- *  `deploy rollback` reads it to find the image a run replaced. */
-export function recipeRunsPath(recipe: string): string {
-  const dir = process.env.SSHEPHERD_STATE_DIR;
-  const root = dir && dir.length > 0 ? dir : join(homedir(), '.local', 'state', 'sshepherd');
-  return join(root, 'runs', `${recipe.replace(/[^A-Za-z0-9._-]/g, '_')}.json`);
-}
-
-interface RunRecord {
-  run_id: string;
-  alias: string;
-  step: string;
-  image: string;
-  image_id: string;
-  tag: string;
-  at: string;
-}
-
-function recordSnapshots(recipe: Recipe, runId: string, results: StepResult[]): void {
-  const records: RunRecord[] = results
-    .filter((result) => result.kind === 'snapshot-tag' && typeof result.tag === 'string')
-    .map((result) => {
-      const step = recipe.steps[result.index];
-      return {
-        run_id: runId,
-        alias: recipe.alias,
-        step: result.name,
-        image: step?.kind === 'snapshot-tag' ? step.image : '',
-        image_id: String(result.image_id ?? ''),
-        tag: String(result.tag),
-        at: new Date().toISOString(),
-      };
-    });
-  if (records.length === 0) {
-    return;
-  }
-  const path = recipeRunsPath(recipe.name);
-  let runs: RunRecord[] = [];
+/** The run on the host has happened (or started) by the time its state is written, so a write that
+ *  fails never turns its result into an error: the reply says the state is missing instead. */
+function persistRun(
+  recipe: string,
+  entry: RunEntry | null,
+  snapshots: SnapshotRecord[],
+): { run_state_error?: string } {
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { runs?: unknown };
-    runs = Array.isArray(parsed.runs) ? (parsed.runs as RunRecord[]) : [];
-  } catch {
-    // no file yet, or one this version cannot read: start the history over
+    saveRun(recipe, entry, snapshots);
+    return {};
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? 'unknown';
+    return {
+      run_state_error: `run state was not saved (${code}): --from-step, deploy wait and a snapshot rollback cannot use this run; make SSHEPHERD_STATE_DIR writable`,
+    };
   }
-  const kept = [...runs, ...records].slice(-RECIPE_RUNS_KEEP);
-  mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 });
-  const temp = `${path}.${runId}.tmp`;
-  writeFileSync(temp, `${JSON.stringify({ recipe: recipe.name, runs: kept }, null, 2)}\n`, {
-    mode: 0o600,
-  });
-  renameSync(temp, path);
+}
+
+function snapshotRecords(
+  runId: string,
+  alias: string,
+  steps: RunStep[],
+  results: StepResult[],
+): SnapshotRecord[] {
+  return results
+    .filter((result) => result.kind === 'snapshot-tag' && typeof result.tag === 'string')
+    .map((result) => ({
+      run_id: runId,
+      alias,
+      step: result.name,
+      image: steps[result.index]?.image ?? '',
+      ...(typeof result.ref === 'string' ? { ref: result.ref } : {}),
+      image_id: String(result.image_id ?? ''),
+      tag: String(result.tag),
+      at: new Date().toISOString(),
+    }));
+}
+
+/** One `deploy run` call as its state sees it: the bound recipe, what `--from-step` skips, and
+ *  the run id (the continued run's under `--run`, else this call's own). */
+interface RunContext {
+  recipe: Recipe;
+  resume: ResumePlan;
+  runId: string | undefined;
+}
+
+function runContext(ctx: OpContext, forRun: boolean): RunContext {
+  const recipe = boundRecipeFromCtx(ctx, forRun);
+  const resume = planResume(
+    recipe.name,
+    ctx.alias,
+    recipe.steps,
+    optStrOrNull(ctx, 'from-step'),
+    optStrOrNull(ctx, 'run'),
+  );
+  return { recipe, resume, runId: resume.runId ?? ctx.runId };
+}
+
+/** Persists what a finished (or interrupted) attached run did, and returns its step report. */
+function recordRun(
+  ctx: OpContext,
+  run: RunContext,
+  stdout: string,
+  results: StepResult[],
+  ok: boolean,
+): { steps: StepReport[] | null; note: { run_state_error?: string } } {
+  const steps = pendingSteps(run.recipe.steps, run.resume);
+  const report = reportSteps(stdout, steps);
+  const { runId } = run;
+  if (runId === undefined) {
+    return { steps: report, note: {} };
+  }
+  const entry: RunEntry = {
+    run_id: runId,
+    alias: ctx.alias,
+    at: new Date().toISOString(),
+    status: ok ? 'ok' : 'failed',
+    steps: finishedSteps(steps, report),
+  };
+  const note = persistRun(
+    run.recipe.name,
+    report === null ? null : entry,
+    snapshotRecords(runId, ctx.alias, steps, results),
+  );
+  return { steps: report, note };
 }
 
 function errorFromInfo(error: ErrorInfo, data?: Record<string, unknown>): OpError {
@@ -553,10 +652,11 @@ async function stageSources(
   stage: string,
   alias: string,
   transport: TransportDeps | undefined,
+  skip: ReadonlySet<number>,
 ): Promise<boolean> {
   let first = true;
   for (const [index, step] of recipe.steps.entries()) {
-    if (step.kind !== 'upload' && step.kind !== 'image-load') {
+    if (skip.has(index) || (step.kind !== 'upload' && step.kind !== 'image-load')) {
       continue;
     }
     let offset = 0;
@@ -579,32 +679,34 @@ async function stageSources(
 
 /** `deploy run` for a recipe holding a runtime step: sources staged, then the whole script under
  *  the alias's remote lock with this run's id in it, then each step's result read back and every
- *  `snapshot-tag` recorded in the runs file (also when a later step failed: the tag exists). */
+ *  `snapshot-tag` recorded in the run state (also when a later step failed: the tag exists). */
 async function runRuntimeRecipe(
-  bound: Recipe,
+  call: RunContext,
   ctx: OpContext,
   sshConfigPath: string,
   transportDeps: TransportDeps | undefined,
-  lock: RemoteLockHandle | undefined,
-): Promise<RuntimeRunResult> {
-  if (lock === undefined) {
-    throw new Error('deploy run: a runtime recipe runs only under the remote lock executeOp takes');
-  }
+  lock: RemoteLockHandle,
+  report: RemoteReport,
+): Promise<Record<string, unknown>> {
   const transport = transportDeps && { ...transportDeps, sshConfigPath };
   const stage = deployStageDir(lock.runId);
-  const runInfo = { runId: lock.runId, stage };
-  const { recipe: resolved, shapers } = resolveHostSteps(bound, runInfo);
-  const recipe = resolved;
+  const { skip } = call.resume;
+  const runId = call.runId ?? lock.runId;
+  const runInfo = { runId, stage };
+  const { recipe, shapers } = resolveHostSteps(call.recipe, runInfo);
   let staged = false;
   let scriptRan = false;
   try {
     assertPinnedFiles(recipe);
-    staged = await stageSources(recipe, stage, ctx.alias, transport);
+    staged = await stageSources(recipe, stage, ctx.alias, transport, skip);
     assertPinnedFiles(recipe);
     const result = await run(
       ctx.alias,
       lock.wrap(
-        buildRunScript(recipe.steps, recipe.workdir, runInfo, recipe.pathChecks),
+        buildRunScript(recipe.steps, recipe.workdir, runInfo, recipe.pathChecks, {
+          skip,
+          track: true,
+        }),
         DEPLOY_TIMEOUT_SEC,
       ),
       DEPLOY_TIMEOUT_SEC,
@@ -612,6 +714,8 @@ async function runRuntimeRecipe(
       { stdoutCap: 'drain-tail' },
     );
     const settled = lock.settle(result.raw.commandStderr);
+    report.identity = result.identity;
+    report.commandStderr = settled.stderr;
     if (settled.held !== null) {
       throw errorFromInfo(settled.held, settled.held.data);
     }
@@ -620,26 +724,164 @@ async function runRuntimeRecipe(
     if (refused !== null) {
       throw refused;
     }
-    const read = readStepResults(result.raw.stdout, recipe);
-    const output = read.output;
+    const read = readStepResults(stripStepMarkers(result.raw.stdout), recipe.steps);
     const results = shapeHostResults(read.results, shapers);
-    recordSnapshots(recipe, lock.runId, results);
+    const { steps, note } = recordRun(
+      ctx,
+      { ...call, runId },
+      result.raw.stdout,
+      results,
+      result.error === null,
+    );
     if (result.error !== null) {
-      const failedStep = parseFailedStepMarker(result.raw.stdout);
-      throw errorFromInfo(result.error, {
-        ...(failedStep === undefined ? {} : { failed_step: failedStep }),
+      report.failureData = {
+        ...failureData(result.raw.stdout, settled.stderr, steps, runId),
         results,
-      });
+        ...note,
+      };
+      throw errorFromInfo(result.error, report.failureData);
     }
-    return { output, results };
+    return {
+      output: read.output,
+      results,
+      ...(steps === null ? {} : { run_id: runId, steps }),
+      ...note,
+    };
   } finally {
     if (staged && !scriptRan) {
-      await run(
-        ctx.alias,
-        shellJoin(['rm', '-rf', '--', stage]),
-        RECIPE_STAGE_CALL_TIMEOUT_SEC,
-        transport,
+      await removeStage(ctx.alias, stage, transport);
+    }
+  }
+}
+
+async function removeStage(
+  alias: string,
+  stage: string,
+  transport: TransportDeps | undefined,
+): Promise<void> {
+  await run(alias, shellJoin(['rm', '-rf', '--', stage]), RECIPE_STAGE_CALL_TIMEOUT_SEC, transport);
+}
+
+/** The last line of a detached run's log: its exit status (the `build` step's marker shape). */
+const RUN_EXIT_MARKER = '__SSHEPHERD_RUN_EXIT__';
+const LOCK_REFUSED_EXIT = 75;
+
+/** Writes the run script on the host (0600, removed as it starts) and starts it in its own session
+ *  with `nohup`, so it outlives the ssh call; the script takes the alias's remote lock itself and
+ *  holds it until it ends. The launch waits for the first step or the exit marker, so a held lock
+ *  or a refused param is answered here. */
+function launchScript(runId: string, attempt: string, command: string): string {
+  const script = [
+    'rm -f -- "$0"',
+    `timeout -k ${KILL_AFTER_SEC} ${DEPLOY_DETACH_MAX_SEC} ${command}`,
+    `printf '\\n%s %s\\n' ${RUN_EXIT_MARKER} "$?"`,
+    '',
+  ].join('\n');
+  const encoded = Buffer.from(script, 'utf8').toString('base64');
+  const lines = [
+    `d=${runStateDir(runId)}`,
+    `f="$d/detach-"${shq(attempt)}`,
+    'm=$(umask); umask 077',
+    'mkdir -p -- "$d" || exit 1',
+    `printf %s ${encoded} | base64 -d > "$f.sh" || exit 1`,
+    ': > "$f.log" && : > "$f.err" && : > "$f.pid" || exit 1',
+    'umask "$m"',
+    'if command -v setsid >/dev/null 2>&1; then s=setsid; else s=; fi',
+    '$s nohup sh "$f.sh" > "$f.log" 2> "$f.err" < /dev/null &',
+    'echo $! > "$f.pid"',
+    'i=0',
+    `while [ "$i" -lt ${DEPLOY_DETACH_START_WAIT_SEC} ]; do`,
+    `  grep -q -e '^${STEP_STATUS_MARKER} ' -e '^${RUN_EXIT_MARKER} ' "$f.log" && break`,
+    '  i=$((i + 1)); sleep 1',
+    'done',
+    `grep '^SSHEPHERD_LOCK_' "$f.err" >&2`,
+    `grep -q -E '^SSHEPHERD_LOCK_${attempt} (held|unwritable)' "$f.err" && exit ${LOCK_REFUSED_EXIT}`,
+    `grep '^${PATH_REFUSED_MARKER} ' "$f.log" && exit 1`,
+    'exit 0',
+  ];
+  return shellJoin(['sh', '-c', lines.join('\n')]);
+}
+
+async function launchDetached(
+  call: RunContext,
+  ctx: OpContext,
+  sshConfigPath: string,
+  transportDeps: TransportDeps | undefined,
+  lock: RemoteLockHandle,
+  report: RemoteReport,
+): Promise<Record<string, unknown>> {
+  const transport = transportDeps && { ...transportDeps, sshConfigPath };
+  const stage = deployStageDir(lock.runId);
+  const { skip } = call.resume;
+  const runId = call.runId ?? lock.runId;
+  const runInfo = { runId, stage };
+  const { recipe } = resolveHostSteps(call.recipe, runInfo);
+  let staged = false;
+  let handedOver = false;
+  try {
+    assertPinnedFiles(recipe);
+    staged = await stageSources(recipe, stage, ctx.alias, transport, skip);
+    assertPinnedFiles(recipe);
+    const command = lock.wrap(
+      buildRunScript(recipe.steps, recipe.workdir, runInfo, recipe.pathChecks, {
+        skip,
+        track: true,
+      }),
+      DEPLOY_DETACH_MAX_SEC,
+    );
+    const result = await run(
+      ctx.alias,
+      launchScript(runId, lock.runId, command),
+      DEPLOY_DETACH_LAUNCH_TIMEOUT_SEC,
+      transport,
+    );
+    const settled = lock.settle(result.raw.commandStderr);
+    report.identity = result.identity;
+    report.commandStderr = settled.stderr;
+    if (settled.held !== null) {
+      throw errorFromInfo(settled.held, settled.held.data);
+    }
+    const refused = pathRefusal(recipe, result.raw.stdout);
+    if (refused !== null) {
+      throw refused;
+    }
+    // the launch reply can be lost after the run started, so the run is recorded either way
+    handedOver = true;
+    const steps = pendingSteps(call.recipe.steps, call.resume);
+    const note = persistRun(
+      recipe.name,
+      {
+        run_id: runId,
+        alias: ctx.alias,
+        at: new Date().toISOString(),
+        status: 'running',
+        detached: { attempt: lock.runId },
+        steps,
+      },
+      [],
+    );
+    const next = `sshepherd deploy wait --run ${runId}`;
+    if (result.error !== null) {
+      throw errorFromInfo(
+        { ...result.error, hint: `The run may have started: check with ${next}.` },
+        { run_id: runId, ...note },
       );
+    }
+    return {
+      run_id: runId,
+      detached: true,
+      steps: steps.map((step, index) => ({
+        index,
+        name: step.name,
+        kind: step.kind,
+        status: step.skip ? 'skipped' : 'not_run',
+      })),
+      next,
+      ...note,
+    };
+  } finally {
+    if (staged && !handedOver) {
+      await removeStage(ctx.alias, stage, transport);
     }
   }
 }
@@ -670,7 +912,33 @@ function stepFileHashes(ctx: OpContext): AuditExtra | undefined {
   return Object.keys(stepSha256).length === 0 ? undefined : { stepSha256 };
 }
 
-const deployRun: OpSpec<DeployPlan | { output: string } | RuntimeRunResult> = {
+function planWithSkips(call: RunContext): DeployPlan {
+  const plan = planRecipe(resolveHostSteps(call.recipe, PLAN_RUN).recipe);
+  return {
+    ...plan,
+    steps: plan.steps.map((step, index) =>
+      call.resume.skip.has(index) ? { ...step, skipped: true } : step,
+    ),
+  };
+}
+
+async function runDeploy(
+  ctx: OpContext,
+  sshConfigPath: string,
+  transport: TransportDeps | undefined,
+  lock: RemoteLockHandle | undefined,
+  report: RemoteReport,
+): Promise<Record<string, unknown>> {
+  const call = runContext(ctx, true);
+  if (lock === undefined) {
+    throw new Error('deploy run: a recipe runs only under the remote lock executeOp takes');
+  }
+  return optBool(ctx, 'detach', false)
+    ? launchDetached(call, ctx, sshConfigPath, transport, lock, report)
+    : runRuntimeRecipe(call, ctx, sshConfigPath, transport, lock, report);
+}
+
+const deployRun: OpSpec<DeployPlan | Record<string, unknown>> = {
   group: 'deploy',
   name: 'run',
   summary: 'Execute (or --dry-run plan) a deploy recipe in resolved dependency order.',
@@ -682,6 +950,19 @@ const deployRun: OpSpec<DeployPlan | { output: string } | RuntimeRunResult> = {
       false,
       'Print the resolved plan; execute nothing, no confirmation needed.',
     ),
+    arg(
+      'detach',
+      'flag',
+      false,
+      `Start the run on the host and return its run_id at once; read it with deploy wait --run <id>. The host stops it after ${DEPLOY_DETACH_MAX_SEC} s.`,
+    ),
+    arg(
+      'from-step',
+      'flag',
+      false,
+      'Start at this step. Each earlier step must be marked idempotent in the recipe or have succeeded in the --run run.',
+    ),
+    arg('run', 'flag', false, 'With --from-step: the run_id of the run to continue.'),
     ALIAS_ARG,
     PARAM_ARG,
   ],
@@ -692,33 +973,307 @@ const deployRun: OpSpec<DeployPlan | { output: string } | RuntimeRunResult> = {
   maskEnvBlocks: true,
   output: 'raw',
   buildRemote: (ctx) => {
-    if (optBool(ctx, 'dry-run', false)) {
+    if (optBool(ctx, 'dry-run', false) || optBool(ctx, 'detach', false)) {
       return null;
     }
-    const recipe = boundRecipeFromCtx(ctx, true);
+    const { recipe, resume } = runContext(ctx, true);
     if (recipeNeedsRuntime(recipe.steps) || (recipe.pathChecks ?? []).length > 0) {
       return null;
     }
     assertPinnedFiles(recipe);
-    return buildRunScript(recipe.steps, recipe.workdir);
+    return buildRunScript(recipe.steps, recipe.workdir, PLAN_RUN, [], {
+      skip: resume.skip,
+      track: true,
+    });
   },
-  shape: (parsed) => ({ output: (parsed as string).trim() }),
-  shapeError: shapeDeployError,
-  runLocal: (ctx, sshConfigPath, transport, lock) =>
+  shape: (parsed, ctx) => {
+    const stdout = parsed as string;
+    const output = stripStepMarkers(stdout).trim();
+    if (!stdout.includes(STEP_STATUS_MARKER)) {
+      return { output };
+    }
+    const call = runContext(ctx, true);
+    const { steps, note } = recordRun(ctx, call, stdout, [], true);
+    return { output, ...(steps === null ? {} : { run_id: call.runId, steps }), ...note };
+  },
+  shapeError: (raw, ctx) => {
+    if (!raw.stdout.includes(STEP_STATUS_MARKER)) {
+      return failureData(raw.stdout, raw.commandStderr, null, undefined);
+    }
+    const call = runContext(ctx, true);
+    const { steps, note } = recordRun(ctx, call, raw.stdout, [], false);
+    return { ...failureData(raw.stdout, raw.commandStderr, steps, call.runId), ...note };
+  },
+  runLocal: (ctx, sshConfigPath, transport, lock, report) =>
     optBool(ctx, 'dry-run', false)
-      ? planRecipe(resolveHostSteps(boundRecipeFromCtx(ctx, false), PLAN_RUN).recipe)
-      : runRuntimeRecipe(boundRecipeFromCtx(ctx, true), ctx, sshConfigPath, transport, lock),
+      ? planWithSkips(runContext(ctx, false))
+      : runDeploy(ctx, sshConfigPath, transport, lock, report ?? {}),
   ownDryRun: true,
   auditFields: (ctx) => stepFileHashes(ctx),
   plan: (ctx) => {
-    const recipe = resolveHostSteps(boundRecipeFromCtx(ctx, false), PLAN_RUN).recipe;
+    const { recipe: bound, resume } = runContext(ctx, false);
+    const recipe = resolveHostSteps(bound, PLAN_RUN).recipe;
     return {
-      remote_command: buildRunScript(recipe.steps, recipe.workdir, PLAN_RUN, recipe.pathChecks),
+      remote_command: buildRunScript(recipe.steps, recipe.workdir, PLAN_RUN, recipe.pathChecks, {
+        skip: resume.skip,
+        track: true,
+      }),
       undo: recipe.rollback
-        ? `sshepherd deploy rollback ${recipe.name} --yes runs the recipe's [rollback] block.`
-        : `The recipe declares no [rollback] block, so sshepherd has no undo for it; redeploy the previous version with its own recipe.`,
+        ? `sshepherd deploy rollback ${recipe.name} --yes restores the recorded snapshot, or runs the recipe's [rollback] block when there is none.`
+        : recipe.steps.some((step) => step.kind === 'snapshot-tag')
+          ? `sshepherd deploy rollback ${recipe.name} --yes restores the image the snapshot-tag step recorded.`
+          : `The recipe declares no [rollback] block and no snapshot-tag step, so sshepherd has no undo for it; redeploy the previous version with its own recipe.`,
     };
   },
+};
+
+// ---------------------------------------------------------------------------
+// deploy wait
+// ---------------------------------------------------------------------------
+
+const WAIT_RUN_EXIT = { stillRunning: 3, failed: 4, died: 5, missing: 6 };
+
+function detachedRun(ctx: OpContext): { recipe: string; entry: RunEntry; attempt: string } {
+  const runId = reqStr(ctx, 'run');
+  const { recipe, entry } = findRun(runId);
+  if (entry.detached === undefined) {
+    throw new OpError(
+      'VALIDATION_ERROR',
+      `run '${runId}' was not started with --detach; deploy run already returned its result`,
+    );
+  }
+  return { recipe, entry, attempt: entry.detached.attempt };
+}
+
+/** The alias and recipe `deploy wait --run <id>` runs against, read from the run state. */
+export function buildDeployWaitContext(args: Record<string, string | boolean>): OpContext {
+  const ctx = { alias: '', args };
+  const { recipe, entry } = detachedRun(ctx);
+  return { alias: entry.alias, args: { ...args, recipe } };
+}
+
+function waitBudgetSec(ctx: OpContext): number {
+  const raw = optStrOrNull(ctx, 'timeout');
+  if (raw === null) {
+    return DEPLOY_WAIT_DEFAULT_TIMEOUT_SEC;
+  }
+  const value = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isInteger(value) || value < WAIT_MIN_TIMEOUT_SEC || value > WAIT_MAX_TIMEOUT_SEC) {
+    throw new OpError(
+      'INVALID_ARGS',
+      `deploy wait: --timeout must be a whole number of seconds from ${WAIT_MIN_TIMEOUT_SEC} to ${WAIT_MAX_TIMEOUT_SEC}`,
+    );
+  }
+  return value;
+}
+
+const logSentinel = (attempt: string): string => `__SSHEPHERD_LOG_${attempt}__`;
+const errSentinel = (attempt: string): string => `__SSHEPHERD_ERR_${attempt}__`;
+
+/** Polls the detached run on the host until its log ends with the exit marker, its process is gone,
+ *  or the deadline; then prints its status markers and the end of its output and stderr. */
+function waitRunScript(ctx: OpContext): string {
+  const { entry, attempt } = detachedRun(ctx);
+  const file = `f=${runStateDir(entry.run_id)}"/detach-"${shq(attempt)}`;
+  const check = [
+    file,
+    `ended() { case "$(tail -n 1 "$f.log" 2>/dev/null)" in "${RUN_EXIT_MARKER} "*) return 0 ;; esac; return 1; }`,
+    // alive while the launched shell runs, or anything in the session `setsid` gave it does:
+    // `timeout` moves to a process group of its own, so the group is not enough
+    'alive() {',
+    '  p=$(cat "$f.pid" 2>/dev/null)',
+    '  [ -n "$p" ] || return 1',
+    `  if kill -0 "$p" 2>/dev/null && { [ ! -r "/proc/$p/cmdline" ] || tr '\\\\0' ' ' < "/proc/$p/cmdline" | grep -qF -- ${shq(`detach-${attempt}.sh`)}; }; then return 0; fi`,
+    `  cat /proc/[0-9]*/stat 2>/dev/null | awk -v s="$p" '{ sub(/^.*[)] /, ""); if ($4 == s && $1 != "Z") f = 1 } END { exit !f }'`,
+    '}',
+    'check() {',
+    '  if ended; then st=ended; return 0; fi',
+    '  if [ ! -f "$f.log" ]; then st=missing; return 0; fi',
+    '  if alive; then st=running; return 1; fi',
+    '  if ended; then st=ended; return 0; fi',
+    '  st=died; return 0',
+    '}',
+  ];
+  const loop = waitLoopScript(
+    check,
+    null,
+    (waitBudgetSec(ctx) - WAIT_REPLY_GRACE_SEC) * 1000,
+    DEPLOY_WAIT_POLL_INTERVAL_SEC,
+  );
+  const markers = `^(${STEP_STATUS_MARKER}|${STEP_FAILURE_MARKER}|${STEP_RESULT_MARKER}|${RUN_EXIT_MARKER}|${PATH_REFUSED_MARKER}) `;
+  const lines = [
+    `w=$(${loop}); r=$?`,
+    `printf '%s\\n' "$w"`,
+    file,
+    'if [ -f "$f.log" ]; then',
+    `  grep -a -E ${shq(markers)} "$f.log"`,
+    `  echo ${logSentinel(attempt)}`,
+    `  tail -c ${DEPLOY_LOG_TAIL_READ_BYTES} "$f.log"`,
+    `  printf '\\n%s\\n' ${errSentinel(attempt)}`,
+    `  tail -c ${DEPLOY_LOG_TAIL_READ_BYTES} "$f.err"`,
+    'fi',
+    `[ "$r" = 0 ] || exit ${WAIT_RUN_EXIT.stillRunning}`,
+    'case "$w" in',
+    `  *' missing') exit ${WAIT_RUN_EXIT.missing} ;;`,
+    `  *' died') exit ${WAIT_RUN_EXIT.died} ;;`,
+    'esac',
+    `[ "$(tail -n 1 "$f.log")" = "${RUN_EXIT_MARKER} 0" ] || exit ${WAIT_RUN_EXIT.failed}`,
+  ];
+  return shellJoin(['sh', '-c', lines.join('\n')]);
+}
+
+/** A byte-bounded tail starts mid-line; that fragment is dropped. */
+function wholeLines(tail: string): string {
+  return Buffer.byteLength(tail) < DEPLOY_LOG_TAIL_READ_BYTES
+    ? tail
+    : tail.slice(tail.indexOf('\n') + 1);
+}
+
+/** The detached run's reply as data, recording what it did in the run state. A host step's raw
+ *  `out=` reply is dropped: it is base64, which neither the scrubber nor column masking reads. */
+function readDetached(stdout: string, ctx: OpContext): Record<string, unknown> {
+  const { recipe, entry, attempt } = detachedRun(ctx);
+  const [head = '', rest = ''] = stdout.split(`${logSentinel(attempt)}\n`);
+  const [log = '', errors = ''] = rest.split(`\n${errSentinel(attempt)}\n`);
+  const waited = /^__WAIT__ (\S+) \d+ \d+ (\S*)$/m.exec(head);
+  const exit = new RegExp(`^${RUN_EXIT_MARKER} (\\d+)$`, 'm').exec(head);
+  const status =
+    exit !== null
+      ? exit[1] === '0'
+        ? 'ok'
+        : 'failed'
+      : waited?.[1] === 'timeout'
+        ? 'running'
+        : waited?.[2] === 'missing'
+          ? 'missing'
+          : 'died';
+  const results = readStepResults(head, entry.steps).results.map(
+    ({ out: _out, ...result }) => result as StepResult,
+  );
+  const marked = reportSteps(head, entry.steps);
+  const steps: StepReport[] = (
+    marked ??
+    entry.steps.map((step, index) => ({
+      index,
+      name: step.name,
+      kind: step.kind,
+      status: step.skip ? ('skipped' as const) : ('not_run' as const),
+      duration_ms: null,
+    }))
+  ).map((step) =>
+    status === 'died' && step.status === 'running' ? { ...step, status: 'unknown' } : step,
+  );
+  const note = persistRun(
+    recipe,
+    status === 'running' || status === 'missing'
+      ? null
+      : {
+          ...entry,
+          status: status === 'ok' ? 'ok' : status === 'failed' ? 'failed' : 'unknown',
+          steps: finishedSteps(entry.steps, marked),
+        },
+    snapshotRecords(entry.run_id, entry.alias, entry.steps, results),
+  );
+  const output = readStepResults(stripStepMarkers(wholeLines(log)), entry.steps)
+    .output.split('\n')
+    .filter(
+      (line) =>
+        !line.startsWith(`${RUN_EXIT_MARKER} `) && !line.startsWith(`${STEP_FAILURE_MARKER} `),
+    )
+    .join('\n')
+    .trim();
+  const failedStep = parseFailedStepMarker(head);
+  const refused = new RegExp(`^${PATH_REFUSED_MARKER} (\\S+) (.*)$`, 'm').exec(head);
+  const tail = status === 'ok' ? '' : tailStderr(wholeLines(errors));
+  return {
+    run_id: entry.run_id,
+    recipe,
+    status,
+    exit_code: exit === null ? null : Number(exit[1]),
+    steps,
+    results,
+    output,
+    ...(failedStep === undefined ? {} : { failed_step: failedStep }),
+    ...(refused === null ? {} : { path_refused: { param: refused[1], reason: refused[2] } }),
+    ...(tail === '' ? {} : { tail_stderr: tail }),
+    ...note,
+  };
+}
+
+function refineDetachedError(
+  _stderr: string,
+  error: ErrorInfo,
+  ctx: OpContext,
+): ErrorInfo | undefined {
+  const runId = reqStr(ctx, 'run');
+  const exit = error.remote_exit;
+  const base = (info: ErrorInfo): ErrorInfo => ({
+    ...info,
+    ...(exit === undefined ? {} : { remote_exit: exit }),
+  });
+  if (exit === WAIT_RUN_EXIT.stillRunning) {
+    return base({
+      ...describeError(
+        'COMMAND_TIMEOUT',
+        `run '${runId}' had not finished within ${waitBudgetSec(ctx) - WAIT_REPLY_GRACE_SEC} s; it is still running on the host`,
+        { hint: `Run sshepherd deploy wait --run ${runId} again; data.steps says where it is.` },
+      ),
+      retryable: true,
+    });
+  }
+  if (exit === WAIT_RUN_EXIT.failed) {
+    return base(
+      describeError('COMMAND_FAILED', `run '${runId}' failed`, {
+        hint: 'data.failed_step and data.tail_stderr say where and why; fix the cause, then deploy run with --from-step <name> --run <id>.',
+      }),
+    );
+  }
+  if (exit === WAIT_RUN_EXIT.died) {
+    return base(
+      describeError(
+        'COMMAND_FAILED',
+        `the host process of run '${runId}' is gone and wrote no exit status (killed, or the host restarted)`,
+        {
+          hint: 'data.steps says how far it got; check the host before running again. Its remote lock, if left behind, is reclaimed on its own once stale.',
+        },
+      ),
+    );
+  }
+  if (exit === WAIT_RUN_EXIT.missing) {
+    return base(
+      describeError('COMMAND_FAILED', `the host has no log for run '${runId}'`, {
+        hint: 'The run never started there, or its files under ~/.local/state/sshepherd/runs were removed.',
+      }),
+    );
+  }
+  return undefined;
+}
+
+const deployWait: OpSpec<Record<string, unknown>> = {
+  group: 'deploy',
+  name: 'wait',
+  summary:
+    'Block until a --detach run ends: every step with status and duration; a failed run adds failed_step and tail_stderr.',
+  args: [
+    arg('run', 'flag', true, 'The run_id deploy run --detach returned.'),
+    arg(
+      'timeout',
+      'flag',
+      false,
+      `Seconds for the whole call (${WAIT_MIN_TIMEOUT_SEC}-${WAIT_MAX_TIMEOUT_SEC}, default ${DEPLOY_WAIT_DEFAULT_TIMEOUT_SEC}); polling stops ${WAIT_REPLY_GRACE_SEC} s before it to report.`,
+    ),
+  ],
+  mutating: false,
+  exposes: 'content',
+  timeoutSec: DEPLOY_WAIT_DEFAULT_TIMEOUT_SEC,
+  truncateKeeps: 'tail',
+  maskEnvBlocks: true,
+  output: 'raw',
+  buildRemote: (ctx) => waitRunScript(ctx),
+  shape: (parsed, ctx) => readDetached(parsed as string, ctx),
+  shapeError: (raw: RawResult, ctx) =>
+    raw.stdout.includes('__WAIT__ ') ? readDetached(raw.stdout, ctx) : undefined,
+  refineError: refineDetachedError,
 };
 
 const deployStatus: OpSpec<ComposePsEntry[]> = {
@@ -740,22 +1295,116 @@ const deployStatus: OpSpec<ComposePsEntry[]> = {
       .filter((entry): entry is ComposePsEntry => entry !== null),
 };
 
-const deployRollback: OpSpec<{ output: string }> = {
+const ROLLBACK_MARKER = '__SSHEPHERD_ROLLBACK__';
+
+/** Restores every snapshot of one run: all tags checked first, then each reference is pointed back
+ *  at its recorded image, its services recreated, and each container's image id compared with the
+ *  record, so a rollback that did not land on the old image fails. */
+function snapshotRollbackScript(recipe: Recipe, records: SnapshotRecord[]): string {
+  const declared = recipe.steps.flatMap((step) => (step.kind === 'recreate' ? step.services : []));
+  const checks: string[] = [`cd ${shq(recipe.workdir)} || exit 1`];
+  const restores: string[] = [];
+  records.forEach((record, index) => {
+    const isReference = record.image.includes(':') || record.image.includes('/');
+    const ref = record.ref ?? (isReference ? record.image : null);
+    if (ref === null) {
+      throw new OpError(
+        'VALIDATION_ERROR',
+        `the snapshot of step '${record.step}' (run '${record.run_id}') records no image reference to restore; nothing ran`,
+        { hint: `Restore it by hand from the tag ${record.tag}, or use a newer run's snapshot.` },
+      );
+    }
+    checks.push(
+      `[ "$(docker image inspect --format '{{.Id}}' ${shq(record.tag)})" = ${shq(record.image_id)} ] || { echo rollback-snapshot-image-missing ${shq(record.tag)} >&2; exit 1; }`,
+    );
+    if (isReference) {
+      checks.push(
+        `v${index}=$(for c in $(docker compose ps -aq); do [ "$(docker inspect --format '{{.Config.Image}}' "$c")" = ${shq(ref)} ] && docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$c"; done | sort -u)`,
+        ...(declared.length === 0
+          ? []
+          : [`[ -n "$v${index}" ] || v${index}=${shq([...new Set(declared)].join(' '))}`]),
+        `[ -n "$v${index}" ] || { echo rollback-no-service-uses ${shq(ref)} >&2; exit 1; }`,
+      );
+    } else {
+      checks.push(`v${index}=${shq(record.image)}`);
+    }
+    restores.push(
+      `old=$(docker image inspect --format '{{.Id}}' ${shq(ref)} 2>/dev/null) || old=none`,
+      `docker tag ${shq(record.image_id)} ${shq(ref)} || exit 1`,
+      `docker compose up -d --no-deps --force-recreate $v${index} || exit 1`,
+      `for s in $v${index}; do`,
+      '  ids=$(docker compose ps -aq "$s") || exit 1',
+      '  [ -n "$ids" ] || { echo "rollback-no-container $s" >&2; exit 1; }',
+      '  for c in $ids; do',
+      `    now=$(docker inspect --format '{{.Image}}' "$c") || exit 1`,
+      `    [ "$now" = ${shq(record.image_id)} ] || { echo "rollback-image-mismatch: service $s runs $now, not the snapshot; compose may name another image than "${shq(ref)} >&2; exit 1; }`,
+      '  done',
+      `  echo "${ROLLBACK_MARKER} $s ${record.image_id} $old "${shq(ref)}`,
+      'done',
+    );
+  });
+  return shellJoin(['sh', '-c', [...checks, ...restores].join('\n')]);
+}
+
+/** Recorded snapshots first (the exact image the run replaced); the recipe's `[rollback]` block
+ *  when the alias has none. */
+function rollbackCommand(ctx: OpContext): { command: string; records: SnapshotRecord[] } {
+  const recipe = loadRecipeFromCtx(ctx);
+  const records = rollbackSnapshots(recipe.name, ctx.alias, optStrOrNull(ctx, 'run'));
+  return {
+    command:
+      records.length === 0 ? buildRollbackCommand(recipe) : snapshotRollbackScript(recipe, records),
+    records,
+  };
+}
+
+const deployRollback: OpSpec<Record<string, unknown>> = {
   group: 'deploy',
   name: 'rollback',
-  summary: 'Roll back using the recipe [rollback] block — refuses when the recipe declares none.',
-  args: [arg('recipe', 'positional', true, 'Recipe name.'), DRY_RUN_ARG, ALIAS_ARG],
+  summary:
+    'Restore the images the last snapshot-tag run recorded; without a snapshot, run the recipe [rollback] block, else refuse.',
+  args: [
+    arg('recipe', 'positional', true, 'Recipe name.'),
+    arg(
+      'run',
+      'flag',
+      false,
+      'Restore the snapshot of this run_id (default: the newest run that recorded one).',
+    ),
+    DRY_RUN_ARG,
+    ALIAS_ARG,
+  ],
   mutating: true,
   exposes: 'content',
   timeoutSec: DEPLOY_TIMEOUT_SEC,
   truncateKeeps: 'tail',
   maskEnvBlocks: true,
   output: 'raw',
-  buildRemote: (ctx) => buildRollbackCommand(loadRecipeFromCtx(ctx)),
-  shape: (parsed) => ({ output: (parsed as string).trim() }),
+  buildRemote: (ctx) => rollbackCommand(ctx).command,
+  shape: (parsed, ctx) => {
+    const lines = (parsed as string).split('\n');
+    const restored = lines
+      .filter((line) => line.startsWith(`${ROLLBACK_MARKER} `))
+      .map((line) => {
+        const [, service, image_id, replaced, ref] = line.split(' ');
+        return {
+          service,
+          image_id,
+          replaced_image_id: replaced === 'none' ? null : replaced,
+          ref,
+        };
+      });
+    const output = lines
+      .filter((line) => !line.startsWith(`${ROLLBACK_MARKER} `))
+      .join('\n')
+      .trim();
+    return restored.length === 0
+      ? { output }
+      : { output, run_id: rollbackCommand(ctx).records[0]?.run_id, restored };
+  },
   plan: (ctx) => ({
-    remote_command: buildRollbackCommand(loadRecipeFromCtx(ctx)),
-    undo: `sshepherd deploy run ${reqStr(ctx, 'recipe')} --yes deploys the recipe forward again.`,
+    remote_command: rollbackCommand(ctx).command,
+    undo: `sshepherd deploy run ${reqStr(ctx, 'recipe')} --yes deploys the recipe forward again; a replaced image stays on the host under its id.`,
   }),
 };
 
@@ -785,7 +1434,19 @@ const deployLogs: OpSpec<{ output: string }> = {
   shape: (parsed) => ({ output: parsed as string }),
 };
 
-const deployMigrate: OpSpec<{ output: string }> = {
+/** `deploy migrate` runs a subset of the recipe, so its steps are numbered within that subset. */
+function migrateReport(stdout: string, ctx: OpContext): StepReport[] | null {
+  if (!stdout.includes(STEP_STATUS_MARKER)) {
+    return null;
+  }
+  const migrations = boundRecipeFromCtx(ctx, true).steps.filter((step) => step.kind === 'migrate');
+  return reportSteps(
+    stdout,
+    pendingSteps(migrations, { runId: null, skip: new Set(), prior: null }),
+  );
+}
+
+const deployMigrate: OpSpec<Record<string, unknown>> = {
   group: 'deploy',
   name: 'migrate',
   summary: 'Run only the migrate-kind steps of a recipe, in resolved order.',
@@ -799,22 +1460,32 @@ const deployMigrate: OpSpec<{ output: string }> = {
   buildRemote: (ctx) => {
     const recipe = boundRecipeFromCtx(ctx, true);
     assertPinnedFiles(recipe);
-    return buildMigrateScript(recipe.steps, recipe.workdir, recipe.pathChecks);
+    return buildMigrateScript(recipe.steps, recipe.workdir, recipe.pathChecks, { track: true });
   },
   plan: (ctx) => {
     const recipe = boundRecipeFromCtx(ctx, false);
     return {
-      remote_command: buildMigrateScript(recipe.steps, recipe.workdir, recipe.pathChecks),
+      remote_command: buildMigrateScript(recipe.steps, recipe.workdir, recipe.pathChecks, {
+        track: true,
+      }),
       undo: "sshepherd never reverses a migration; the application's own down migration (or a db backup taken first with sshepherd db backup) is the way back.",
     };
   },
-  shape: (parsed) => ({ output: (parsed as string).trim() }),
-  shapeError: shapeDeployError,
+  shape: (parsed, ctx) => {
+    const steps = migrateReport(parsed as string, ctx);
+    return {
+      output: stripStepMarkers(parsed as string).trim(),
+      ...(steps === null ? {} : { steps }),
+    };
+  },
+  shapeError: (raw, ctx) =>
+    failureData(raw.stdout, raw.commandStderr, migrateReport(raw.stdout, ctx), undefined),
   auditFields: (ctx) => stepFileHashes(ctx),
 };
 
 export const deployOps = [
   deployRun,
+  deployWait,
   deployStatus,
   deployRollback,
   deployLogs,

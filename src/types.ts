@@ -1,3 +1,4 @@
+import type { ConnectionIdentity } from './scrub.ts';
 import type { TransportDeps } from './transport.ts';
 
 /**
@@ -221,6 +222,18 @@ export interface RemoteLockHandle {
 export interface OpContext {
   alias: string;
   args: Record<string, string | boolean>;
+  /** Set by `executeOp` for a mutating op: this run's id (its lock record and audit row). */
+  runId?: string;
+}
+
+/** What a `runLocal` that ran something on the host hands back for the envelope: the alias's
+ *  identity for the scrubber, the command's stderr for `error.stderr_tail`, and `data` for a
+ *  failure. */
+export interface RemoteReport {
+  identity?: ConnectionIdentity;
+  commandStderr?: string;
+  /** The envelope's `data` beside a failed run's error (`deploy run`: the steps and which failed). */
+  failureData?: Record<string, unknown>;
 }
 
 export interface ArgSpec {
@@ -316,6 +329,7 @@ export interface OpSpec<T = unknown> {
     sshConfigPath: string,
     transport?: TransportDeps,
     lock?: RemoteLockHandle,
+    report?: RemoteReport,
   ) => T | Promise<T>;
   /** Required on every mutating op (the registry contract test holds it): what `--dry-run` reports
    *  instead of running. */

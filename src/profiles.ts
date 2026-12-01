@@ -76,6 +76,7 @@ export const OP_PROFILES: Record<string, Profile> = {
   'db backup': 'deploy',
   'db backup-verify': 'deploy',
   'deploy run': 'deploy',
+  'deploy wait': 'read',
   'deploy status': 'read',
   'deploy rollback': 'deploy',
   'deploy logs': 'read',

@@ -496,3 +496,27 @@ export const FILES_SYNC_MAX_LISTED_PATHS = 500;
 /** `git pull`'s ssh budget: a fetch over a slow link plus the fast-forward checkout; 120 s, as a
  *  pull that has not finished by then is waiting on a network that is not coming back. */
 export const GIT_PULL_TIMEOUT_SEC = 120;
+
+// -- deploy lifecycle (detach, wait, run state) -----------------------------------------------
+
+/** Seconds a `deploy run --detach` may run on the host before `timeout` stops it: the longest any
+ *  op may hold the remote lock, which the detached run holds until it ends. */
+export const DEPLOY_DETACH_MAX_SEC = MAX_TIMEOUT_SEC;
+/** Seconds the launching call waits for the detached run to take the lock and begin its first
+ *  step, so a held lock is answered by the launch itself. */
+export const DEPLOY_DETACH_START_WAIT_SEC = 10;
+/** ssh budget of the `--detach` launch: the start wait above plus writing the run script. */
+export const DEPLOY_DETACH_LAUNCH_TIMEOUT_SEC = 30;
+/** `deploy wait` without `--timeout`: ten minutes covers an image build and recreate. */
+export const DEPLOY_WAIT_DEFAULT_TIMEOUT_SEC = 600;
+/** Seconds between two `deploy wait` checks of the exit marker. */
+export const DEPLOY_WAIT_POLL_INTERVAL_SEC = 2;
+/** Bytes `deploy wait` reads from the end of each of the detached run's output and error logs. */
+export const DEPLOY_LOG_TAIL_READ_BYTES = 65_536;
+/** `data.tail_stderr`: the last lines of a failed run's stderr, as `error.stderr_tail` keeps. */
+export const DEPLOY_TAIL_STDERR_MAX_LINES = 20;
+export const DEPLOY_TAIL_STDERR_MAX_BYTES = 2_048;
+/** Milliseconds a run waits for the local run-state lock (its holder rewrites one small file)
+ *  before writing anyway, and the age at which a lock left by a killed process is broken. */
+export const RUNS_STATE_LOCK_WAIT_MS = 2_000;
+export const RUNS_STATE_LOCK_STALE_MS = 10_000;

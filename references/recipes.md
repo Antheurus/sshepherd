@@ -109,9 +109,10 @@ tag = "v1.2.2"                    # required for "previous-tag"
 # file = "docker-compose.prev.yml"  # required for "compose-file" instead
 ```
 
-`deploy rollback` **refuses outright** when a recipe declares no `[rollback]` block —
-`buildRollbackCommand` throws rather than inferring anything. This is deliberate: a
-guessed rollback on a production deploy is worse than no rollback command at all.
+`deploy rollback` first restores the images a `snapshot-tag` step recorded (format 2, see
+`recipes-v2.md`). With no record for the alias it runs this block, and with no block either it
+**refuses** (`VALIDATION_ERROR`): a guessed rollback on a production deploy is worse than no
+rollback command at all.
 
 - `previous-tag` runs `cd <workdir> && IMAGE_TAG=<tag> docker compose up -d`.
 - `compose-file` runs `cd <workdir> && docker compose -f <file> up -d`.
@@ -155,6 +156,12 @@ carries:
 ```json
 { "failed_step": { "index": 2, "kind": "migrate", "name": "migrate" } }
 ```
+
+Beside it: `steps[]` (every step's `status` and `duration_ms`), `run_id` on `deploy run`, and
+`tail_stderr` (the last 20 lines / 2 KiB of stderr, scrubbed). Resume with `--from-step`, run with
+`--detach` and read with `deploy wait`: `recipes-v2.md` ("Run lifecycle"), which applies to format 1
+too except the snapshot steps. A step may set `idempotent = true` so `--from-step` can skip it
+without a record that it succeeded.
 
 Never guess which step broke from the raw combined output alone — read `data.failed_step`
 first.
