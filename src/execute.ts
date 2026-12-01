@@ -52,6 +52,7 @@ import {
   type OpSpec,
   type OutputMode,
   Premasked,
+  type RemoteReport,
 } from './types.ts';
 
 /** `op.timeoutSec` is the per-op default; the CLI's global `--timeout` arrives as
@@ -403,7 +404,14 @@ export async function executeOp(
       outputTruncated: cutAtTransport = false,
       premasked = 0,
       identity: scrubOptions.identity,
-    } = await runOp(op, ctx, deps, command, { requiresConfirm, dryRun, lock }, startedAtMs));
+    } = await runOp(
+      op,
+      runId === undefined ? ctx : { ...ctx, runId },
+      deps,
+      command,
+      { requiresConfirm, dryRun, lock },
+      startedAtMs,
+    ));
     if (dryRun && outcome === 'ok') {
       outcome = 'dry-run';
     }
@@ -554,12 +562,18 @@ async function runOp(
       );
     }
     const sshConfigPath = deps.sshConfigPath ?? defaultSshConfigPath();
+    const report: RemoteReport = {};
+    const remote = (): Pick<OpResult, 'identity' | 'commandStderr'> => ({
+      identity: report.identity,
+      commandStderr: op.exposeStderr === false ? '' : (report.commandStderr ?? ''),
+    });
     try {
-      const data = await op.runLocal(ctx, sshConfigPath, deps.transport, mode.lock);
-      return finish(data, null, 'ok');
+      const data = await op.runLocal(ctx, sshConfigPath, deps.transport, mode.lock, report);
+      return { ...finish(data, null, 'ok'), identity: report.identity };
     } catch (err) {
       if (err instanceof OpError) {
-        return finish(null, opErrorInfo(err), err.code === 'LOCK_HELD' ? 'refused' : 'error');
+        const outcome = err.code === 'LOCK_HELD' ? 'refused' : 'error';
+        return { ...finish(report.failureData ?? null, opErrorInfo(err), outcome), ...remote() };
       }
       throw err;
     }

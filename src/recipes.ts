@@ -4,6 +4,8 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   DB_EXEC_MAX_SQL_BYTES,
   DB_QUERY_MAX_ROWS,
+  DEPLOY_BUILD_LOG_HEAD_BYTES,
+  DEPLOY_BUILD_LOG_TAIL_BYTES,
   DEPLOY_TIMEOUT_SEC,
   HTTP_CONNECT_TIMEOUT_SEC,
   RECIPE_HTTP_PROBE_TIMEOUT_SEC,
@@ -20,6 +22,7 @@ import {
   WAIT_POLL_INTERVAL_SEC,
 } from './limits.ts';
 import { shellJoin, shq } from './quote.ts';
+import { STEP_STATUS_MARKER } from './runs.ts';
 import {
   hasControlChar,
   ownerWalkHelpers,
@@ -198,7 +201,7 @@ export interface EnvCheckStep extends HostExecutorStep {
   file: string;
 }
 
-export type RecipeStep =
+export type RecipeStep = { idempotent?: boolean } & (
   | ShellStep
   | ComposeStep
   | MigrateStep
@@ -213,7 +216,8 @@ export type RecipeStep =
   | SqlStep
   | HttpStep
   | WaitUntilStep
-  | EnvCheckStep;
+  | EnvCheckStep
+);
 
 export type HostStep = SqlStep | HttpStep | WaitUntilStep | EnvCheckStep;
 
@@ -291,6 +295,8 @@ export interface PlanStep {
   source?: { path: string; sha256: string; size_bytes: number };
   /** A step whose `run` came from a `script` file. */
   script?: { path: string; sha256: string };
+  /** A `--from-step` plan: this step would not run. */
+  skipped?: true;
 }
 
 export interface DeployPlan {
@@ -790,7 +796,21 @@ function readNewKind(
   }
 }
 
+/** Any step may set `idempotent = true`: `--from-step` may then skip it without a record that it
+ *  succeeded. */
 function readStep(raw: unknown, ctx: StepReadContext): RecipeStep {
+  const step = readStepKind(raw, ctx);
+  const { idempotent } = raw as { idempotent?: unknown };
+  if (idempotent === undefined) {
+    return step;
+  }
+  if (typeof idempotent !== 'boolean') {
+    throw new Error(`step '${step.name}': 'idempotent' must be true or false`);
+  }
+  return { ...step, idempotent };
+}
+
+function readStepKind(raw: unknown, ctx: StepReadContext): RecipeStep {
   if (typeof raw !== 'object' || raw === null) {
     throw new Error('recipe step is not a table');
   }
@@ -1144,7 +1164,7 @@ function runtimeStepScript(
       lines.push(
         `${IMAGE_REPO_LINE}; t="$r:"${shq(`pre-${run.runId}`)}`,
         'docker tag "$id" "$t" || exit 1',
-        `echo "${result} image_id=$id tag=$t"`,
+        `echo "${result} image_id=$id tag=$t ref=$i"`,
       );
       break;
     }
@@ -1155,7 +1175,7 @@ function runtimeStepScript(
         'mkdir -p -- "$L" || exit 1',
         `l="$L/step-${index}.build.log"`,
         'if command -v setsid >/dev/null 2>&1; then s=setsid; else s=; fi',
-        `$s nohup sh -c 'docker compose build "$@"; echo "${BUILD_EXIT_MARKER} $?"' sshepherd-build ${step.services.map(shq).join(' ')} > "$l" 2>&1 < /dev/null &`,
+        `$s nohup sh -c '${cappedBuild()}' sshepherd-build ${step.services.map(shq).join(' ')} > "$l" 2>&1 < /dev/null &`,
         `echo "${result} pid=$! log=$l"`,
       ];
       break;
@@ -1165,6 +1185,13 @@ function runtimeStepScript(
     }
   }
   return `(\n${lines.join('\n')}\n)`;
+}
+
+/** The detached build with its log capped: the head, then the tail, of everything compose prints,
+ *  and the exit marker with compose's own status (carried on fd 4 past the pipe). */
+function cappedBuild(): string {
+  const keep = `{ head -c ${DEPLOY_BUILD_LOG_HEAD_BYTES}; tail -c ${DEPLOY_BUILD_LOG_TAIL_BYTES}; }`;
+  return `exec 3>&1; c=$( { { docker compose build "$@" 2>&1 3>&- 4>&-; echo $? >&4; } | ${keep} >&3 4>&-; } 4>&1 ); echo "${BUILD_EXIT_MARKER} $c"`;
 }
 
 /** The unwrapped shell fragment for one step — combined with `&&` for a multi-step script. */
@@ -1257,10 +1284,31 @@ export const STEP_FAILURE_MARKER = '__SSHEPHERD_STEP_FAILED__';
  * declared index/kind/name) and passed to `echo` as a single `shq`-quoted argument, so
  * a step name containing shell metacharacters cannot break out of the wrapper.
  */
-function wrapStepScript(inner: string, index: number, kind: string, name: string): string {
+function wrapStepScript(
+  inner: string,
+  index: number,
+  kind: string,
+  name: string,
+  track: boolean,
+): string {
   const marker = `${STEP_FAILURE_MARKER} ${index} ${kind} ${name}`;
-  return `{ ${inner} ; } || { echo ${shq(marker)}; exit 1; }`;
+  // these two poll in a loop that ends in `exit 0`, which would end the whole run there
+  const body = kind === 'healthcheck' || kind === 'http-probe' ? `( ${inner} )` : inner;
+  if (!track) {
+    return `{ ${body} ; } || { echo ${shq(marker)}; exit 1; }`;
+  }
+  return `{ _sshf=${shq(marker)}; _sshm ${index} begin; { ${body} ; } && _sshm ${index} ok; } || { _sshm ${index} fail; echo ${shq(marker)}; exit 1; }`;
 }
+
+/** `_sshm <index> <event>`: one status marker on a line of its own, with the host's clock in ms.
+ *  `_sshx` runs on exit: a step that ended the shell itself (`exit`, `set -e`) skipped its wrapper,
+ *  so it is marked here, as failed with the usual failure marker unless it exited 0. */
+const STEP_STATUS_FUNCTION = [
+  `_sshm() { case $2 in begin) _sshi=$1 ;; *) _sshi= ;; esac; printf '\\n%s %s %s %s\\n' ${STEP_STATUS_MARKER} "$1" "$2" "$(awk '{printf "%d",$1*1000}' /proc/uptime 2>/dev/null || echo $(($(date +%s)*1000)))"; }`,
+  '_sshx() { _c=$?; [ -n "$_sshi" ] || return 0; if [ "$_c" = 0 ]; then _sshm "$_sshi" ok; else _sshm "$_sshi" fail; echo "$_sshf"; fi; }',
+  '_sshi=',
+  '',
+].join('; ');
 
 export interface FailedStep {
   index: number;
@@ -1282,27 +1330,55 @@ export function parseFailedStepMarker(stdout: string): FailedStep | undefined {
   return { index: Number(match[1]), kind: match[2] as string, name: match[3] as string };
 }
 
+export interface RunScriptOptions {
+  skip?: ReadonlySet<number>;
+  track?: boolean;
+}
+
 /** One ssh round trip for the whole recipe: every step wrapped + joined with `&&` so the
- *  first failure stops the rest and echoes a `STEP_FAILURE_MARKER` line identifying itself. */
+ *  first failure stops the rest and echoes a `STEP_FAILURE_MARKER` line identifying itself.
+ *  Steps in `skip` are left out; the others keep their index in the recipe. With `track`, each
+ *  step also prints its status markers. */
 export function buildRunScript(
   steps: RecipeStep[],
   workdir: string,
   run: RunInfo = PLAN_RUN,
   pathChecks: PathCheck[] = [],
+  { skip = new Set<number>(), track = false }: RunScriptOptions = {},
 ): string {
   const combined = steps
-    .map((step, index) =>
-      wrapStepScript(buildStepInnerScript(step, workdir, index, run), index, step.kind, step.name),
+    .flatMap((step, index) =>
+      skip.has(index)
+        ? []
+        : [
+            wrapStepScript(
+              buildStepInnerScript(step, workdir, index, run),
+              index,
+              step.kind,
+              step.name,
+              track,
+            ),
+          ],
     )
     .join(' && ');
-  const staged = steps.some((step) => step.kind === 'upload' || step.kind === 'image-load');
-  const cleanup = staged ? `trap ${shq(`rm -rf -- ${shq(run.stage)}`)} EXIT; ` : '';
+  const staged = steps.some(
+    (step, index) => !skip.has(index) && (step.kind === 'upload' || step.kind === 'image-load'),
+  );
+  const onExit = [
+    ...(track ? ['_sshx'] : []),
+    ...(staged ? [`rm -rf -- ${shq(run.stage)}`] : []),
+  ].join('; ');
+  const cleanup = onExit === '' ? '' : `trap ${shq(onExit)} EXIT; `;
   const checks =
     pathChecks.length === 0
       ? ''
       : `${pathCheckScript(workdir, pathChecks)}
 `;
-  return shellJoin(['sh', '-c', `${cleanup}${checks}${combined}`]);
+  return shellJoin([
+    'sh',
+    '-c',
+    `${track ? STEP_STATUS_FUNCTION : ''}${cleanup}${checks}${combined}`,
+  ]);
 }
 
 /** One `--dry-run` plan step's file fields: what is sent, by sha256 and size. */
@@ -1356,19 +1432,24 @@ export function buildMigrateScript(
   steps: RecipeStep[],
   workdir: string,
   pathChecks: PathCheck[] = [],
+  options: RunScriptOptions = {},
 ): string {
   const migrateSteps = steps.filter((step): step is MigrateStep => step.kind === 'migrate');
   if (migrateSteps.length === 0) {
     throw new Error('recipe has no migrate steps');
   }
-  return buildRunScript(migrateSteps, workdir, PLAN_RUN, pathChecks);
+  return buildRunScript(migrateSteps, workdir, PLAN_RUN, pathChecks, options);
 }
 
 /** Refuses when the recipe declares no `[rollback]` block — never infers a rollback. */
 export function buildRollbackCommand(recipe: Recipe): string {
   if (!recipe.rollback) {
-    throw new Error(
-      `recipe '${recipe.name}' declares no [rollback] block — refusing to guess a rollback`,
+    throw new OpError(
+      'VALIDATION_ERROR',
+      `recipe '${recipe.name}' declares no [rollback] block — refusing to guess a rollback; no snapshot is recorded for it on this alias either`,
+      {
+        hint: 'Add a snapshot-tag step before the step that replaces the image, or a [rollback] block.',
+      },
     );
   }
   const cd = cdPrefix(recipe.workdir);

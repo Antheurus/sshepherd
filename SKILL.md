@@ -159,7 +159,7 @@ Exit codes: `0` success, `1` the op ran and failed (transport/command error, or 
 `CONFIRMATION_REQUIRED`), `2` a usage error (unknown group/action, missing required
 argument — no ssh connection was attempted).
 
-## Quick reference — 18 registry-driven groups (84 ops) + 1 `setup` group (7 sub-groups, 16 actions)
+## Quick reference — 18 registry-driven groups (87 ops) + 1 `setup` group (7 sub-groups, 16 actions)
 
 ```bash
 # hosts
@@ -248,11 +248,17 @@ sshepherd db backup-verify prod                        # restore into a throwawa
 
 # deploy
 sshepherd deploy run demo --dry-run
-sshepherd deploy run demo --yes
+sshepherd deploy run demo --yes                            # data adds run_id + steps[] {name, status, duration_ms}
+sshepherd deploy run demo --detach --yes                   # returns {run_id} at once; the host stops it after 3600 s; its logs keep the first 1 MiB + last 4 MiB
+sshepherd deploy wait --run <run_id> --timeout 600         # final steps[]; failure adds failed_step + tail_stderr
+sshepherd deploy run demo --from-step up --run <run_id> --yes   # continue a run; earlier steps must be ok in it or idempotent
 sshepherd deploy status demo
-sshepherd deploy rollback demo --yes
+sshepherd deploy rollback demo --yes                       # recorded snapshot first, else the [rollback] block
 sshepherd deploy logs demo --tail 100
 sshepherd deploy migrate demo --yes
+sshepherd deploy list --stale                              # run_count, last_run per recipe; stale = no run and no edit in 60d
+sshepherd deploy gc --older-than 60d                       # dry run: what would move to recipes/.archive/
+sshepherd deploy gc --alias web-01 --yes                   # archive (never delete) + remove that host's old run directories
 
 # security
 sshepherd security harden web-01 --yes
@@ -356,8 +362,10 @@ sshepherd setup ssh-alias adopt-env ./my-project --yes                 # SSH_* /
    general-purpose interpreter (directly, versioned, or behind `env`/`sudo`/`timeout`/...) is
    refused unless the human set `allow_shell = true`. `plain ssh <alias>` remains the
    intentional human break-glass for one-off exploration.
-4. **`deploy rollback` refuses without a `[rollback]` block.** A recipe that doesn't
-   declare one has no inferred rollback — sshepherd never guesses.
+4. **`deploy rollback` never guesses.** It restores the images a `snapshot-tag` step recorded
+   (newest run on that alias, or `--run <id>`) and fails unless the recreated containers run
+   exactly those image ids; with no record it runs the recipe's `[rollback]` block, and with
+   neither it refuses. Records live on the machine that ran the deploy.
 5. **`config put` backs up before writing, always.** The existing file is copied to
    `<path>.bak-<UTC-timestamp>` in the same remote round trip, before the overwrite.
    `config put` also refuses any path not declared on that alias's allowlist
@@ -495,6 +503,7 @@ sshepherd setup ssh-alias adopt-env ./my-project --yes                 # SSH_* /
 | `DRY_RUN_UNSUPPORTED` | `--dry-run` was given to a command with no plan to preview; nothing ran (`--dry-run` never executes); exit `2` |
 | `CONFIRMATION_REQUIRED` | a mutating op ran without `--yes` — refused before any ssh call |
 | `LOCK_HELD` | another sshepherd run holds the alias's remote lock (it is changing that host right now); nothing ran; `error.data.holder_run_id` names it; retryable once it is done |
+| `RUN_STATE_CORRUPT` | this machine's run state for a recipe (`runs/<recipe>.json` in the state directory) cannot be read; `deploy run`/`wait`/`rollback`/`list`/`gc` refuse and leave the file untouched, so no history is lost and no rollback takes another route. The message names the recipe, `error.hint` the file: restore it, or move it aside to start that history over |
 | `PROFILE_DENIED` | the op needs a higher `SSHEPHERD_PROFILE` than the caller holds (or a target's `max_profile` caps it, or the profile value is unknown) — refused before any ssh call |
 
 Every failure is a JSON envelope whose `error` carries `hint` (what to do), `retryable` (whether the
@@ -503,5 +512,5 @@ same command can succeed on a re-run) and, when one exists, `next` (an exact com
 
 Exit codes: `0` on `ok: true`; `1` when the run failed (`COMMAND_FAILED`, a timeout, a transport
 or internal error, `AUDIT_WRITE_FAILED`); `2` when the command line or its config was wrong (`INVALID_ARGS`,
-`PARSE_ERROR`, `UNKNOWN_SUBGROUP`, `VALIDATION_ERROR`, `CONFIG_PARSE_ERROR`, `UNKNOWN_ALIAS`, `CONFIRMATION_REQUIRED`, `PROFILE_DENIED`, `HOST_KEY_FINGERPRINT_MISMATCH`, `KNOWN_HOSTS_UNWRITABLE`) —
+`PARSE_ERROR`, `UNKNOWN_SUBGROUP`, `VALIDATION_ERROR`, `CONFIG_PARSE_ERROR`, `UNKNOWN_ALIAS`, `CONFIRMATION_REQUIRED`, `PROFILE_DENIED`, `HOST_KEY_FINGERPRINT_MISMATCH`, `KNOWN_HOSTS_UNWRITABLE`, `RUN_STATE_CORRUPT`) —
 no ssh command is ever run for an exit-`2` other than the alias check behind `UNKNOWN_ALIAS`.

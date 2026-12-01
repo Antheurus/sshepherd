@@ -12,6 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
+import { buildDeployWaitContext } from '../ops/deploy.ts';
 import { buildDeployOpContext } from '../recipes.ts';
 import { executeOp, listOps } from '../registry.ts';
 import * as scrubModule from '../scrub.ts';
@@ -240,6 +241,10 @@ function explicitDrives(alias: string): Record<string, Record<string, string | b
     'env keys': [{ container: CANARY_CONTAINER }, ...CANARY_FILES.map((path) => ({ path }))],
     'env diff': CANARY_FILES.map((path) => ({ path, against: referenceEnvPath })),
     'hosts trust': [{ 'dry-run': true }],
+    'deploy list': [{}],
+    'deploy gc': [{ 'dry-run': true }, {}],
+    // each is started with `deploy run --detach` by `drive`, which swaps the recipe for its run id
+    'deploy wait': [{ recipe: 'canary-ok' }, { recipe: 'canary-fail' }],
     'files head': ranged,
     'files tail': ranged,
     'files cat': ranged,
@@ -649,11 +654,35 @@ function contextFor(op: OpSpec, alias: string, args: Record<string, string | boo
   if (op.group === 'db') {
     return buildDbOpContext(typeof args.target === 'string' ? args.target : alias, args);
   }
+  // they name no recipe: `gc --alias` runs on the host, over the test preload's empty recipes dir
+  if (op.group === 'deploy' && (op.name === 'list' || op.name === 'gc')) {
+    return { alias, args };
+  }
   if (op.group === 'deploy') {
     process.env.SSHEPHERD_RECIPE_PATH = join(scratch, `${String(args.recipe)}.${alias}.toml`);
     return buildDeployOpContext(String(args.recipe), args);
   }
   return { alias, args };
+}
+
+/** Starts `recipe` detached on the fixture and returns the context `deploy wait` reads it with. */
+async function detachedContext(
+  alias: string,
+  recipe: string,
+  auditLogPath: string,
+): Promise<OpContext> {
+  const run = listOps().find((op) => op.group === 'deploy' && op.name === 'run') as OpSpec;
+  const launched = await executeOp(run, contextFor(run, alias, { recipe, detach: true }), {
+    transport: { runner: recordingRunner, sshConfigPath: sshConfig },
+    sshConfigPath: sshConfig,
+    yes: true,
+    auditLogPath,
+  });
+  const data = launched.data as { run_id: string } | null;
+  if (data === null) {
+    throw new Error(`canary: ${recipe} did not detach: ${launched.error?.message}`);
+  }
+  return buildDeployWaitContext({ run: data.run_id, timeout: '60' });
 }
 
 interface DriveResult {
@@ -749,7 +778,10 @@ async function drive(
 ): Promise<DriveResult> {
   const auditLogPath = join(scratch, `audit-${alias}-${index}.jsonl`);
   rawSeen = '';
-  const ctx = contextFor(op, alias, entry.args);
+  const ctx =
+    `${op.group} ${op.name}` === 'deploy wait'
+      ? await detachedContext(alias, String(entry.args.recipe), auditLogPath)
+      : contextFor(op, alias, entry.args);
   const envelope = await executeOp(op, ctx, {
     transport: { runner: recordingRunner, sshConfigPath: sshConfig },
     sshConfigPath: sshConfig,

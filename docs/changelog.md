@@ -14,6 +14,33 @@
 - Action required: to rehearse SQL with a rollback, use `db exec ... --rollback --yes` (was `--dry-run`). `--dry-run` now only shows the planned command.
 - Action required: to see a host's key fingerprints, use `hosts fingerprints <alias>` (was `hosts trust <alias> --dry-run`).
 
+## v0.4.0-rc.27 — `deploy gc` says what it moved when it cannot finish
+
+- If `deploy gc --yes` cannot move a recipe (no write permission, full disk, `.archive/` unusable), it now stops with a clear error naming the recipe and the recipes folder, instead of reporting an internal bug. The result lists the recipes already moved and the one that failed; fix the cause and run it again.
+- The same applies when old run records cannot be trimmed: you still see which recipes were moved.
+
+## v0.4.0-rc.26 — See which recipes you still use, and put the rest away
+
+- `deploy list` shows every recipe with how many times it ran and when it last did; `deploy list --stale` shows the ones with no run and no edit in 60 days. Run history starts with 0.4.0, so at first every recipe reads as never run and age is judged by the file's last edit.
+- `deploy gc` shows what it would put away; with `--yes` it moves those recipes into `recipes/.archive/`. No recipe is deleted: move a file back to restore it.
+- `deploy gc --alias <server>` also clears old deploy logs left on that server.
+- The log of a background `build` step no longer grows without limit: it keeps the first 1 MiB and the last 4 MiB.
+
+## v0.4.0-rc.25 — A damaged deploy history is no longer silently replaced
+
+- If the saved history of a recipe on your machine is damaged, `deploy run`, `wait`, `rollback`, `list` and `gc` now stop with `RUN_STATE_CORRUPT` and leave the file as it is. The message names the file: restore it, or move it aside to start that recipe over.
+- The logs a background deploy (`deploy run --detach`) leaves on the server no longer grow without limit: each keeps the first 1 MiB and the last 4 MiB.
+
+## v0.4.0-rc.24 — Deploys you can leave, resume and undo
+
+- Every `deploy run` now returns a `run_id` and each step with its status and duration. A failure names the step and shows the last lines of its error output, with secrets masked.
+- `deploy run --detach` starts the deploy on the server and returns at once; `deploy wait --run <id>` reports how it went, including when it is still running, failed, or the process on the server disappeared. No more `nohup` loops.
+- `deploy run --from-step <name> --run <id>` continues a run from a step. It refuses to skip a step that did not succeed in that run unless the recipe marks it `idempotent = true`.
+- `deploy rollback` now puts back the exact image a `snapshot-tag` step recorded and checks the containers run it. Without a snapshot it uses the recipe's `[rollback]` block as before.
+- Fixed: a recipe with a `healthcheck` or `http-probe` step stopped right after that step succeeded, skipped everything behind it and still reported success. ACTION: if a recipe has steps after one of these, they run now; check they are safe to run, and whether earlier deploys missed them.
+- Fixed: a step that ended with `exit` was not named as the failed step.
+- Fixed: deploys with upload, snapshot, build or database steps now mask the server's name and user in their output and return the error output.
+
 ## v0.4.0-rc.23 — Probes catch commands hidden in more shell syntax
 
 - `probe run` now refuses a command that writes or deletes when it sits inside a heredoc (`<<EOF`), `((...))`, `[[...]]` or a `function name { ... }` block. Before, some of these ran without any warning. `recipe lint` and read-only exec definitions use the same check.

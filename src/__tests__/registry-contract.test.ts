@@ -4,11 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OP_PROFILES, PROFILES } from '../profiles.ts';
 import { executeOp, listOps } from '../registry.ts';
+import { saveRun } from '../runs.ts';
 import * as scrubModule from '../scrub.ts';
 import type { SpawnOutcome, SshRunner } from '../transport.ts';
 import type { OpSpec } from '../types.ts';
 
 const MAX_TIMEOUT_SEC = 3_600;
+const DETACHED_RUN_ID = '0190a0a0-0000-7000-8000-000000000016';
 const ALIAS = 'contract-host';
 const REMOTE_PATH = '/opt/app/config.yml';
 const DEMO_RECIPE_PATH = join(import.meta.dir, 'fixtures', 'deploy.demo.toml');
@@ -30,6 +32,7 @@ const AUDITED_MUTATING_OPS = [
   'config reload',
   'db backup',
   'db exec',
+  'deploy gc',
   'deploy migrate',
   'deploy rollback',
   'deploy run',
@@ -61,6 +64,8 @@ const READ_ONLY_ABOVE_READ: Record<string, string> = {
 /** Mutating ops whose `--dry-run` is their own, not `plan()`'s report, each with the reason a
  *  reviewer (the user) accepted; they still declare a `plan()`. */
 const OWN_DRY_RUN: Record<string, string> = {
+  'deploy gc':
+    'a dry run unless --yes: lists what would be archived and trimmed, from this machine only under --dry-run; changes nothing',
   'deploy run':
     'prints the resolved recipe plan (order, exact command per step, which steps mutate) the way it always has (user decision)',
 };
@@ -121,6 +126,18 @@ beforeAll(() => {
     `alias = "${ALIAS}"\nworkdir = "/opt/myapp"\n\n[[step]]\nname = "load"\nkind = "shell"\nrun = "uptime"\n`,
   );
   process.env.SSHEPHERD_PROBES_DIR = join(scratch, 'probes');
+  saveRun(
+    'contract-detached',
+    {
+      run_id: DETACHED_RUN_ID,
+      alias: ALIAS,
+      at: new Date().toISOString(),
+      status: 'running',
+      detached: { attempt: DETACHED_RUN_ID },
+      steps: [],
+    },
+    [],
+  );
 });
 
 afterAll(() => {
@@ -153,6 +170,7 @@ const ARG_VALUES: Record<string, () => string> = {
   url: () => 'http://127.0.0.1/',
   method: () => 'POST',
   until: () => 'port-open:22',
+  run: () => DETACHED_RUN_ID,
 };
 
 function argsFor(op: OpSpec): Record<string, string | boolean> {

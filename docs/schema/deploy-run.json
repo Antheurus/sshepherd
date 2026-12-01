@@ -22,6 +22,21 @@
         "required": false
       },
       {
+        "name": "detach",
+        "kind": "flag",
+        "required": false
+      },
+      {
+        "name": "from-step",
+        "kind": "flag",
+        "required": false
+      },
+      {
+        "name": "run",
+        "kind": "flag",
+        "required": false
+      },
+      {
         "name": "alias",
         "kind": "flag",
         "required": false

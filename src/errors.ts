@@ -41,6 +41,7 @@ const ERROR_MESSAGES: Record<SshErrorCode, string> = {
   PROBE_NOT_READ_ONLY: 'The probe holds a command that changes something, so nothing ran',
   LINT_FINDINGS: 'The lint found errors in the recipes it checked',
   DRY_RUN_UNSUPPORTED: '--dry-run was given to an op that has no plan to preview, so nothing ran',
+  RUN_STATE_CORRUPT: 'The run state file of a deploy recipe cannot be read',
   INTERNAL_ERROR: 'sshepherd failed while running the op',
 };
 
@@ -153,6 +154,10 @@ const GUIDANCE: Record<SshErrorCode, Guidance> = {
   },
   LINT_FINDINGS: {
     hint: 'Fix the error findings in data.findings, then lint again; --max-bytes raises the output cap.',
+    retryable: false,
+  },
+  RUN_STATE_CORRUPT: {
+    hint: 'Restore the run state file the error names, or move it aside to start that recipe history over.',
     retryable: false,
   },
   INTERNAL_ERROR: {

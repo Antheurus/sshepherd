@@ -523,3 +523,58 @@ export const RECIPE_LINT_TIMEOUT_SEC = 60;
 /** Recipe files one `recipe lint --all` reads: far above any hand-written set, and it bounds the
  *  work when `SSHEPHERD_RECIPES_DIR` points at the wrong directory. */
 export const RECIPE_LINT_MAX_FILES = 2_000;
+
+// -- deploy lifecycle (detach, wait, run state) -----------------------------------------------
+
+/** Seconds a `deploy run --detach` may run on the host before `timeout` stops it: the longest any
+ *  op may hold the remote lock, which the detached run holds until it ends. */
+export const DEPLOY_DETACH_MAX_SEC = MAX_TIMEOUT_SEC;
+/** Seconds the launching call waits for the detached run to take the lock and begin its first
+ *  step, so a held lock is answered by the launch itself. */
+export const DEPLOY_DETACH_START_WAIT_SEC = 10;
+/** ssh budget of the `--detach` launch: the start wait above plus writing the run script. */
+export const DEPLOY_DETACH_LAUNCH_TIMEOUT_SEC = 30;
+/** `deploy wait` without `--timeout`: ten minutes covers an image build and recreate. */
+export const DEPLOY_WAIT_DEFAULT_TIMEOUT_SEC = 600;
+/** Seconds between two `deploy wait` checks of the exit marker. */
+export const DEPLOY_WAIT_POLL_INTERVAL_SEC = 2;
+/** Bytes `deploy wait` reads from the end of each of the detached run's output and error logs. */
+export const DEPLOY_LOG_TAIL_READ_BYTES = 65_536;
+/** `data.tail_stderr`: the last lines of a failed run's stderr, as `error.stderr_tail` keeps. */
+export const DEPLOY_TAIL_STDERR_MAX_LINES = 20;
+export const DEPLOY_TAIL_STDERR_MAX_BYTES = 2_048;
+/** Milliseconds a run waits for the local run-state lock (its holder rewrites one small file)
+ *  before writing anyway, and the age at which a lock left by a killed process is broken. */
+export const RUNS_STATE_LOCK_WAIT_MS = 2_000;
+export const RUNS_STATE_LOCK_STALE_MS = 10_000;
+/** Milliseconds between two tries for that lock: a holder is done in a few, and 10 keeps the wait
+ *  to at most 200 tries. */
+export const RUNS_STATE_LOCK_POLL_MS = 10;
+/** Each log of a `deploy run --detach` (output and errors): the first 1 MiB is written as it comes
+ *  and the last 4 MiB when the run ends (a failure is at the end), as for a `build` step's log.
+ *  Step status lines are kept on top of that. */
+export const DEPLOY_DETACH_LOG_HEAD_BYTES = 1_048_576;
+export const DEPLOY_DETACH_LOG_TAIL_BYTES = 4_194_304;
+/** Lines of that end the capping awk holds: a ring of fixed slots (deleting array entries is ten
+ *  times slower in mawk), enough for 4 MiB of 42-byte lines; shorter lines keep fewer bytes. */
+export const DEPLOY_DETACH_LOG_TAIL_SLOTS = 100_000;
+
+// -- deploy list / deploy gc ------------------------------------------------------------------
+
+/** `--older-than` when absent: two months without a run or an edit. */
+export const DEPLOY_GC_DEFAULT_AGE_DAYS = 60;
+/** Bounds of `--older-than`: one day keeps today's runs (a detached run is capped at an hour) out
+ *  of reach; ten years is a typo past that. */
+export const DEPLOY_GC_MIN_AGE_DAYS = 1;
+export const DEPLOY_GC_MAX_AGE_DAYS = 3_650;
+/** Recipe files `deploy list`/`gc` read: bounds the work when the recipes directory is wrong. */
+export const DEPLOY_LIST_MAX_FILES = 2_000;
+/** Run directories one `deploy gc --alias` call reports or removes; the rest wait for the next
+ *  call (`more: true`). 200 `find` + `du` passes fit the call's budget and its output cap. */
+export const DEPLOY_GC_REMOTE_MAX_DIRS = 200;
+/** ssh budget of that call. */
+export const DEPLOY_GC_REMOTE_TIMEOUT_SEC = 60;
+/** The log of a `build` step, which keeps running after the step returns: the first 1 MiB and the
+ *  last 4 MiB are kept (a failure is at the end), so one build never writes more than 5 MiB. */
+export const DEPLOY_BUILD_LOG_HEAD_BYTES = 1_048_576;
+export const DEPLOY_BUILD_LOG_TAIL_BYTES = 4_194_304;

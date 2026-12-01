@@ -39,7 +39,8 @@ run-and-warn over fail-closed); a content read in the same spot still fails with
 `ok` is `error === null` — the two fields are always consistent, never independently
 false/set. `data` and `error` are mutually exclusive: a successful op has `data` populated
 and `error: null`; a failed op has `data: null` (or, for `deploy run`/`deploy migrate`
-specifically, a small `{ failed_step }` object — see `recipes.md`) and `error` populated.
+specifically, `{ failed_step, run_id, steps, tail_stderr }`, and for `deploy wait` the whole run
+report — see `recipes.md`) and `error` populated.
 
 **There is deliberately no host/user/port/ip field anywhere in this type.** That omission
 is the structural half of the zero-knowledge guarantee — `alias` is the only identity

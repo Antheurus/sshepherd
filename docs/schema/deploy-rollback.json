@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "sshepherd/deploy-rollback",
   "title": "sshepherd deploy rollback",
-  "description": "Roll back using the recipe [rollback] block — refuses when the recipe declares none.",
+  "description": "Restore the images the last snapshot-tag run recorded; without a snapshot, run the recipe [rollback] block, else refuse.",
   "x-sshepherd": {
     "group": "deploy",
     "action": "rollback",
@@ -15,6 +15,11 @@
         "name": "recipe",
         "kind": "positional",
         "required": true
+      },
+      {
+        "name": "run",
+        "kind": "flag",
+        "required": false
       },
       {
         "name": "dry-run",

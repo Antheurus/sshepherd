@@ -11,6 +11,7 @@ import {
   MAX_TIMEOUT_SEC,
   MIN_MAX_BYTES,
 } from './limits.ts';
+import { buildDeployWaitContext, GC_READ_HOST_ARG } from './ops/deploy.ts';
 import { execDefIsMutating } from './ops/exec.ts';
 import { buildProbeOpContext } from './ops/probe.ts';
 import { buildEnvelope, parseFieldPaths, printJson, printPretty } from './output.ts';
@@ -54,6 +55,8 @@ const BOOLEAN_FLAG_NAMES = new Set([
   'diagnose',
   'all-types',
   'allow-ddl',
+  'detach',
+  'stale',
 ]);
 
 const GROUPS = [...new Set(listOps().map((op) => op.group))];
@@ -64,7 +67,8 @@ const GROUP_FIRST_POSITIONAL_NOTE: Record<string, string> = {
   hosts:
     'First positional (except `list`, and optional for `disconnect`): <alias> — the ssh alias from ~/.ssh/config.',
   db: 'First positional (except `list`): <target> — a pg-target name declared in targets.toml.',
-  deploy: 'First positional: <recipe> — a deploy recipe name (see recipes.md).',
+  deploy:
+    'First positional: <recipe> — a deploy recipe name (see recipes.md). `wait`, `list` and `gc` take none (`wait`: --run <id> names the run).',
   probe: 'First positional: <probe> — a read-only probe file name in ~/.config/sshepherd/probes/.',
   recipe: 'First positional (optional): <recipe> — a recipe name; or --all.',
   tunnel:
@@ -126,6 +130,7 @@ const USER_ERROR_CODES: ReadonlySet<SshErrorCode> = new Set([
   'PROBE_NOT_READ_ONLY',
   'LINT_FINDINGS',
   'DRY_RUN_UNSUPPORTED',
+  'RUN_STATE_CORRUPT',
 ]);
 
 /** Prints an envelope the CLI built itself (doctor, an argument error, the catch-all), which never
@@ -326,6 +331,21 @@ function buildOpContext(
       throw usageError("missing required positional argument 'target'", 'sshepherd db list');
     }
     return buildDbOpContext(targetName, args);
+  }
+  if (group === 'deploy' && action === 'wait') {
+    return buildDeployWaitContext(mapArgsToCtx(op, positionals, flags));
+  }
+  if (group === 'deploy' && (action === 'list' || action === 'gc')) {
+    const args = mapArgsToCtx(op, positionals, flags);
+    // gc changes nothing unless --yes says so
+    if (action === 'gc' && !hasFlag(flags, 'yes')) {
+      args['dry-run'] = true;
+      // only the default preview reads the host: an explicit --dry-run never opens ssh
+      if (!hasFlag(flags, 'dry-run')) {
+        args[GC_READ_HOST_ARG] = true;
+      }
+    }
+    return { alias: typeof args.alias === 'string' ? args.alias : '', args };
   }
   if (group === 'deploy') {
     const args = mapArgsToCtx(op, positionals, flags);

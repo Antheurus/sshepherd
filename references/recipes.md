@@ -136,9 +136,10 @@ tag = "v1.2.2"                    # required for "previous-tag"
 # file = "docker-compose.prev.yml"  # required for "compose-file" instead
 ```
 
-`deploy rollback` **refuses outright** when a recipe declares no `[rollback]` block —
-`buildRollbackCommand` throws rather than inferring anything. This is deliberate: a
-guessed rollback on a production deploy is worse than no rollback command at all.
+`deploy rollback` first restores the images a `snapshot-tag` step recorded (format 2, see
+`recipes-v2.md`). With no record for the alias it runs this block, and with no block either it
+**refuses** (`VALIDATION_ERROR`): a guessed rollback on a production deploy is worse than no
+rollback command at all.
 
 - `previous-tag` runs `cd <workdir> && IMAGE_TAG=<tag> docker compose up -d`.
 - `compose-file` runs `cd <workdir> && docker compose -f <file> up -d`.
@@ -183,6 +184,12 @@ carries:
 { "failed_step": { "index": 2, "kind": "migrate", "name": "migrate" } }
 ```
 
+Beside it: `steps[]` (every step's `status` and `duration_ms`), `run_id` on `deploy run`, and
+`tail_stderr` (the last 20 lines / 2 KiB of stderr, scrubbed). Resume with `--from-step`, run with
+`--detach` and read with `deploy wait`: `recipes-v2.md` ("Run lifecycle"), which applies to format 1
+too except the snapshot steps. A step may set `idempotent = true` so `--from-step` can skip it
+without a record that it succeeded.
+
 Never guess which step broke from the raw combined output alone — read `data.failed_step`
 first.
 
@@ -193,6 +200,35 @@ is what makes "migrations need a rebuild first" actually safe to automate: `depl
 on the recipe above still runs after `up` because the dependency order was resolved once,
 at load time, and both `deploy run` and `deploy migrate` reuse it. A recipe with zero
 `migrate` steps makes `deploy migrate` refuse (`buildMigrateScript` throws).
+
+## `deploy list` and `deploy gc`
+
+`deploy list` reads every recipe file (`.sshepherd/` of the working directory and
+`~/.config/sshepherd/recipes/`, or only `SSHEPHERD_RECIPES_DIR` when set) and opens no ssh
+connection. Each row has `run_count` (runs this machine recorded, at most 20 per recipe),
+`last_run`, `modified_at` and `stale`; `--stale` keeps the stale rows. Run history starts with
+0.4.0, so a recipe not run since reads `run_count: 0, last_run: null`. Only `deploy run`
+records history: a recipe used just through `deploy migrate`, `status` or `logs` looks never run.
+
+A recipe is stale when it has neither a run nor a file edit within `--older-than <n>d`
+(1d-3650d, default 60d). Copying a recipes directory with `cp -R` resets file ages; `cp -Rp`
+keeps them.
+
+`deploy gc` is a dry run unless `--yes` (`--dry-run` wins over `--yes`). With `--yes` it moves
+each stale recipe of the user recipes directory to `.archive/` inside it (a taken name gets a
+time stamp; nothing is ever deleted or overwritten; move the file back to restore it) and trims
+run state files holding more than 20 entries. `.sshepherd/` recipes, symbolic links and files
+that are not TOML stay where they are (`skipped`).
+
+If a move fails (permissions, a full disk, `.archive/` not a directory on the same filesystem),
+`gc` stops there with `VALIDATION_ERROR` (exit 2): `data.archive` lists what already moved,
+`data.failed` names the recipe and the filesystem error code, later recipes are not tried and run
+records are not trimmed. A failed trim of run records also answers with the moves in `data`.
+
+`--alias <alias>` also prunes `$HOME/.local/state/sshepherd/runs/<run_id>/` on that host: only
+run-id directories in which nothing was written within the age, at most 200 per call
+(`host_runs.more`), under the alias lock with `--yes`. Their logs are gone afterwards, and
+`deploy wait` on such a run reports no log.
 
 ## `--timeout` — overriding the whole-recipe budget
 

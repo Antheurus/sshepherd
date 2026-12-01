@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -11,3 +11,6 @@ process.env.SSHEPHERD_REVEAL_ALLOWLIST_PATH = join(isolated, 'reveal-allowlist.t
 process.env.SSHEPHERD_FILES_ALLOWLIST_PATH = join(isolated, 'files-allowlist.toml');
 process.env.SSHEPHERD_CONFIG_ALLOWLIST_PATH = join(isolated, 'config-allowlist.toml');
 process.env.SSHEPHERD_EXEC_DIR = join(isolated, 'exec');
+// `deploy gc` moves files: no test may ever resolve the user's own recipes directory.
+process.env.SSHEPHERD_RECIPES_DIR = join(isolated, 'recipes');
+mkdirSync(process.env.SSHEPHERD_RECIPES_DIR);
