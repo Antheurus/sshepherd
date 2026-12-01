@@ -68,6 +68,7 @@ export type SshErrorCode =
   | 'PROFILE_DENIED'
   | 'DDL_REFUSED'
   | 'LOCK_HELD'
+  | 'RUN_STATE_CORRUPT'
   | 'INTERNAL_ERROR';
 
 /**

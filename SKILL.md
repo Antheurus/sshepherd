@@ -246,7 +246,7 @@ sshepherd db backup-verify prod                        # restore into a throwawa
 # deploy
 sshepherd deploy run demo --dry-run
 sshepherd deploy run demo --yes                            # data adds run_id + steps[] {name, status, duration_ms}
-sshepherd deploy run demo --detach --yes                   # returns {run_id} at once; the host stops it after 3600 s
+sshepherd deploy run demo --detach --yes                   # returns {run_id} at once; the host stops it after 3600 s; its logs keep the first 1 MiB + last 4 MiB
 sshepherd deploy wait --run <run_id> --timeout 600         # final steps[]; failure adds failed_step + tail_stderr
 sshepherd deploy run demo --from-step up --run <run_id> --yes   # continue a run; earlier steps must be ok in it or idempotent
 sshepherd deploy status demo
@@ -489,6 +489,7 @@ sshepherd setup ssh-alias adopt-env ./my-project --yes                 # SSH_* /
 | `INTERNAL_ERROR` | sshepherd failed while running the op (a bug or an unparseable reply from the host); the message names only the error class |
 | `CONFIRMATION_REQUIRED` | a mutating op ran without `--yes` — refused before any ssh call |
 | `LOCK_HELD` | another sshepherd run holds the alias's remote lock (it is changing that host right now); nothing ran; `error.data.holder_run_id` names it; retryable once it is done |
+| `RUN_STATE_CORRUPT` | this machine's run state for a recipe (`runs/<recipe>.json` in the state directory) cannot be read; `deploy run`/`wait`/`rollback`/`list`/`gc` refuse and leave the file untouched, so no history is lost and no rollback takes another route. The message names the recipe, `error.hint` the file: restore it, or move it aside to start that history over |
 | `PROFILE_DENIED` | the op needs a higher `SSHEPHERD_PROFILE` than the caller holds (or a target's `max_profile` caps it, or the profile value is unknown) — refused before any ssh call |
 
 Every failure is a JSON envelope whose `error` carries `hint` (what to do), `retryable` (whether the
@@ -497,5 +498,5 @@ same command can succeed on a re-run) and, when one exists, `next` (an exact com
 
 Exit codes: `0` on `ok: true`; `1` when the run failed (`COMMAND_FAILED`, a timeout, a transport
 or internal error, `AUDIT_WRITE_FAILED`); `2` when the command line or its config was wrong (`INVALID_ARGS`,
-`PARSE_ERROR`, `UNKNOWN_SUBGROUP`, `VALIDATION_ERROR`, `CONFIG_PARSE_ERROR`, `UNKNOWN_ALIAS`, `CONFIRMATION_REQUIRED`, `PROFILE_DENIED`, `HOST_KEY_FINGERPRINT_MISMATCH`, `KNOWN_HOSTS_UNWRITABLE`) —
+`PARSE_ERROR`, `UNKNOWN_SUBGROUP`, `VALIDATION_ERROR`, `CONFIG_PARSE_ERROR`, `UNKNOWN_ALIAS`, `CONFIRMATION_REQUIRED`, `PROFILE_DENIED`, `HOST_KEY_FINGERPRINT_MISMATCH`, `KNOWN_HOSTS_UNWRITABLE`, `RUN_STATE_CORRUPT`) —
 no ssh command is ever run for an exit-`2` other than the alias check behind `UNKNOWN_ALIAS`.

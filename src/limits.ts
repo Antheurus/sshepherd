@@ -520,6 +520,17 @@ export const DEPLOY_TAIL_STDERR_MAX_BYTES = 2_048;
  *  before writing anyway, and the age at which a lock left by a killed process is broken. */
 export const RUNS_STATE_LOCK_WAIT_MS = 2_000;
 export const RUNS_STATE_LOCK_STALE_MS = 10_000;
+/** Milliseconds between two tries for that lock: a holder is done in a few, and 10 keeps the wait
+ *  to at most 200 tries. */
+export const RUNS_STATE_LOCK_POLL_MS = 10;
+/** Each log of a `deploy run --detach` (output and errors): the first 1 MiB is written as it comes
+ *  and the last 4 MiB when the run ends (a failure is at the end), as for a `build` step's log.
+ *  Step status lines are kept on top of that. */
+export const DEPLOY_DETACH_LOG_HEAD_BYTES = 1_048_576;
+export const DEPLOY_DETACH_LOG_TAIL_BYTES = 4_194_304;
+/** Lines of that end the capping awk holds: a ring of fixed slots (deleting array entries is ten
+ *  times slower in mawk), enough for 4 MiB of 42-byte lines; shorter lines keep fewer bytes. */
+export const DEPLOY_DETACH_LOG_TAIL_SLOTS = 100_000;
 
 // -- deploy list / deploy gc ------------------------------------------------------------------
 

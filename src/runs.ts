@@ -9,7 +9,12 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { RECIPE_RUNS_KEEP, RUNS_STATE_LOCK_STALE_MS, RUNS_STATE_LOCK_WAIT_MS } from './limits.ts';
+import {
+  RECIPE_RUNS_KEEP,
+  RUNS_STATE_LOCK_POLL_MS,
+  RUNS_STATE_LOCK_STALE_MS,
+  RUNS_STATE_LOCK_WAIT_MS,
+} from './limits.ts';
 import { didYouMean } from './suggest.ts';
 import { OpError } from './types.ts';
 
@@ -81,22 +86,59 @@ export function recipeRunsPath(recipe: string): string {
   return join(runsDir(), `${recipe.replace(/[^A-Za-z0-9._-]/g, '_')}.json`);
 }
 
+/** A state file that is there but cannot be read is never an empty history: the next write would
+ *  drop it, and a rollback would take another route. The reason never quotes the file. */
+function corruptState(recipe: string, path: string, reason: string): OpError {
+  return new OpError(
+    'RUN_STATE_CORRUPT',
+    `the run state of recipe '${recipe}' cannot be read (${reason}); it was left as it is`,
+    {
+      hint: `Restore ${path} from a copy, or move it aside (mv it to the same name plus .corrupt) to start that recipe's history over; its earlier runs and snapshot records are then out of reach.`,
+    },
+  );
+}
+
+/** Nothing there yet: no such file, or no state directory to hold one. */
+function isAbsent(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 function readFileAt(path: string, recipe: string): RunsFile {
+  let text: string;
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<RunsFile>;
-    return {
-      recipe: typeof parsed.recipe === 'string' ? parsed.recipe : recipe,
-      runs: Array.isArray(parsed.runs) ? parsed.runs : [],
-      history: Array.isArray(parsed.history) ? parsed.history : [],
-    };
-  } catch {
-    // no file yet, or one this version cannot read: start the history over
-    return { recipe, runs: [], history: [] };
+    text = readFileSync(path, 'utf8');
+  } catch (err) {
+    if (isAbsent(err)) {
+      return { recipe, runs: [], history: [] };
+    }
+    throw corruptState(recipe, path, (err as NodeJS.ErrnoException).code ?? 'unreadable');
   }
+  let parsed: Partial<RunsFile> | null;
+  try {
+    parsed = JSON.parse(text) as Partial<RunsFile> | null;
+  } catch {
+    throw corruptState(recipe, path, 'not valid JSON');
+  }
+  const { runs, history } = parsed ?? {};
+  const lists = [runs, history].filter((list) => list !== undefined);
+  if (lists.length === 0 || !lists.every((list) => Array.isArray(list))) {
+    throw corruptState(recipe, path, 'not valid JSON run state');
+  }
+  return {
+    recipe: typeof parsed?.recipe === 'string' ? parsed.recipe : recipe,
+    runs: runs ?? [],
+    history: history ?? [],
+  };
 }
 
 function readRunsFile(recipe: string): RunsFile {
   return readFileAt(recipeRunsPath(recipe), recipe);
+}
+
+/** Refuses with `RUN_STATE_CORRUPT` before a run that could not be recorded afterwards. */
+export function assertRunStateReadable(recipe: string): void {
+  readRunsFile(recipe);
 }
 
 /** Two runs of one recipe (on two aliases) can end together; a `mkdir` lock keeps the second
@@ -118,7 +160,7 @@ function withStateLock<T>(path: string, work: () => T): T {
       } catch {
         continue;
       }
-      Bun.sleepSync(10);
+      Bun.sleepSync(RUNS_STATE_LOCK_POLL_MS);
     }
   }
   try {
@@ -177,14 +219,19 @@ export function saveRun(recipe: string, entry: RunEntry | null, snapshots: Snaps
   });
 }
 
-function allRunsFiles(): RunsFile[] {
-  let names: string[];
+function runsFileNames(): string[] {
   try {
-    names = readdirSync(runsDir()).filter((name) => name.endsWith('.json'));
-  } catch {
-    return [];
+    return readdirSync(runsDir()).filter((name) => name.endsWith('.json'));
+  } catch (err) {
+    if (isAbsent(err)) {
+      return [];
+    }
+    throw corruptState('*', runsDir(), (err as NodeJS.ErrnoException).code ?? 'unreadable');
   }
-  return names.map((name) => readFileAt(join(runsDir(), name), name.slice(0, -'.json'.length)));
+}
+
+function readNamed(name: string): RunsFile {
+  return readFileAt(join(runsDir(), name), name.slice(0, -'.json'.length));
 }
 
 /** How many runs of a recipe this machine has recorded (at most `RECIPE_RUNS_KEEP`) and when the
@@ -203,10 +250,10 @@ export interface PrunedRecords {
 }
 
 /** Run state files holding more than `RECIPE_RUNS_KEEP` entries of either kind; `apply` trims
- *  them to the newest ones. */
+ *  them to the newest ones. Every file is read before any is trimmed. */
 export function pruneRunRecords(apply: boolean): PrunedRecords[] {
   const pruned: PrunedRecords[] = [];
-  for (const file of allRunsFiles()) {
+  for (const file of runsFileNames().map(readNamed)) {
     const history = Math.max(0, file.history.length - RECIPE_RUNS_KEEP);
     const snapshots = Math.max(0, file.runs.length - RECIPE_RUNS_KEEP);
     if (history === 0 && snapshots === 0) {
@@ -220,10 +267,19 @@ export function pruneRunRecords(apply: boolean): PrunedRecords[] {
   return pruned;
 }
 
-/** The run with this id, whichever recipe ran it; refused when no state names it. */
+/** The run with this id, whichever recipe ran it; refused when no state names it. An unreadable
+ *  file fails the search only when no readable one holds the id. */
 export function findRun(runId: string): { recipe: string; entry: RunEntry } {
   const known: string[] = [];
-  for (const file of allRunsFiles()) {
+  let unreadable: unknown;
+  for (const name of runsFileNames()) {
+    let file: RunsFile;
+    try {
+      file = readNamed(name);
+    } catch (err) {
+      unreadable ??= err;
+      continue;
+    }
     for (const entry of file.history) {
       if (entry.run_id === runId) {
         return { recipe: file.recipe, entry };
@@ -231,7 +287,7 @@ export function findRun(runId: string): { recipe: string; entry: RunEntry } {
       known.push(entry.run_id);
     }
   }
-  throw unknownRun(runId, known);
+  throw unreadable ?? unknownRun(runId, known);
 }
 
 function unknownRun(runId: string, known: string[]): OpError {

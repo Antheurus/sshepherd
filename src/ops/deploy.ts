@@ -15,6 +15,9 @@ import { join } from 'node:path';
 import { describeError } from '../errors.ts';
 import {
   DEPLOY_DETACH_LAUNCH_TIMEOUT_SEC,
+  DEPLOY_DETACH_LOG_HEAD_BYTES,
+  DEPLOY_DETACH_LOG_TAIL_BYTES,
+  DEPLOY_DETACH_LOG_TAIL_SLOTS,
   DEPLOY_DETACH_MAX_SEC,
   DEPLOY_DETACH_START_WAIT_SEC,
   DEPLOY_GC_DEFAULT_AGE_DAYS,
@@ -80,6 +83,7 @@ import {
   type WaitUntilStep,
 } from '../recipes.ts';
 import {
+  assertRunStateReadable,
   findRun,
   finishedSteps,
   pendingSteps,
@@ -579,6 +583,9 @@ function persistRun(
     saveRun(recipe, entry, snapshots);
     return {};
   } catch (err) {
+    if (err instanceof OpError) {
+      return { run_state_error: `run state was not saved: ${err.message}. ${err.extras.hint}` };
+    }
     const code = (err as NodeJS.ErrnoException).code ?? 'unknown';
     return {
       run_state_error: `run state was not saved (${code}): --from-step, deploy wait and a snapshot rollback cannot use this run; make SSHEPHERD_STATE_DIR writable`,
@@ -787,18 +794,67 @@ async function removeStage(
 const RUN_EXIT_MARKER = '__SSHEPHERD_RUN_EXIT__';
 const LOCK_REFUSED_EXIT = 75;
 
+/** The lines `deploy wait` reads back from a detached run's log; the log cap never cuts them. */
+const DETACH_MARKERS = `^(${STEP_STATUS_MARKER}|${STEP_FAILURE_MARKER}|${STEP_RESULT_MARKER}|${RUN_EXIT_MARKER}|${PATH_REFUSED_MARKER}) `;
+
+/** Copies stdin to stdout: the first `head` bytes and the marker lines as they arrive, the last
+ *  `tail` bytes at the end. It exits at the line holding `stop`, so a process a step left holding
+ *  the pipe cannot keep the run open. */
+const CAP_AWK = [
+  'function hold(l) {',
+  '  if (length(l) >= tail) { cut += length(l) - tail + 1; l = substr(l, length(l) - tail + 2) }',
+  '  ring[++n % slots] = l; size += length(l) + 1',
+  '  while (size > tail || n - first >= slots) { i = ++first % slots; size -= length(ring[i]) + 1; cut += length(ring[i]) + 1 }',
+  '}',
+  'function emit(l) {',
+  '  if (!over && used + length(l) < head) { used += length(l) + 1; print l; fflush() }',
+  '  else { over = 1; hold(l) }',
+  '}',
+  '{ p = index($0, stop) }',
+  'p && (keep == 0 || p == 1) { if (keep == 1) last = $0; else if (p > 1) emit(substr($0, 1, p - 1)); exit }',
+  'index($0, "__SSHEPHERD_") == 1 && $0 ~ marks { print; fflush(); next }',
+  '{ emit($0) }',
+  'END {',
+  '  if (cut) printf "[sshepherd: %d bytes cut from the middle of this log]\\n", cut',
+  '  for (i = first + 1; i <= n; i++) print ring[i % slots]',
+  '  if (last != "") print last',
+  '}',
+].join('\n');
+
+/** The script a detached run is started as: `command` under `timeout`, its output and errors each
+ *  capped, then the exit marker once both are written. mawk reads a pipe in blocks unless told
+ *  otherwise, which would hide the first step from the launch. */
+export function detachScript(attempt: string, command: string): string {
+  const errorsEnd = `__SSHEPHERD_ERR_END_${attempt}__`;
+  return [
+    'rm -f -- "$0"',
+    'a=awk',
+    "awk -W version < /dev/null 2>&1 | grep -q '^mawk' && a='awk -W interactive'",
+    `cap() { LC_ALL=C $a -v stop="$1" -v keep="$2" -v marks=${shq(DETACH_MARKERS)} -v head=${DEPLOY_DETACH_LOG_HEAD_BYTES} -v tail=${DEPLOY_DETACH_LOG_TAIL_BYTES} -v slots=${DEPLOY_DETACH_LOG_TAIL_SLOTS} ${shq(CAP_AWK)}; }`,
+    `p="\${0%.sh}.fifo"`,
+    'mkfifo "$p" || exit 1',
+    '{',
+    `  cap ${errorsEnd} 0 < "$p" >&2 &`,
+    '  e=$!',
+    '  exec 5> "$p"',
+    '  rm -f -- "$p"',
+    `  timeout -k ${KILL_AFTER_SEC} ${DEPLOY_DETACH_MAX_SEC} ${command} 2>&5 5>&-`,
+    '  s=$?',
+    `  echo ${errorsEnd} >&5`,
+    '  exec 5>&-',
+    '  wait "$e"',
+    `  printf '\\n%s %s\\n' ${RUN_EXIT_MARKER} "$s"`,
+    `} | cap ${RUN_EXIT_MARKER} 1`,
+    '',
+  ].join('\n');
+}
+
 /** Writes the run script on the host (0600, removed as it starts) and starts it in its own session
  *  with `nohup`, so it outlives the ssh call; the script takes the alias's remote lock itself and
  *  holds it until it ends. The launch waits for the first step or the exit marker, so a held lock
  *  or a refused param is answered here. */
 function launchScript(runId: string, attempt: string, command: string): string {
-  const script = [
-    'rm -f -- "$0"',
-    `timeout -k ${KILL_AFTER_SEC} ${DEPLOY_DETACH_MAX_SEC} ${command}`,
-    `printf '\\n%s %s\\n' ${RUN_EXIT_MARKER} "$?"`,
-    '',
-  ].join('\n');
-  const encoded = Buffer.from(script, 'utf8').toString('base64');
+  const encoded = Buffer.from(detachScript(attempt, command), 'utf8').toString('base64');
   const lines = [
     `d=${runStateDir(runId)}`,
     `f="$d/detach-"${shq(attempt)}`,
@@ -951,6 +1007,7 @@ async function runDeploy(
   report: RemoteReport,
 ): Promise<Record<string, unknown>> {
   const call = runContext(ctx, true);
+  assertRunStateReadable(call.recipe.name);
   if (lock === undefined) {
     throw new Error('deploy run: a recipe runs only under the remote lock executeOp takes');
   }
@@ -998,6 +1055,7 @@ const deployRun: OpSpec<DeployPlan | Record<string, unknown>> = {
       return null;
     }
     const { recipe, resume } = runContext(ctx, true);
+    assertRunStateReadable(recipe.name);
     if (recipeNeedsRuntime(recipe.steps) || (recipe.pathChecks ?? []).length > 0) {
       return null;
     }
@@ -1121,13 +1179,12 @@ function waitRunScript(ctx: OpContext): string {
     (waitBudgetSec(ctx) - WAIT_REPLY_GRACE_SEC) * 1000,
     DEPLOY_WAIT_POLL_INTERVAL_SEC,
   );
-  const markers = `^(${STEP_STATUS_MARKER}|${STEP_FAILURE_MARKER}|${STEP_RESULT_MARKER}|${RUN_EXIT_MARKER}|${PATH_REFUSED_MARKER}) `;
   const lines = [
     `w=$(${loop}); r=$?`,
     `printf '%s\\n' "$w"`,
     file,
     'if [ -f "$f.log" ]; then',
-    `  grep -a -E ${shq(markers)} "$f.log"`,
+    `  grep -a -E ${shq(DETACH_MARKERS)} "$f.log"`,
     `  echo ${logSentinel(attempt)}`,
     `  tail -c ${DEPLOY_LOG_TAIL_READ_BYTES} "$f.log"`,
     `  printf '\\n%s\\n' ${errSentinel(attempt)}`,
@@ -1743,6 +1800,8 @@ async function runGc(
   const apply = !optBool(ctx, 'dry-run', false);
   const days = olderThanDays(ctx);
   const dir = userRecipesDir();
+  // every run state file is read before anything changes, here or on the host
+  pruneRunRecords(false);
   const mine = listRecipes(days).filter((entry) => entry.source === 'user');
   // the host first: a held lock or an unreachable host changes nothing here either
   const host =

@@ -1,5 +1,10 @@
 # sshepherd Changelog
 
+## v0.4.0-rc.25 — A damaged deploy history is no longer silently replaced
+
+- If the saved history of a recipe on your machine is damaged, `deploy run`, `wait`, `rollback`, `list` and `gc` now stop with `RUN_STATE_CORRUPT` and leave the file as it is. The message names the file: restore it, or move it aside to start that recipe over.
+- The logs a background deploy (`deploy run --detach`) leaves on the server no longer grow without limit: each keeps the first 1 MiB and the last 4 MiB.
+
 ## v0.4.0-rc.24 — See which recipes you still use, and put the rest away
 
 - `deploy list` shows every recipe with how many times it ran and when it last did; `deploy list --stale` shows the ones with no run and no edit in 60 days. Run history starts with 0.4.0, so at first every recipe reads as never run and age is judged by the file's last edit.
