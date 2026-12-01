@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { executeOp, getOp } from '../registry.ts';
 import type { SshRunner } from '../transport.ts';
 import type { Envelope, OpSpec } from '../types.ts';
+import { expectVerdict } from './readonly-warn.ts';
 
 /**
  * Auditor AL, final re-audit of receipt AK after fix L (the sudo `realpath -e` decision). Every
@@ -20,6 +21,7 @@ let stubs = '';
 const saved: Record<string, string | undefined> = {};
 
 interface Outcome {
+  warnings?: Envelope<unknown>['warnings'];
   code: string;
   runs: number;
   remote: string;
@@ -60,6 +62,7 @@ async function drive(
   );
   return {
     code: envelope.error?.code ?? 'OK',
+    warnings: envelope.warnings,
     runs: remotes.length,
     remote: remotes.join('\n'),
   };
@@ -156,12 +159,10 @@ describe('auditor AL: fix L sudo realpath and D2', () => {
     ['-K', '/tmp/al-rc'],
     ['--config', '/tmp/al-rc'],
   ]) {
-    test(`AL-2 curl ${option.join(' ')} needs mutating = true`, async () => {
+    const warns = ['-K', '--config'].includes(option[0] ?? '');
+    test(`AL-2 curl ${option.join(' ')} ${warns ? 'runs with a warning' : 'needs mutating = true'}`, async () => {
       const outcome = await drive(['curl', '-s', ...option, 'file:///etc/hostname']);
-      expect({ code: outcome.code, runs: outcome.runs }).toEqual({
-        code: 'VALIDATION_ERROR',
-        runs: 0,
-      });
+      expectVerdict(outcome, warns);
     });
   }
 

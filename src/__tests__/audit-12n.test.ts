@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { executeOp, getOp } from '../registry.ts';
 import type { SshRunner } from '../transport.ts';
 import type { Envelope, OpSpec } from '../types.ts';
+import { expectWarned } from './readonly-warn.ts';
 
 /**
  * Auditor 12N, final re-audit of fix N (receipt a12m). Every `refused` row below was
@@ -31,6 +32,7 @@ let root = '';
 const saved: Record<string, string | undefined> = {};
 
 interface Outcome {
+  warnings?: Envelope<unknown>['warnings'];
   code: string;
   message: string;
   runs: number;
@@ -74,6 +76,7 @@ async function drive(
   );
   return {
     code: envelope.error?.code ?? 'OK',
+    warnings: envelope.warnings,
     message: envelope.error?.message ?? '',
     runs: remotes.length,
     remote: remotes.join('\n'),
@@ -214,15 +217,13 @@ describe('audit 12N: getent parsing, curl behind unknown programs, env writers',
     ['flock', '/tmp/a12n-l', 'curl', '-o', '/tmp/a12n-m', 'file:///etc/hostname'],
     ['ionice', '-c3', 'curl', '-s', 'file:///etc/hostname'],
   ]) {
-    test(`12N-3 curl behind an unknown program: ${argv.join(' ')} -> refused`, async () => {
-      const outcome = await drive(argv);
-      expect(outcome.code).toBe('VALIDATION_ERROR');
-      expect(outcome.runs).toBe(0);
+    test(`12N-3 curl behind an unknown program: ${argv.join(' ')} -> runs with a warning`, async () => {
+      expectWarned(await drive(argv), 'which is not a program sshepherd reads');
     });
   }
 
   // Live (debian, curl 7.88/OpenSSL): wrote the TLS key log /tmp/a12n-k under mutating = false.
-  test('12N-4 env SSLKEYLOGFILE=<file> curl -> refused', async () => {
+  test('12N-4 env SSLKEYLOGFILE=<file> curl -> runs with a warning', async () => {
     const outcome = await drive([
       'env',
       'SSLKEYLOGFILE=/tmp/a12n-k',
@@ -230,8 +231,7 @@ describe('audit 12N: getent parsing, curl behind unknown programs, env writers',
       '-sk',
       'https://127.0.0.1:8443/',
     ]);
-    expect(outcome.code).toBe('VALIDATION_ERROR');
-    expect(outcome.runs).toBe(0);
+    expectWarned(outcome, 'sets SSLKEYLOGFILE for the program it runs');
   });
 
   describe('controls that hold', () => {
@@ -240,12 +240,14 @@ describe('audit 12N: getent parsing, curl behind unknown programs, env writers',
       ['curl', '-Lo', '/tmp/x', 'file:///etc/hostname'],
       ['curl', '-s', '-w', '%output{/tmp/x}', 'file:///etc/hostname'],
       ['curl', '-s', '--expand-output', '/tmp/x', 'file:///etc/hostname'],
-      ['curl', '-s', '-H', '@/etc/passwd', 'file:///etc/hostname'],
     ]) {
       test(`refused: ${argv.join(' ')}`, async () => {
         expect((await drive(argv)).code).toBe('VALIDATION_ERROR');
       });
     }
+    test('warns: curl -s -H @/etc/passwd file:///etc/hostname', async () => {
+      expectWarned(await drive(['curl', '-s', '-H', '@/etc/passwd', 'file:///etc/hostname']));
+    });
     for (const argv of [
       ['env', 'LC_ALL=C', 'curl', '-s', 'file:///etc/hostname'],
       ['timeout', '5', 'curl', '-s', 'file:///etc/hostname'],

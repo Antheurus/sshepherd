@@ -147,7 +147,10 @@
         "type": "object",
         "properties": {
           "code": {
-            "const": "AUDIT_UNWRITABLE"
+            "enum": [
+              "AUDIT_UNWRITABLE",
+              "EXEC_READONLY_UNVERIFIED"
+            ]
           },
           "message": {
             "type": "string"
@@ -163,6 +166,12 @@
             ]
           },
           "errno": {
+            "type": "string"
+          },
+          "def": {
+            "type": "string"
+          },
+          "reason": {
             "type": "string"
           }
         }

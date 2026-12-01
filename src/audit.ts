@@ -19,6 +19,8 @@ export interface AuditEntryInput {
   /** Exit status of the remote command; absent when it never ran. */
   remoteExit?: number;
   errorCode?: string;
+  /** The codes of the warnings the envelope carried. */
+  warningCodes?: string[];
   /** Size of the envelope as printed. */
   bytes?: number;
   /** Op-specific fields (`db exec`: `sql_sha256`, `tables`; `deploy run`: `step_sha256`). */
@@ -170,6 +172,7 @@ export function auditMutating(
     duration_ms: input.durationMs,
     remote_exit: input.remoteExit,
     error_code: input.errorCode,
+    warning_codes: input.warningCodes,
     bytes: input.bytes,
     sql_sha256: input.extra?.sqlSha256,
     tables: input.extra?.tables,

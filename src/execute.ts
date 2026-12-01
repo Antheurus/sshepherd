@@ -161,13 +161,24 @@ function scrubEnvelope(
           echoText: argValues(op.echoArgs, ctx).join('\n'),
         };
   const { value, count } = scrub(
-    { data: envelope.data, error: envelope.error, stderr: commandStderr },
+    {
+      data: envelope.data,
+      error: envelope.error,
+      stderr: commandStderr,
+      warnings: envelope.warnings ?? null,
+    },
     effective,
   );
   const tail = stderrTail(value.stderr);
   const error =
     value.error !== null && tail.length > 0 ? { ...value.error, stderr_tail: tail } : value.error;
-  return { ...envelope, data: value.data, error, scrubbed: count };
+  return {
+    ...envelope,
+    data: value.data,
+    error,
+    scrubbed: count,
+    ...(value.warnings === null ? {} : { warnings: value.warnings }),
+  };
 }
 
 export interface ExecuteDeps {
@@ -257,6 +268,9 @@ function auditFor(
         : undefined,
       errorCode: envelope.error?.code,
       bytes: Buffer.byteLength(serializeJson(envelope)),
+      ...(envelope.warnings === undefined
+        ? {}
+        : { warningCodes: envelope.warnings.map((warning) => warning.code) }),
       ...(extra === undefined ? {} : { extra }),
       ...(op.mutating && optBool(ctx, 'dry-run', false) ? { dryRun: true } : {}),
       ...(run.runId === undefined ? {} : { runId: run.runId }),
@@ -410,6 +424,10 @@ export async function executeOp(
       data: null,
       error: fillNext(error, ctx.alias),
     });
+  }
+  const opWarnings = op.warnings?.(ctx) ?? [];
+  if (opWarnings.length > 0) {
+    envelope = { ...envelope, warnings: opWarnings };
   }
   envelope = capPartialStdout(scrubEnvelope(op, ctx, envelope, commandStderr, scrubOptions));
   envelope = { ...envelope, scrubbed: envelope.scrubbed + premasked };

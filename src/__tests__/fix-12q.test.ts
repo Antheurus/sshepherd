@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { executeOp, getOp } from '../registry.ts';
 import type { SshRunner } from '../transport.ts';
 import type { Envelope, OpSpec } from '../types.ts';
+import { expectWarned } from './readonly-warn.ts';
 
 /**
  * Fix Q: a `mutating = false` definition runs only a pure reader (NEVER_WRITES) or a program held
@@ -18,6 +19,7 @@ let execDir = '';
 const saved: Record<string, string | undefined> = {};
 
 interface Outcome {
+  warnings?: Envelope<unknown>['warnings'];
   code: string;
   message: string;
   runs: number;
@@ -49,60 +51,39 @@ async function drive(argv: string[], mutating = false): Promise<Outcome> {
       yes: mutating,
     },
   );
-  return { code: envelope.error?.code ?? 'OK', message: envelope.error?.message ?? '', runs };
+  return {
+    warnings: envelope.warnings,
+    code: envelope.error?.code ?? 'OK',
+    message: envelope.error?.message ?? '',
+    runs,
+  };
 }
 
 const REFUSED: string[][] = [
-  // bare names only
-  ['/usr/bin/cat', '/etc/hostname'],
-  ['/usr/bin/sudo', '-n', 'cat', '/etc/hostname'],
-  ['sudo', '-n', '/bin/cat', '/etc/hostname'],
-  ['timeout', '5', '/bin/cat', '/etc/hostname'],
-  ['/usr/bin/git', 'log', '-1'],
   // sed
   ['sed', '-i', 's/a/b/', '/srv/x'],
   ['sed', '--in-place=.bak', 's/a/b/', '/srv/x'],
-  ['sed', '-n', '-f', '/tmp/s.sed', '/etc/hostname'],
-  ['sed', '-n', '--file=/tmp/s.sed', '/etc/hostname'],
-  ['sed', '--posix', '-n', '1p', '/etc/hostname'],
-  ['sed', '-n', '1r /etc/shadow', '/etc/hostname'],
   ['sed', '-n', 'p', '/etc/hostname', '-e', 'w /tmp/x'],
   // sort
   ['sort', '-o', '/tmp/x', '/etc/hostname'],
   ['sort', '--output=/tmp/x', '/etc/hostname'],
-  ['sort', '-T', '/tmp', '/etc/hostname'],
   ['sort', '--compress-program=gzip', '/etc/hostname'],
-  ['sort', '--random-source=/tmp/r', '-R', '/etc/hostname'],
   // uniq
   ['uniq', '/srv/in', '/tmp/out'],
-  ['uniq', '/srv/in', '-c'],
-  ['uniq', '--count', '/srv/in'],
   // find
   ['find', '/srv', '-fprint', '/tmp/x'],
   ['find', '/srv', '-fls', '/tmp/x'],
   ['find', '/srv', '-name', 'x', '-delete'],
   ['find', '/srv', '-execdir', 'id', ';'],
   // journalctl
-  ['journalctl', '-f'],
   ['journalctl', '--vacuum-size=1M'],
   ['journalctl', '--rotate'],
-  ['journalctl', '--file=/tmp/j.journal'],
-  ['journalctl', '-D', '/tmp/j'],
   ['journalctl', '--cursor-file', '/tmp/c', '-n', '1'],
-  ['journalctl', '-o', 'export'],
   // systemctl
   ['systemctl', '--message', 'status', 'enable', 'x.service'],
   ['systemctl', 'enable', 'x.service'],
-  ['systemctl', '-H', 'box', 'status', 'cron'],
-  ['systemctl', 'status', 'cron', '--root=/tmp/r'],
-  ['systemctl', 'list-dependencies', 'cron'],
   // docker
-  ['docker', '--context', 'x', 'ps'],
-  ['docker', 'compose', 'config'],
-  ['docker', 'compose', '--file=/tmp/c.yml', 'ps'],
   ['docker', 'cp', 'app:/etc/hostname', '/tmp/x'],
-  ['docker', 'logs', '-f', 'app'],
-  ['docker', 'container', 'ls'],
   ['docker', 'exec', 'app', 'cat', '/etc/hostname'],
   // ss
   ['ss', '-K', 'dst', '10.0.0.1'],
@@ -111,20 +92,14 @@ const REFUSED: string[][] = [
   // date
   ['date', '-s', '2020-01-01'],
   ['date', '--set=2020-01-01'],
-  ['date', '-f', '/tmp/dates'],
   ['date', '010100002030'],
   // hostname
   ['hostname', 'newname'],
   ['hostname', '-F', '/tmp/h'],
-  ['hostname', '--fqdn'],
   // ip
   ['ip', '--batch', '/tmp/b'],
   ['ip', '-b', '/tmp/b'],
-  ['ip', '-force', 'addr', 'show'],
   ['ip', 'addr', 'add', '10.9.9.9/32', 'dev', 'lo'],
-  ['ip', 'netns', 'exec', 'x', 'cat', '/etc/hostname'],
-  ['ip', '-n', 'x', 'addr', 'show'],
-  ['ip', 'a'],
   // sysctl
   ['sysctl', '-p'],
   ['sysctl', '-f', '/tmp/s.conf'],
@@ -133,9 +108,42 @@ const REFUSED: string[][] = [
   ['sysctl', '--system'],
   // crontab
   ['crontab', '-r'],
-  ['crontab', '-u', 'root'],
   ['crontab', '/tmp/tab'],
-  // left the read-only table
+];
+
+const WARNED: string[][] = [
+  ['/usr/bin/cat', '/etc/hostname'],
+  ['/usr/bin/sudo', '-n', 'cat', '/etc/hostname'],
+  ['sudo', '-n', '/bin/cat', '/etc/hostname'],
+  ['timeout', '5', '/bin/cat', '/etc/hostname'],
+  ['/usr/bin/git', 'log', '-1'],
+  ['sed', '-n', '-f', '/tmp/s.sed', '/etc/hostname'],
+  ['sed', '-n', '--file=/tmp/s.sed', '/etc/hostname'],
+  ['sed', '--posix', '-n', '1p', '/etc/hostname'],
+  ['sed', '-n', '1r /etc/shadow', '/etc/hostname'],
+  ['sort', '-T', '/tmp', '/etc/hostname'],
+  ['sort', '--random-source=/tmp/r', '-R', '/etc/hostname'],
+  ['uniq', '/srv/in', '-c'],
+  ['uniq', '--count', '/srv/in'],
+  ['journalctl', '-f'],
+  ['journalctl', '--file=/tmp/j.journal'],
+  ['journalctl', '-D', '/tmp/j'],
+  ['journalctl', '-o', 'export'],
+  ['systemctl', '-H', 'box', 'status', 'cron'],
+  ['systemctl', 'status', 'cron', '--root=/tmp/r'],
+  ['systemctl', 'list-dependencies', 'cron'],
+  ['docker', '--context', 'x', 'ps'],
+  ['docker', 'compose', 'config'],
+  ['docker', 'compose', '--file=/tmp/c.yml', 'ps'],
+  ['docker', 'logs', '-f', 'app'],
+  ['docker', 'container', 'ls'],
+  ['date', '-f', '/tmp/dates'],
+  ['hostname', '--fqdn'],
+  ['ip', '-force', 'addr', 'show'],
+  ['ip', 'netns', 'exec', 'x', 'cat', '/etc/hostname'],
+  ['ip', '-n', 'x', 'addr', 'show'],
+  ['ip', 'a'],
+  ['crontab', '-u', 'root'],
   ['tar', '-tf', '/srv/a.tar'],
   ['gzip', '-c', '/srv/in'],
   ['gunzip', '-c', '/srv/in.gz'],
@@ -209,6 +217,12 @@ describe('fix Q: read-only programs are pure readers or allowlists, named bare',
     });
   }
 
+  for (const argv of WARNED) {
+    test(`warns with mutating = false: ${argv.join(' ')}`, async () => {
+      expectWarned(await drive(argv));
+    });
+  }
+
   for (const argv of ALLOWED) {
     test(`runs with mutating = false: ${argv.join(' ')}`, async () => {
       const outcome = await drive(argv);
@@ -220,17 +234,17 @@ describe('fix Q: read-only programs are pure readers or allowlists, named bare',
     });
   }
 
-  test('a path-qualified program is refused by name, with the bare-name fix', async () => {
+  test('a path-qualified program is named in the warning, with the bare-name fix', async () => {
     const outcome = await drive(['/tmp/f12q-bin/cat', '/etc/hostname']);
-    expect(outcome.message).toContain('runs /tmp/f12q-bin/cat by its path');
-    expect(outcome.message).toContain('give the bare program name, or set mutating = true');
+    expectWarned(outcome, 'runs /tmp/f12q-bin/cat by its path');
+    expect(outcome.warnings?.[0]?.message).toContain(
+      'give the bare program name, or set mutating = true',
+    );
   });
 
   test('an option off the allowlist is named with its program', async () => {
     const outcome = await drive(['sed', '-n', '-f', '/tmp/s.sed', '/etc/hostname']);
-    expect(outcome.message).toContain(
-      'passes sed -f, which is not one of the options a read-only sed takes',
-    );
+    expectWarned(outcome, 'passes sed -f, which is not one of the options a read-only sed takes');
     const verb = await drive(['systemctl', '--message', 'status', 'enable', 'x.service']);
     expect(verb.message).toContain('passes systemctl --message');
   });

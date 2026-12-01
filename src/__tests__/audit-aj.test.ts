@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { executeOp, getOp } from '../registry.ts';
 import type { SshRunner } from '../transport.ts';
 import type { Envelope, OpSpec } from '../types.ts';
+import { expectWarned } from './readonly-warn.ts';
 
 /**
  * Auditor AJ, final re-audit of receipt AI after fix J: the parse the policy believes against the
@@ -18,6 +19,7 @@ let execDir = '';
 const saved: Record<string, string | undefined> = {};
 
 interface Outcome {
+  warnings?: Envelope<unknown>['warnings'];
   code: string;
   runs: number;
   message: string;
@@ -58,12 +60,13 @@ async function drive(argv: string[], params: string[], allowShell = false): Prom
   );
   return {
     code: envelope.error?.code ?? 'OK',
+    warnings: envelope.warnings,
     runs: remotes.length,
     message: envelope.error?.message ?? '',
   };
 }
 
-type Row = [label: string, argv: string[], params: string[], expect: 'refused' | 'runs'];
+type Row = [label: string, argv: string[], params: string[], expect: 'refused' | 'runs' | 'warns'];
 
 const ROWS: Row[] = [
   // the user's decision: env is a wrapper, NAME=value included
@@ -96,7 +99,7 @@ const ROWS: Row[] = [
     'literal env POSIXLY_CORRECT=1 cat /etc/hostname',
     ['env', 'POSIXLY_CORRECT=1', 'cat', '/etc/hostname'],
     [],
-    'refused',
+    'warns',
   ],
   // AI-1 / AI-2 shapes
   [
@@ -289,7 +292,9 @@ describe('auditor AJ: parse modes, env as a wrapper, date and hostname gone', ()
   for (const [label, argv, params, expected] of ROWS) {
     test(`${expected}: ${label}`, async () => {
       const outcome = await drive(argv, params);
-      if (expected === 'runs') {
+      if (expected === 'warns') {
+        expectWarned(outcome, 'sets POSIXLY_CORRECT');
+      } else if (expected === 'runs') {
         expect({ code: outcome.code, runs: outcome.runs }).toEqual({ code: 'OK', runs: 1 });
       } else {
         expect(outcome.runs).toBe(0);

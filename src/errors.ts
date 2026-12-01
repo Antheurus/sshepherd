@@ -211,6 +211,17 @@ export function fillNext(info: ErrorInfo, alias: string): ErrorInfo {
   return { ...info, next: info.next.replace(ALIAS_PLACEHOLDER, alias) };
 }
 
+/** The warning a `mutating = false` exec definition carries when it runs unconfirmed. */
+export function execReadOnlyWarning(def: string, file: string, reason: string): EnvelopeWarning {
+  return {
+    code: 'EXEC_READONLY_UNVERIFIED',
+    def,
+    reason,
+    message: `'${def}' ${reason}; it is declared mutating = false and ran, but sshepherd cannot confirm it only reads`,
+    hint: `A human sets strict_readonly = true on [${def}] in ${file} to refuse it instead, or mutating = true if it is meant to change something; references/exec.md lists what a read-only definition can run without this warning.`,
+  };
+}
+
 const AUDIT_PATH_WHAT: Record<AuditPathRole, string> = {
   state_dir: 'the audit log directory could not be created',
   audit_archive: 'the full audit log could not be rotated into its archive',

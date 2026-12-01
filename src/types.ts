@@ -33,14 +33,20 @@ export interface Envelope<T> {
  *  the append to the log file itself. */
 export type AuditPathRole = 'state_dir' | 'audit_archive' | 'audit_file';
 
-/** `AUDIT_UNWRITABLE`: the op's result stands, but its audit line could not be written. */
+/** `AUDIT_UNWRITABLE`: the op's result stands, but its audit line could not be written.
+ *  `EXEC_READONLY_UNVERIFIED`: a `mutating = false` exec definition ran although sshepherd cannot
+ *  confirm it only reads. */
 export interface EnvelopeWarning {
-  code: 'AUDIT_UNWRITABLE';
+  code: 'AUDIT_UNWRITABLE' | 'EXEC_READONLY_UNVERIFIED';
   message: string;
-  /** How to make the audit log writable again. */
+  /** What to do about it. */
   hint: string;
-  /** Which part of the audit log refused the write — a role, never the path. */
-  path_role: AuditPathRole;
+  /** `AUDIT_UNWRITABLE`: which part of the audit log refused the write — a role, never the path. */
+  path_role?: AuditPathRole;
+  /** `EXEC_READONLY_UNVERIFIED`: the definition's name. */
+  def?: string;
+  /** `EXEC_READONLY_UNVERIFIED`: what about its argv could not be confirmed. */
+  reason?: string;
   /** The filesystem's error code (`EACCES`, `ENOSPC`, `EROFS`, `ENOTDIR`), when it gave one. */
   errno?: string;
 }
@@ -317,6 +323,9 @@ export interface OpSpec<T = unknown> {
     transport?: TransportDeps,
     lock?: RemoteLockHandle,
   ) => T | Promise<T>;
+  /** Optional: warnings about the call `buildRemote` just built; they are scrubbed with the rest
+   *  of the envelope and their codes go on the audit row. */
+  warnings?: (ctx: OpContext) => EnvelopeWarning[];
   /** Required on every mutating op (the registry contract test holds it): what `--dry-run` reports
    *  instead of running. */
   plan?: (ctx: OpContext) => OpPlan;

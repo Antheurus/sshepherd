@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
-import { describeError } from '../errors.ts';
+import { describeError, execReadOnlyWarning } from '../errors.ts';
 import {
   GIT_READ_OVERRIDES,
   GIT_SIGNER_OVERRIDES,
@@ -34,7 +34,14 @@ import {
 import { didYouMean } from '../suggest.ts';
 import { declaredContainers } from '../targets.ts';
 import { parseTomlFile } from '../toml-parse.ts';
-import { type ErrorInfo, type OpContext, OpError, type OpSpec, Premasked } from '../types.ts';
+import {
+  type EnvelopeWarning,
+  type ErrorInfo,
+  type OpContext,
+  OpError,
+  type OpSpec,
+  Premasked,
+} from '../types.ts';
 
 /**
  * Named exec: the only way sshepherd runs a command the registry does not know, and only one a
@@ -73,6 +80,7 @@ export interface ExecDef {
   container: string | null;
   allowShell: boolean;
   sudoStrictWriters: boolean;
+  strictReadonly: boolean;
   timeoutSec: number | null;
   params: ParamDef[];
 }
@@ -88,6 +96,7 @@ const DEF_KEYS = new Set([
   'container',
   'allow_shell',
   'sudo_strict_writers',
+  'strict_readonly',
   'timeout',
   'params',
 ]);
@@ -2648,6 +2657,9 @@ function readDef(alias: string, name: string, raw: unknown): ExecDef {
   if (raw.sudo_strict_writers !== undefined && typeof raw.sudo_strict_writers !== 'boolean') {
     throw defError(alias, `[${name}].sudo_strict_writers must be true or false`);
   }
+  if (raw.strict_readonly !== undefined && typeof raw.strict_readonly !== 'boolean') {
+    throw defError(alias, `[${name}].strict_readonly must be true or false`);
+  }
   const timeout = raw.timeout;
   if (
     timeout !== undefined &&
@@ -2707,6 +2719,7 @@ function readDef(alias: string, name: string, raw: unknown): ExecDef {
     container: typeof container === 'string' ? container : null,
     allowShell: raw.allow_shell === true,
     sudoStrictWriters: raw.sudo_strict_writers === true,
+    strictReadonly: raw.strict_readonly === true,
     timeoutSec: typeof timeout === 'number' ? timeout : null,
     params,
   };
@@ -2933,7 +2946,276 @@ function readParamValues(ctx: OpContext, def: ExecDef, alias: string): Map<strin
   return values;
 }
 
-function checkPolicy(def: ExecDef, alias: string): void {
+interface WriteForms {
+  /** Short option letters, alone or in a cluster. */
+  short?: string;
+  /** Long option names, abbreviations included. */
+  long?: readonly string[];
+  /** Whole items: verbs, or find's actions. */
+  words?: readonly string[];
+  rest?: (rest: readonly string[]) => boolean;
+}
+
+const isOperand = (item: string): boolean => !item.startsWith('-');
+
+/** The verbs and options of a READ_ONLY_PROGRAMS program that are known to write or change the
+ *  host. It never refuses anything its allowlist passes: it only decides which of that allowlist's
+ *  findings stay refusals, every other one being a warning. */
+const KNOWN_WRITE_FORMS: Record<string, WriteForms> = {
+  sed: {
+    short: 'i',
+    long: ['in-place'],
+    rest: (rest) =>
+      rest.some((item) => {
+        const found = isOperand(item) ? sedScriptCommands(item) : new Set<string>();
+        return found.has('w') || found.has('e');
+      }),
+  },
+  sort: { short: 'o', long: ['output', 'compress-program'] },
+  uniq: {
+    rest: (rest) =>
+      rest.filter((item, at) => isOperand(item) && !/^-[fsw]$/.test(rest[at - 1] ?? '')).length > 1,
+  },
+  find: {
+    words: [
+      '-delete',
+      '-exec',
+      '-execdir',
+      '-ok',
+      '-okdir',
+      '-fprint',
+      '-fprint0',
+      '-fprintf',
+      '-fls',
+    ],
+  },
+  journalctl: {
+    long: [
+      'vacuum-size',
+      'vacuum-time',
+      'vacuum-files',
+      'rotate',
+      'flush',
+      'sync',
+      'setup-keys',
+      'update-catalog',
+      'relinquish-var',
+      'smart-relinquish-var',
+      'cursor-file',
+    ],
+  },
+  systemctl: {
+    words: [
+      'start',
+      'stop',
+      'restart',
+      'try-restart',
+      'reload',
+      'reload-or-restart',
+      'enable',
+      'disable',
+      'reenable',
+      'mask',
+      'unmask',
+      'kill',
+      'daemon-reload',
+      'daemon-reexec',
+      'reset-failed',
+      'set-property',
+      'set-default',
+      'edit',
+      'isolate',
+      'reboot',
+      'poweroff',
+      'halt',
+    ],
+  },
+  docker: {
+    words: [
+      'run',
+      'exec',
+      'cp',
+      'rm',
+      'rmi',
+      'restart',
+      'stop',
+      'start',
+      'kill',
+      'pause',
+      'unpause',
+      'pull',
+      'push',
+      'build',
+      'create',
+      'commit',
+      'load',
+      'import',
+      'tag',
+      'rename',
+      'update',
+      'prune',
+      'up',
+      'down',
+    ],
+    rest: (rest) =>
+      rest.includes('config') &&
+      rest.some((item) => shortOptionIn(item, 'o') || abbreviates(item, 'output')),
+  },
+  git: {
+    long: ['output'],
+    rest: (rest) => {
+      const at = gitSubcommandAt(rest);
+      const sub = rest[at] ?? '';
+      const items = rest.slice(at + 1);
+      if (GIT_WRITE_SUBCOMMANDS.has(sub)) {
+        return true;
+      }
+      if (sub === 'stash') {
+        return !['list', 'show'].includes(items[0] ?? '');
+      }
+      if (sub === 'describe') {
+        return items.some((item) => abbreviates(item, 'dirty') || abbreviates(item, 'broken'));
+      }
+      if (sub !== 'branch' && sub !== 'tag') {
+        return false;
+      }
+      return (
+        isOperand(items[0] ?? '-') ||
+        items.some(
+          (item) =>
+            shortOptionIn(item, 'dDmMcCfu') ||
+            ['delete', 'move', 'copy', 'force', 'set-upstream-to', 'unset-upstream'].some((name) =>
+              abbreviates(item, name),
+            ),
+        )
+      );
+    },
+  },
+  curl: {
+    short: 'oODcTdF',
+    long: [
+      'output',
+      'output-dir',
+      'remote-name',
+      'remote-name-all',
+      'create-dirs',
+      'dump-header',
+      'cookie-jar',
+      'upload-file',
+      'data',
+      'data-ascii',
+      'data-binary',
+      'data-raw',
+      'data-urlencode',
+      'form',
+      'form-string',
+      'json',
+      'trace',
+      'trace-ascii',
+      'stderr',
+      'etag-save',
+      'hsts',
+      'alt-svc',
+      'libcurl',
+      'ssl-sessions',
+    ],
+    rest: (rest) =>
+      rest.some((item, at) => {
+        const next = rest[at + 1] ?? '';
+        const method = item === '-X' || item === '--request' ? next : /^-X(.+)$/.exec(item)?.[1];
+        return (
+          (method !== undefined && !['GET', 'HEAD', 'OPTIONS'].includes(method)) ||
+          item.includes('%output{')
+        );
+      }),
+  },
+  ip: {
+    words: [
+      'add',
+      'del',
+      'delete',
+      'set',
+      'flush',
+      'replace',
+      'change',
+      'append',
+      '-b',
+      '-batch',
+      '--batch',
+    ],
+  },
+  sysctl: {
+    short: 'wpf',
+    long: ['write', 'load', 'system'],
+    rest: (rest) => rest.some((item) => isOperand(item) && item.includes('=')),
+  },
+  date: {
+    short: 's',
+    long: ['set'],
+    rest: (rest) =>
+      rest.some((item, at) => /^\d{4}/.test(item) && !/^(?:-d|--date)$/.test(rest[at - 1] ?? '')),
+  },
+  hostname: { short: 'Fb', long: ['file', 'boot'], rest: (rest) => rest.some(isOperand) },
+  crontab: {
+    short: 'rei',
+    rest: (rest) => rest.some((item, at) => isOperand(item) && rest[at - 1] !== '-u'),
+  },
+  ss: { short: 'KD', long: ['kill', 'diag'] },
+};
+
+const GIT_WRITE_SUBCOMMANDS = new Set([
+  'push',
+  'pull',
+  'fetch',
+  'commit',
+  'reset',
+  'checkout',
+  'switch',
+  'restore',
+  'merge',
+  'rebase',
+  'clean',
+  'add',
+  'rm',
+  'mv',
+  'apply',
+  'am',
+  'clone',
+  'init',
+  'gc',
+  'prune',
+  'revert',
+  'cherry-pick',
+]);
+
+/** Whether `argv` is a form KNOWN_WRITE_FORMS names, or `sudo -e` (sudoedit). */
+function isKnownWrite(argv: readonly string[]): boolean {
+  const at = Math.min(wrappedProgram(argv).at, argv.length - 1);
+  const sudoEdit = argv
+    .slice(0, at)
+    .some((item) => item === '-e' || abbreviates(item, 'edit', ['env']));
+  if (sudoEdit && argv.slice(0, at).some((item) => programName(item) === 'sudo')) {
+    return true;
+  }
+  const program = programName(argv[at] ?? '');
+  const forms = Object.hasOwn(KNOWN_WRITE_FORMS, program) ? KNOWN_WRITE_FORMS[program] : undefined;
+  if (forms === undefined) {
+    return false;
+  }
+  const rest = argv.slice(at + 1);
+  return (
+    rest.some(
+      (item) =>
+        shortOptionIn(item, forms.short ?? '') ||
+        (forms.long ?? []).some((name) => abbreviates(item.replace(/^--expand-/, '--'), name)) ||
+        (forms.words ?? []).includes(item),
+    ) ||
+    (forms.rest?.(rest) ?? false)
+  );
+}
+
+/** Throws what refuses `def` before any ssh call; returns the warning it runs with, if any. */
+function checkPolicy(def: ExecDef, alias: string): EnvelopeWarning | null {
   if (!def.allowShell) {
     const problem = codeRunner(def.argv);
     if (problem !== null) {
@@ -2959,6 +3241,7 @@ function checkPolicy(def: ExecDef, alias: string): void {
       );
     }
   }
+  let warning: EnvelopeWarning | null = null;
   if (!def.mutating) {
     const writes = writerProblem(def.argv);
     if (writes !== null) {
@@ -2971,24 +3254,26 @@ function checkPolicy(def: ExecDef, alias: string): void {
       );
     }
     const unlisted = readOnlyProgramProblem(def.argv);
-    if (unlisted !== null) {
-      throw new OpError(
-        'VALIDATION_ERROR',
-        `'${def.name}' ${unlisted}, but it is declared mutating = false; mark it mutating (then it needs --yes and is audited)`,
-        {
-          hint: `A human should set mutating = true if this def is meant to change something ([${def.name}] in ${fileLabel(alias)}; it then runs through sshepherd exec change ${alias} ${def.name} --yes); references/exec.md "What a read-only definition can run" lists every program, verb and option a read-only definition takes.`,
-        },
-      );
-    }
     const unread = def.allowShell ? null : readOnlyProblem(def.argv);
-    if (unread !== null) {
-      throw new OpError(
-        'VALIDATION_ERROR',
-        `'${def.name}' ${unread}; it is declared mutating = false, and sshepherd cannot confirm it only reads`,
-        {
-          hint: `A human should set mutating = true, or allow_shell, if this def is meant to change something ([${def.name}] in ${fileLabel(alias)}); references/exec.md lists the programs and variables a read-only definition takes.`,
-        },
-      );
+    let refusal: { message: string; hint: string; reason: string } | null = null;
+    if (unlisted !== null) {
+      refusal = {
+        reason: unlisted,
+        message: `'${def.name}' ${unlisted}, but it is declared mutating = false; mark it mutating (then it needs --yes and is audited)`,
+        hint: `A human should set mutating = true if this def is meant to change something ([${def.name}] in ${fileLabel(alias)}; it then runs through sshepherd exec change ${alias} ${def.name} --yes); references/exec.md "What a read-only definition can run" lists every program, verb and option a read-only definition takes.`,
+      };
+    } else if (unread !== null) {
+      refusal = {
+        reason: unread,
+        message: `'${def.name}' ${unread}; it is declared mutating = false, and sshepherd cannot confirm it only reads`,
+        hint: `A human should set mutating = true, or allow_shell, if this def is meant to change something ([${def.name}] in ${fileLabel(alias)}); references/exec.md lists the programs and variables a read-only definition takes.`,
+      };
+    }
+    if (refusal !== null) {
+      if (def.strictReadonly || isKnownWrite(def.argv)) {
+        throw new OpError('VALIDATION_ERROR', refusal.message, { hint: refusal.hint });
+      }
+      warning = execReadOnlyWarning(def.name, fileLabel(alias), refusal.reason);
     }
   }
   if (def.container !== null && !declaredContainers(alias).includes(def.container)) {
@@ -3000,6 +3285,7 @@ function checkPolicy(def: ExecDef, alias: string): void {
       },
     );
   }
+  return warning;
 }
 
 /** Command-valued git config keys with a fixed name, each switched off on every read-only git
@@ -3178,7 +3464,16 @@ function execTimeoutSec(ctx: OpContext): number {
   }
 }
 
+/** The warning of the definition `buildExec` last read for a call, from the same read of the file. */
+const execWarned = new WeakMap<OpContext, EnvelopeWarning>();
+
+function execWarnings(ctx: OpContext): EnvelopeWarning[] {
+  const warning = execWarned.get(ctx);
+  return warning === undefined ? [] : [warning];
+}
+
 function buildExec(ctx: OpContext, command: 'run' | 'change'): string {
+  execWarned.delete(ctx);
   const name = reqStr(ctx, 'name');
   const def = findDef(ctx.alias, name);
   if (command === 'run' && def.mutating) {
@@ -3191,13 +3486,17 @@ function buildExec(ctx: OpContext, command: 'run' | 'change'): string {
       },
     );
   }
-  checkPolicy(def, ctx.alias);
+  const warning = checkPolicy(def, ctx.alias);
   const at = wrappedProgram(def.argv).at;
   const argv =
     !def.mutating && programName(def.argv[at] ?? '') === 'curl'
       ? [...def.argv.slice(0, at + 1), '-q', ...def.argv.slice(at + 1)]
       : def.argv;
-  return execRemote({ ...def, argv }, readParamValues(ctx, def, ctx.alias));
+  const remote = execRemote({ ...def, argv }, readParamValues(ctx, def, ctx.alias));
+  if (warning !== null) {
+    execWarned.set(ctx, warning);
+  }
+  return remote;
 }
 
 /** The guard's refusal, read off its marker: the path never reached the declared command. */
@@ -3298,6 +3597,7 @@ const execRun: OpSpec<ExecResult> = {
   capLines,
   recount: recountLines,
   buildRemote: (ctx) => buildExec(ctx, 'run'),
+  warnings: execWarnings,
   shape: shapeExec,
   refineError: refineGuardError,
 };
@@ -3318,6 +3618,7 @@ const execChange: OpSpec<ExecResult> = {
   capLines,
   recount: recountLines,
   buildRemote: (ctx) => buildExec(ctx, 'change'),
+  warnings: execWarnings,
   shape: shapeExec,
   refineError: refineGuardError,
   plan: (ctx) => ({
@@ -3333,6 +3634,7 @@ interface ExecListEntry {
   runs_with: 'exec run' | 'exec change';
   container: string | null;
   allow_shell: boolean;
+  strict_readonly: boolean;
   timeout_sec: number | null;
   argv: string[];
   params: Array<Record<string, unknown>>;
@@ -3371,6 +3673,7 @@ const execList: OpSpec<{ defs: ExecListEntry[] }> = {
       runs_with: def.mutating ? 'exec change' : 'exec run',
       container: def.container,
       allow_shell: def.allowShell,
+      strict_readonly: def.strictReadonly,
       timeout_sec: def.timeoutSec,
       argv: def.argv,
       params: def.params.map(describeParam),

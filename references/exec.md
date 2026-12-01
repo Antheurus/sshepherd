@@ -25,10 +25,12 @@ row names its recipe; param values appear only in the args hash.
 
 A read-only definition runs at the `read` profile on purpose: a `read` session is exactly what named
 exec is meant to replace raw `docker exec` reads for. `mutating = false` is not taken on the author's
-word: a definition declared so whose argv writes, runs a program sshepherd does not read for
-writers, or passes a listed program a verb or option off its allowlist, is refused when it is
-checked (see
-[A read-only definition must not write](#a-read-only-definition-must-not-write-decision-d2) and
+word: a definition declared so whose argv sshepherd knows writes is refused when it is checked, and
+one it cannot confirm only reads (a program it does not read for writers, a listed program's verb or
+option off its allowlist, an unlisted wrapper option or variable) runs with an
+`EXEC_READONLY_UNVERIFIED` warning, or is refused under `strict_readonly = true` (see
+[A read-only definition must not write](#a-read-only-definition-must-not-write-decision-d2),
+[Warn by default](#warn-by-default-strict_readonly-refuses) and
 [What a read-only definition can run](#what-a-read-only-definition-can-run)).
 
 ## The definition file
@@ -74,6 +76,7 @@ type = "container"
 | `container` | no | run inside this container; it must be in the alias's `containers = [...]` in `targets.toml` |
 | `allow_shell` | no | `true` lets argv run a shell or interpreter (the list under [Code runners](#code-runners-need-allow_shell)), or take a param where [rule A7](#a-param-follows-only-a-data-only-program-rule-a7) refuses one (a wrapper or unlisted program as argv[0], an option not spelled exactly); off by default |
 | `sudo_strict_writers` | no | `true` makes [decision A10](#sudo-decision-d1) trust only root and the target user as writers of a sudo `path` component, refusing a folder a system account (syslog, www-data) can change; off by default |
+| `strict_readonly` | no | `true` refuses a `mutating = false` definition sshepherd cannot confirm only reads, instead of running it with a [warning](#warn-by-default-strict_readonly-refuses); off by default |
 | `timeout` | no | this definition's budget in seconds, 1-1800 (default 120); `--timeout <sec>` on the call still overrides it, up to 3600 |
 | `params.<name>` | no | at most 16, at most 7 of them `path`; each one must be used in argv |
 
@@ -274,6 +277,11 @@ option before the script, with a docker global option, with `systemctl --user` b
 with an abbreviated or unlisted option needs `allow_shell = true` (or the value written into the
 definition).
 
+**Behaviour change (fix W).** A `mutating = false` definition sshepherd cannot confirm only reads
+now runs with a warning instead of being refused. Wherever a note below says such a definition is
+refused or needs `mutating = true` / `allow_shell = true`, that holds only for a known write, for a
+code runner without `allow_shell`, and for a definition with `strict_readonly = true`.
+
 **Behaviour change (fix N).** With `mutating = false`, curl takes only the options on the
 read-only list in [decision D2](#a-read-only-definition-must-not-write-decision-d2), and sshepherd
 runs it as `curl -q ...` so `~/.curlrc` is not read. A read-only curl definition can no longer pass
@@ -327,11 +335,10 @@ definition vouches for what its script does. The program checked is the one argv
 (`nice rm ...`, `sudo rm ...`).
 
 **Only programs sshepherd reads (fixes O and Q).** Without `allow_shell`, a `mutating = false`
-definition runs only a program of `READ_ONLY_PROGRAMS` (see "What a read-only definition can
-run" below), alone or after the wrappers `env` `nice` `timeout` `stdbuf` `nohup` `xargs` `setsid`
-`sudo` `doas`, each passed only the options on its table below (fix O2); every other program is
-refused (`VALIDATION_ERROR`, no ssh call, naming it, with "set mutating = true, or allow_shell, if
-this def is meant to change something"), because behind a program sshepherd does not parse
+definition runs without a warning only a program of `READ_ONLY_PROGRAMS` (see "What a read-only
+definition can run" below), alone or after the wrappers `env` `nice` `timeout` `stdbuf` `nohup`
+`xargs` `setsid` `sudo` `doas`, each passed only the options on its table below (fix O2). Every other
+program draws the warning naming it, because behind a program sshepherd does not parse
 (`ionice -c3 curl -o x`, `flock /tmp/l sort -o x`, `taskset 1 gzip x`, `php artisan cache:clear`,
 a site's own script) any writer runs unseen.
 
@@ -340,15 +347,15 @@ the table, in an `allow_shell = true` definition, any item naming a writer progr
 (`ionice -c3 rm ...`).
 
 **Only listed wrapper options (fix O2).** Without `allow_shell`, a `mutating = false` definition
-passes each wrapper only these options, spelled exactly (an abbreviation such as `nice --adj=5` or
-a cluster such as `sudo -nE` is not read), each value in the shape named; any other option, or a
-value of another shape, is refused (`VALIDATION_ERROR`, no ssh call, naming the wrapper and the
-option, with the same "set mutating = true, or allow_shell" hint), because an unread option can
+passes each wrapper without a warning only these options, spelled exactly (an abbreviation such as
+`nice --adj=5` or a cluster such as `sudo -nE` is not read), each value in the shape named; any other
+option, or a value of another shape, draws the warning naming the wrapper and the option (`sudo -e` /
+`--edit`, which is sudoedit and writes, stays refused), because an unread option can
 change what the wrapper does (`sudo -e cat /etc/x` is sudoedit, which writes `/etc/x`; `env -C` and
 `sudo -D` move the directory every relative path names; `sudo -E` keeps the caller's whole
 environment). The table is `READ_ONLY_WRAPPERS` in `src/ops/exec.ts`:
 
-| Wrapper | Takes | Refused examples |
+| Wrapper | Takes | Warned or refused examples |
 |---|---|---|
 | `sudo` | `-n`, `-u <user>` (a separate literal user, the sudo param rule's shape: no `-u<user>`), `--`, `NAME=value` from the variable list below, or exactly `sudo -n -l` (lists privileges, starts nothing) | `-e`/`--edit`, `-s`, `-i`, `-E`, `--preserve-env`, `-H`, `-g`, `-C`, `-D`/`--chdir`, `-R`/`--chroot`, `-l` in any other form |
 | `doas` | `-n`, `-u <user>`, `--` | `-C`, `-s` |
@@ -359,14 +366,14 @@ environment). The table is `READ_ONLY_WRAPPERS` in `src/ops/exec.ts`:
 | `nohup` | `--` only | any option |
 | `setsid` | `-w`, `--` | `-f`, `-c` |
 | `xargs` | `-0`, `-r`, `-n <count>`, `--` (sshepherd starts the command with stdin closed, so xargs appends nothing) | `-a`/`--arg-file` (appends arguments read from a host file the writer check never sees), `-I`, `-i`, `-d`, `-E`, `-P`, `-s`, `-p`, `-o` |
-| `chroot` | never in a read-only definition: it changes what every later path names | every form |
+| `chroot` | nothing: it changes what every later path names | every form |
 
 **Only listed variables (fix O).** Without `allow_shell`, a `NAME=value` that `env` or `sudo` sets in
 a `mutating = false` definition must be one of `LANG` `LANGUAGE` `LC_ALL` `LC_CTYPE` `LC_COLLATE`
 `LC_MESSAGES` `LC_MONETARY` `LC_NUMERIC` `LC_TIME` `LC_ADDRESS` `LC_IDENTIFICATION`
 `LC_MEASUREMENT` `LC_NAME` `LC_PAPER` `LC_TELEPHONE` `TZ` `TERM` `COLUMNS` `LINES` `NO_COLOR` (any
 literal value), or `PAGER=cat`, `GIT_PAGER=cat`, `SYSTEMD_PAGER=cat` (exactly that value); any other
-name is refused naming it, since it can make the program write or read a file it was not handed
+name draws the warning naming it, since it can make the program write or read a file it was not handed
 (`SSLKEYLOGFILE=<file> curl` writes a TLS key log; `CURL_HOME`, `HOME` and `XDG_CONFIG_HOME` pick
 the `.curlrc` curl reads; `GIT_*`, `LD_*`, `PATH`, `POSIXLY_CORRECT` likewise). The table is
 `READ_ONLY_ENV` in `src/ops/exec.ts`.
@@ -393,21 +400,42 @@ after `curl`, since curl reads `~/.curlrc` (which can name `output`) unless `-q`
 
 The same definitions with `mutating = true` pass this check and run through `exec change --yes`.
 
+### Warn by default, `strict_readonly` refuses
+
+A `mutating = false` definition that falls outside what sshepherd reads (an unlisted program, verb,
+option, operand, wrapper option or variable, or a program named by its path) **runs**. Its envelope
+carries `warnings: [{code: "EXEC_READONLY_UNVERIFIED", def, reason, message, hint}]`, the audit row
+carries `warning_codes`, and the exit code is the command's own. The warning does not expire.
+`strict_readonly = true` on the definition turns the same finding into `VALIDATION_ERROR` with no ssh
+call.
+
+A **known write is refused either way** (`VALIDATION_ERROR`): the writer and signal programs above,
+alone, behind a wrapper or handed to an unlisted program, and these forms of the programs in the
+table below: `sed -i` and a script with `w`/`W`/`e`; `sort -o`/`--compress-program`; a second `uniq`
+operand; `find -delete`/`-exec*`/`-ok*`/`-f*`; `journalctl --vacuum-*`/`--rotate`/`--flush`/
+`--sync`/`--cursor-file`; a state-changing `systemctl` verb (`start`, `stop`, `restart`, `enable`,
+...); a state-changing `docker` verb (`run`, `exec`, `cp`, `rm`, `restart`, `pull`, `up`, ...) and
+`docker compose config -o`; a writing `git` subcommand (`push`, `pull`, `fetch`, `commit`, `reset`,
+`checkout`, ...), `git branch`/`tag` that creates, moves or deletes, `--output`, `describe --dirty`;
+`curl` writing a file or sending a body or another method (`-o`, `-O`, `-D`, `-c`, `-T`, `-d`, `-F`,
+`-X POST`, `%output{`, ...); `ip add|del|set|flush|replace|-batch`; `sysctl -w`/`-p`/`-f`/
+`name=value`; `date -s` or a time to set; `hostname <name>`; `crontab -r`/`-e`/`<file>`; `ss -K`/`-D`;
+and `sudo -e`. That list names what sshepherd recognises, not everything that can write: a human who
+needs the guarantee sets `strict_readonly = true`.
+
 **Behaviour change (fix O).** A `mutating = false` definition without `allow_shell` that runs a
-program outside `READ_ONLY_PROGRAMS` now needs `mutating = true` (or `allow_shell = true` when the
-human vouches it only reads): `php artisan ...` and `php <script>` (php does whatever its script
-does), `ionice`, `flock`, `taskset`, `chrt`, `runuser`, `jq`, `lsof`, `tr`, `cut`, `base64`, a
-site's own script such as `/opt/app/bin/report`, and every other unlisted program. So does one
-whose `env`/`sudo` sets a variable outside `READ_ONLY_ENV` (`env POSIXLY_CORRECT=1 cat ...`,
-`env A=1 ...`). Decision A10 now reads every group line sharing the gid, and accepts musl's
-member-less `name:!:gid` line instead of refusing it.
+program outside `READ_ONLY_PROGRAMS` (`php ...`, `ionice`, `flock`, `taskset`, `chrt`, `runuser`,
+`jq`, `lsof`, `tr`, `cut`, `base64`, a site's own script such as `/opt/app/bin/report`) runs with a
+warning; set `strict_readonly = true` to refuse it. So does one whose `env`/`sudo` sets a variable
+outside `READ_ONLY_ENV` (`env POSIXLY_CORRECT=1 cat ...`, `env A=1 ...`). Decision A10 now reads
+every group line sharing the gid, and accepts musl's member-less `name:!:gid` line instead of
+refusing it.
 
 **Behaviour change (fix O2).** A `mutating = false` definition without `allow_shell` that passes a
-wrapper an option outside `READ_ONLY_WRAPPERS` now needs `mutating = true` (or `allow_shell = true`):
-`sudo -e`/`--edit`, `sudo -E`, `sudo -H`, `sudo -D`, `sudo -n -l cat` (a `-l` anywhere but exactly
-`sudo -n -l`), `env -i`, `env -u`, `env -C`, `nice --adj=5` and every other abbreviation,
-`timeout --kill-after=1 5 ...` (write `-k 1`), `timeout --signal=KILL ...` (write `-s KILL`),
-`stdbuf --output=L` (write `-oL`), `xargs -a <file>` and `xargs -I`, and `chroot` in any form.
+wrapper an option outside `READ_ONLY_WRAPPERS` (`sudo -E`, `sudo -H`, `sudo -D`, `env -i`, `env -u`,
+`env -C`, `nice --adj=5`, `timeout --kill-after=1 5 ...`, `timeout --signal=KILL ...`,
+`stdbuf --output=L`, `xargs -a <file>`, `xargs -I`, `chroot`) runs with a warning; set
+`strict_readonly = true` to refuse it. `sudo -e`/`--edit` stays refused.
 
 ## What a read-only definition can run
 
@@ -421,9 +449,9 @@ hand-kept list of writing options had missed.
   `readlink` `realpath` `echo` `id` `uname` `uptime` `free` `ps` `pgrep` `whoami` `nproc` `sleep`
   `true`.
 - **An allowlist**: the verbs (the first operand) and options a read-only run of the program
-  takes. Anything else is refused (`VALIDATION_ERROR`, no ssh call, naming the program and the
-  option or verb, with "mark it mutating (then it needs --yes and is audited)" and a hint pointing
-  here). Options are matched by exact spelling: no GNU abbreviation, a `--name=value` form only
+  takes. Anything else draws the warning naming the program and the option or verb, and a known
+  write among it is refused (see [Warn by default](#warn-by-default-strict_readonly-refuses)).
+  Options are matched by exact spelling: no GNU abbreviation, a `--name=value` form only
   where `--name=` is listed, a short cluster (`-tlnp`, `-rn`) only of options that take no value,
   optionally ending in one that takes the next item (`-nEe p`). A value must fit the shape named;
   a param may fill a value or an operand, its own type then holds it (a param never starts with
@@ -432,16 +460,15 @@ hand-kept list of writing options had missed.
   write a file named `-c`). git, curl and find keep their own allowlist readers.
 
 Each program is named by its bare name, wrappers included: `/tmp/x/cat`, `/usr/bin/sudo -n cat`
-and `sudo -n /bin/cat` are refused with "give the bare program name, or set mutating = true /
+and `sudo -n /bin/cat` draw the warning "give the bare program name, or set mutating = true /
 allow_shell", since a path names any program whose basename merely spells a listed one. sshepherd
-does not resolve paths. A path to a program outside the table (`/opt/app/bin/report`) is refused as
+does not resolve paths. A path to a program outside the table (`/opt/app/bin/report`) is warned as
 an unlisted program.
 
-The allowlist holds in an `allow_shell = true` definition too: `allow_shell` vouches for code a
-definition runs, never for a `mutating = false` definition that writes (`sed -i` with `allow_shell`
-is still refused). A program outside the table under `allow_shell` is not read, as before.
+The allowlist is checked in an `allow_shell = true` definition too (`sed -i` with `allow_shell` is
+still refused). A program outside the table under `allow_shell` is not read, as before.
 
-| Program | Verbs | Options (value shape) | Operands | Refused examples |
+| Program | Verbs | Options (value shape) | Operands | Warned or refused examples |
 |---|---|---|---|---|
 | `sed` | none | `-n` `-E` `-r` `-s` `-u` `-z`, `-e`/`--expression <script>`, `--expression=<script>`, `-l`/`--line-length <number>`, `--line-length=<number>`; anywhere | the script (when no `-e` comes first), then files | `-i`, `--in-place`, `-f`/`--file`, `--posix`, every other long option; a script with `e` `r` `R` `w` `W` `s///e` `s///w`, checked in every `-e` and in the first operand |
 | `sort` | none | `-r` `-n` `-h` `-u` `-f` `-b` `-V` `-s` `-z` `-M`, `-k <key>`/`-k<key>` (`2`, `2,2`, `1.3n`), `-t <separator>`/`-t<separator>` (one character or `\0`) | files | `-o`, `--output`, `-T`, `-S`, `--compress-program`, `--files0-from`, `--random-source`, every long option |
@@ -462,8 +489,7 @@ is still refused). A program outside the table under `allow_shell` is not read, 
 
 `tar`, `gzip`/`gunzip`, `xz`/`unxz`, `bzip2`/`bunzip2` and `zstd`/`unzstd` left the table: each
 wrote through an option the writer list had missed (`tar --index-file`, `zstd -c -o FILE`), so a
-definition running one needs `mutating = true`, or `allow_shell = true` when a human vouches it only
-reads. `zcat` stays, as a pure reader of gzip input to stdout.
+definition running one runs with a warning; set `strict_readonly = true` to refuse it. `zcat` stays, as a pure reader of gzip input to stdout.
 
 A systemctl unit is never read as a program: `systemctl status ssh` used to be refused because
 `ssh` is on the interpreter list, which sshepherd checked against every literal item. The items
@@ -471,8 +497,8 @@ after the verb of the systemctl that argv's wrappers start are now skipped by th
 definition, `mutating = true` too, so `systemctl restart ssh` no longer needs `allow_shell`); the
 verb itself and every item before it are still checked.
 
-**Behaviour change (fix Q).** A `mutating = false` definition now needs `mutating = true` (or, for a
-program that left the table, `allow_shell = true`) when it:
+**Behaviour change (fix Q).** A `mutating = false` definition runs with a warning (set
+`strict_readonly = true` to refuse it; known writes are refused either way) when it:
 
 - names any program or wrapper by a path (`/usr/bin/cat`, `/usr/bin/sudo`, `sudo /bin/cat`);
 - runs `tar`, `gzip`, `gunzip`, `xz`, `unxz`, `bzip2`, `bunzip2`, `zstd` or `unzstd` in any form
@@ -537,8 +563,9 @@ is 120 s, or the definition's own `timeout`; `--timeout <sec>` overrides either 
 
 | Code | When |
 |---|---|
-| `VALIDATION_ERROR` | no file for the alias, a symlinked / foreign-owned / group- or other-readable file, an undeclared name (`did_you_mean`, `next: exec list`), a shell or other code runner without `allow_shell`, an undeclared `container`, a mutating definition through `exec run` (`next: exec change ... --yes`), a `mutating = false` definition that writes, runs a program outside `READ_ONLY_PROGRAMS` or sets a variable outside `READ_ONLY_ENV` (without `allow_shell`), a sudo definition with a `regex` or `container` param, a path outside `under` (locally or after `realpath`) or missing on the host, a git config whose commands cannot be switched off |
+| `VALIDATION_ERROR` | no file for the alias, a symlinked / foreign-owned / group- or other-readable file, an undeclared name (`did_you_mean`, `next: exec list`), a shell or other code runner without `allow_shell`, an undeclared `container`, a mutating definition through `exec run` (`next: exec change ... --yes`), a `mutating = false` definition that sshepherd knows writes, or, under `strict_readonly = true`, one it cannot confirm only reads, a sudo definition with a `regex` or `container` param, a path outside `under` (locally or after `realpath`) or missing on the host, a git config whose commands cannot be switched off |
 | `CONFIG_PARSE_ERROR` | the file is not valid TOML, or a definition is malformed (unknown field, wrong type, more than 16 params or 7 `path` params, a `timeout` outside 1-1800, a regex that does not compile on its own, a spliced or undeclared `{param}`, a refused default) |
 | `INVALID_ARGS` | a value failed a gate or its type, an unknown or repeated param, a missing required one, more than 16 `--param` |
 | `CONFIRMATION_REQUIRED` | `exec change` without `--yes` |
+| `EXEC_READONLY_UNVERIFIED` | a warning in `warnings[]`, not an error: a `mutating = false` definition ran although sshepherd cannot confirm it only reads |
 | `PROFILE_DENIED` | `exec change` under `SSHEPHERD_PROFILE=read` |
