@@ -1,15 +1,6 @@
 ---
 name: sshepherd
-description: >-
-  Use this skill whenever the user mentions "sshepherd" by name, or wants to check on a remote server
-  (health, disk, memory, CPU, ports, OOM history), inspect or restart docker/systemd services, tail
-  remote logs, read or write remote config or env files, copy files, deploy or roll back via a named
-  recipe, introspect or change a remote Postgres database, call a localhost API on a server, or audit
-  SSH/security posture. Indonesian triggers: "cek server", "server gua kenapa", "servernya down",
-  "disk penuh", "restart service", "liat log server", "deploy ke server", "rollback deploy",
-  "ssh ke", "cek RAM server", "kenapa lemot servernya", "port apa aja yang kebuka". Use it instead
-  of raw ssh: the agent only passes an ssh alias, pg-target or recipe name, and never sees a
-  password, private key, host, user or port.
+description: "Use whenever the user mentions \"sshepherd\" or wants to check a remote server, inspect or restart docker/systemd services, tail remote logs, read or write remote config or env files, deploy or roll back via a named recipe, introspect or change a remote Postgres database, or audit SSH posture. Indonesian: \"cek server\", \"servernya down\", \"disk penuh\", \"restart service\", \"liat log server\", \"deploy ke server\", \"rollback deploy\". Use it instead of raw ssh: the agent only passes an ssh alias, pg-target or recipe name and never sees a password, key, host, user or port."
 ---
 
 # sshepherd
